@@ -288,3 +288,237 @@ Real expense apps rarely compute the true minimum: people care that the numbers 
 - [Wikipedia: Subset sum problem](https://en.wikipedia.org/wiki/Subset_sum_problem)
 
 Appears in an interview write-up shared online (second-hand; source unverified). The explanation and code are my own; the greedy, backtracking and bitmask versions were run and cross-checked on random inputs.
+
+## Find the first non-repeating character in a string: counting, one pass versus two, Unicode and streams
+<!--
+id: algo-first-non-repeating-char
+level: junior
+tags: dsa, strings, hash map, counting, unicode, complexity
+minutes: 15
+-->
+
+> [!PROMPT]
+> Find the first non-repeating character in a string. For `"aabbcddee"` the answer is `"c"`. What do you return when every character repeats? What are the time and space costs, and what changes for Unicode or a stream of characters?
+
+> [!HINT]
+> - You need to know how many times each character occurs before you can decide.
+> - Then which pass decides "first"?
+> - What does `"😀".length` return?
+
+> [!TLDR]
+> Count the occurrences of every character in one pass with a hash map, then scan the string again from the left and return the first character whose count is 1. That is O(n) time and O(k) space, where k is the number of distinct characters (bounded by the alphabet, so effectively constant for ASCII). Decide up front what "none" returns (`null`, an empty string or `-1`), say that comparison is case sensitive unless told otherwise, and iterate by code point (`for...of`), because indexing a JavaScript string splits characters outside the basic plane, such as emoji, into two halves. For a stream, keep counts and a queue of candidates and discard from the front while the front is repeated.
+
+### The two-pass solution
+
+```ts
+function firstUniqueChar(s: string): string | null {
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);   // pass 1: count
+  for (const ch of s) if (counts.get(ch) === 1) return ch;          // pass 2: first with count 1
+  return null;
+}
+
+firstUniqueChar('aabbcddee'); // 'c'
+firstUniqueChar('swiss');     // 'w'
+firstUniqueChar('aabb');      // null
+firstUniqueChar('');          // null
+firstUniqueChar('aAbB');      // 'a' (case sensitive)
+```
+
+The second pass walks the original string, not the map, so "first" means first in the input. (A `Map` also preserves insertion order, so you could scan the map instead; scanning the string is the clearer statement of the requirement.)
+
+### Unicode
+
+`for...of` iterates code points. Indexing with `s[i]` iterates UTF-16 code units, and `'😀'.length` is 2:
+
+```ts
+firstUniqueChar('😀😀🙂');   // '🙂'
+
+// the index-based version counts each emoji's two halves separately and returns a lone surrogate
+function naive(s: string) {
+  const c: Record<string, number> = {};
+  for (let i = 0; i < s.length; i++) c[s[i]] = (c[s[i]] ?? 0) + 1;
+  for (let i = 0; i < s.length; i++) if (c[s[i]] === 1) return s[i];
+  return null;
+}
+```
+
+I ran both: the `for...of` version returned `🙂`, and the index version did not. If "character" must mean what a user sees (an emoji with a skin-tone modifier, or a letter with a combining accent), use `Intl.Segmenter` for grapheme clusters, and say so as a follow-up, not before it is asked.
+
+### One pass over the data, returning the index
+
+```ts
+function firstUniqueIndex(s: string): number {
+  const seen = new Map<string, number>();               // char -> its index, or -1 once repeated
+  [...s].forEach((ch, i) => seen.set(ch, seen.has(ch) ? -1 : i));
+  let best = -1;
+  for (const idx of seen.values()) if (idx !== -1 && (best === -1 || idx < best)) best = idx;
+  return best;
+}
+```
+
+This still makes two passes in effect (over the string, then over the distinct characters), so it is the same O(n) with a smaller second pass, which matters only for a very long string with few distinct characters.
+
+### A stream: first unique so far
+
+```ts
+function* firstUniqueStream(chars: Iterable<string>) {
+  const counts = new Map<string, number>();
+  const order: string[] = [];                            // candidates in arrival order
+  let head = 0;
+  for (const ch of chars) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+    if (counts.get(ch) === 1) order.push(ch);
+    while (head < order.length && counts.get(order[head])! > 1) head++;   // drop repeated candidates from the front
+    yield head < order.length ? order[head] : null;
+  }
+}
+
+[...firstUniqueStream('aabc')]; // ['a', null, 'b', 'b']
+```
+
+Each character is pushed once and skipped at most once, so the whole stream costs O(n) total, O(1) amortized per character.
+
+### Complexity and edge cases
+
+- Time O(n), space O(k) with k distinct characters. Mention that for lowercase ASCII only, a fixed array of 26 counters is faster and uses constant space.
+- Empty string, all characters repeated, a single character, and the unique character being the last one (a one-million-character string with the unique one at the end took well under a second).
+- Whitespace and punctuation count as characters unless you are told to ignore them.
+- Do not use `indexOf(ch) === lastIndexOf(ch)` for every character as the main answer: it is O(n squared). It is fine to mention as the brute force.
+
+### Follow-ups
+
+- **"Return the index instead?"** Same approach, or the `firstUniqueIndex` above.
+- **"Case insensitive?"** Lowercase (or `toLocaleLowerCase`) for counting, but return the original character.
+- **"Do it in one pass?"** Store index-or-repeated per character, as above.
+- **"What about a stream you cannot read twice?"** The queue version.
+
+### References
+
+- [MDN: String iterator (code points)](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/Symbol.iterator)
+- [MDN: Intl.Segmenter](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter)
+- [LeetCode 387: First Unique Character in a String](https://leetcode.com/problems/first-unique-character-in-a-string/)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The explanation and code are my own and were run in Node.
+
+## Find the second largest element in an array: one pass, duplicates, edge cases and the k-th largest generalization
+<!--
+id: algo-second-largest-element
+level: junior
+tags: dsa, arrays, single pass, edge cases, sorting, heap, k-th largest
+minutes: 15
+-->
+
+> [!PROMPT]
+> Find the second largest element in an array. What should `[9, 9, 7]` return, and `[4, 4, 4]` or `[1]`? Can you do it in one pass without sorting? How would you generalize to the k-th largest?
+
+> [!HINT]
+> - Keep two variables as you scan. What happens to them when a new maximum arrives?
+> - Decide what "second largest" means with duplicates: second distinct value, or second element in sorted order?
+> - Which initial value is safe for negative numbers?
+
+> [!TLDR]
+> Scan once while tracking the largest and second largest distinct values: if a value beats the largest, the old largest becomes the second; otherwise, if it is smaller than the largest and bigger than the second, it replaces the second. That is O(n) time and O(1) space, against O(n log n) for sorting. Clarify the duplicates rule first (here the second largest distinct value, so `[9, 9, 7]` gives 7), start from `-Infinity` (not 0, which breaks for negative numbers), and return `null` when fewer than two distinct values exist. For the k-th largest distinct value, keep a min-heap of size k, giving O(n log k).
+
+### One pass
+
+```ts
+function secondLargest(a: number[]): number | null {
+  let first = -Infinity;
+  let second = -Infinity;
+  for (const x of a) {
+    if (x > first) {            // new maximum: the old maximum moves down
+      second = first;
+      first = x;
+    } else if (x < first && x > second) {   // between the two: strictly less than the max, so duplicates of the max are ignored
+      second = x;
+    }
+  }
+  return second === -Infinity ? null : second;
+}
+
+secondLargest([5, 3, 9, 7]);    // 7
+secondLargest([9, 9, 7]);       // 7  (duplicates of the maximum do not count)
+secondLargest([4, 4, 4]);       // null (only one distinct value)
+secondLargest([1]);             // null
+secondLargest([]);              // null
+secondLargest([-5, -1, -3]);    // -3 (works with negatives because we start from -Infinity)
+secondLargest([3, 5, 5, 5, 4]); // 4
+```
+
+The `x < first` check is what makes the answer distinct. If instead the interviewer wants the second element in sorted order (`[9, 9, 7]` gives 9), change the second condition to `x <= first && x > second` after the new-maximum branch; ask which rule they mean before coding.
+
+### Other ways, and why they are weaker
+
+```ts
+const bySort = (a: number[]) => [...new Set(a)].sort((x, y) => y - x)[1] ?? null;
+```
+
+Correct and short, but O(n log n) and it allocates. Two passes (find the max, then the max of everything smaller) is also O(n) and fine; the single pass is the one to show because it also works on a stream.
+
+### Generalizing to the k-th largest distinct value
+
+```ts
+class MinHeap {
+  private h: number[] = [];
+  get size() { return this.h.length; }
+  peek() { return this.h[0]; }
+  push(x: number) {
+    const h = this.h; h.push(x);
+    for (let i = h.length - 1; i > 0; ) { const p = (i - 1) >> 1; if (h[p] <= h[i]) break; [h[p], h[i]] = [h[i], h[p]]; i = p; }
+  }
+  pop() {
+    const h = this.h; const top = h[0]; const last = h.pop()!;
+    if (h.length) {
+      h[0] = last;
+      for (let i = 0; ; ) {
+        let m = i; const l = 2 * i + 1, r = l + 1;
+        if (l < h.length && h[l] < h[m]) m = l;
+        if (r < h.length && h[r] < h[m]) m = r;
+        if (m === i) break;
+        [h[m], h[i]] = [h[i], h[m]]; i = m;
+      }
+    }
+    return top;
+  }
+}
+
+function kthLargestDistinct(a: number[], k: number): number | null {
+  const heap = new MinHeap();
+  const inHeap = new Set<number>();
+  for (const x of a) {
+    if (inHeap.has(x)) continue;                          // keep values distinct
+    if (heap.size < k) { heap.push(x); inHeap.add(x); }
+    else if (x > heap.peek()) { inHeap.delete(heap.pop()); heap.push(x); inHeap.add(x); }
+  }
+  return heap.size === k ? heap.peek() : null;            // the heap's smallest of the top k is the k-th largest
+}
+```
+
+O(n log k) time and O(k) space. For a one-off query on an in-memory array, quickselect gives O(n) on average.
+
+### What I ran
+
+500 random arrays (0 to 11 numbers, values from -5 to 4, so many duplicates and negatives) compared the single-pass function and the heap with `k = 2` against the sort-based reference: all matched; the heap with random `k` from 1 to 4 also matched the sorted distinct list. The edge cases above all returned the values shown.
+
+### Edge cases to say out loud
+
+- Empty array, one element, all equal: return `null` (or throw; state your choice and keep it consistent).
+- Negative numbers and `-Infinity` itself: starting from `-Infinity` is safe, but an array that contains `-Infinity` as real data is ambiguous with "not found"; use `null` for the second variable if that matters.
+- `NaN` makes every comparison false; reject it or filter it.
+- Very large arrays: O(1) space matters, and the single pass works on a stream.
+- Do not mutate the input (sorting in place would).
+
+### Follow-ups
+
+- **"Second smallest?"** Mirror the comparisons.
+- **"Second largest in a stream?"** The same two variables.
+- **"Top k elements, not just the k-th?"** The heap holds them; sort at the end.
+- **"Second largest in a binary search tree?"** Reverse in-order traversal, or the parent of the rightmost node (or the rightmost node of its left subtree).
+
+### References
+
+- [MDN: Array.prototype.sort](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort)
+- [LeetCode 215: Kth Largest Element in an Array](https://leetcode.com/problems/kth-largest-element-in-an-array/)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The explanation and code are my own; the single-pass function and the heap were checked against a sort-based reference on random arrays.

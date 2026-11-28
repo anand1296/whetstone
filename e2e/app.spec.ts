@@ -32,7 +32,7 @@ test('ticking questions persists across reloads and drives "continue"', async ({
   await items.nth(0).getByRole('button', { name: 'Reveal answer' }).click();
   await expect(items.nth(0).locator('.callout-tldr')).toBeVisible();
   await items.nth(0).getByRole('checkbox').check();
-  await expect(page.locator('.section-progress')).toContainText('1 of 15 done');
+  await expect(page.locator('.section-progress')).toContainText('1 of 18 done');
 
   await items.nth(1).locator('.q-trigger').click();
   await items.nth(1).getByRole('button', { name: 'Mark done & next' }).click();
@@ -50,7 +50,7 @@ test('ticking questions persists across reloads and drives "continue"', async ({
   const resume = page.locator('.action-card.is-primary');
   await expect(resume.locator('.action-label')).toHaveText('Pick up where you left off');
   await expect(resume.locator('.action-title')).toContainText(thirdTitle);
-  await expect(page.locator('.loop-ring')).toContainText('2/308');
+  await expect(page.locator('.loop-ring')).toContainText('2/323');
 
   await resume.click();
   const third = page.locator('.q').nth(2);
@@ -195,7 +195,7 @@ test('import, spaced review and reset', async ({ page }) => {
   await page.getByRole('button', { name: 'Yes, clear it' }).click();
   await page.getByRole('button', { name: 'Close settings' }).click();
   await page.goto(EVERYTHING_URL);
-  await expect(page.locator('.loop-ring')).toContainText('0/308');
+  await expect(page.locator('.loop-ring')).toContainText('0/323');
 });
 
 test('filters, theme and keyboard basics', async ({ page }) => {

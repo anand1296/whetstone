@@ -1606,3 +1606,351 @@ Wrapping everything in `memo` without fixing unstable props, memoizing a calcula
 - [React docs: Profiler and React DevTools](https://react.dev/learn/react-developer-tools)
 
 Reported as a practical React coding question (preventing expensive chart re-renders with `React.memo` and `useMemo`) in a shared dashboard-developer interview paper (second-hand; source unverified). The code was tested with React 19 as described above.
+
+## Props drilling: what it is, when it is fine, and how to avoid it with composition, context and stores
+<!--
+id: react-props-drilling
+level: junior
+tags: react, props, props drilling, context, composition, state management, usesyncexternalstore
+minutes: 12
+-->
+
+> [!PROMPT]
+> What is props drilling, why is it a problem, and how do you avoid it? Show the options and say when each is the right one.
+
+> [!HINT]
+> - Which components in the chain actually use the prop?
+> - Can the middle components receive the finished element instead of the data?
+> - What does a context update re-render?
+
+> [!TLDR]
+> Props drilling is passing a prop through several layers of components that do not use it, only to reach one that does. It is fine for one or two levels, but beyond that it couples intermediate components to data they do not care about and makes refactoring noisy. Fixes, in order of preference: restructure with composition (render the deep component where the data lives and pass it down as `children` or a prop, so the middle layers never see the data), colocate state closer to where it is used, use context for values that many components read and that change rarely (theme, current user, locale), and use an external store with selector subscriptions (Redux, Zustand, `useSyncExternalStore`) for state that changes often. Context re-renders every consumer when its value changes, so keep the value stable and split contexts by update frequency.
+
+### The problem
+
+```tsx
+function App() {
+  const [user] = useState({ name: 'Ada' });
+  return <Layout user={user} />;                  // Layout does not use user
+}
+function Layout({ user }: { user: User }) { return <Sidebar user={user} />; }   // neither does Sidebar
+function Sidebar({ user }: { user: User }) { return <Avatar user={user} />; }
+function Avatar({ user }: { user: User }) { return <b>{user.name}</b>; }        // only this one does
+```
+
+Adding a field means touching four components, and `Layout` and `Sidebar` cannot be reused without a `user`.
+
+### Fix 1: composition (often enough on its own)
+
+Build the deep element where the data is, and pass it through as children. The middle layers receive a finished element and never see the data.
+
+```tsx
+function App() {
+  const [user] = useState({ name: 'Ada' });
+  return <Layout sidebar={<Sidebar><Avatar user={user} /></Sidebar>} />;
+}
+function Layout({ sidebar }: { sidebar: ReactNode }) { return <div>{sidebar}</div>; }
+function Sidebar({ children }: { children: ReactNode }) { return <aside>{children}</aside>; }
+```
+
+This also tends to improve performance: elements created by `App` keep the same identity when a state change happens inside `Layout`, so React can skip them.
+
+### Fix 2: context, with a guarded hook
+
+```tsx
+const UserContext = createContext<User | null>(null);
+
+function useUser() {
+  const user = useContext(UserContext);
+  if (!user) throw new Error('useUser must be used inside <UserContext.Provider>');
+  return user;
+}
+
+function Avatar() { return <b>{useUser().name}</b>; }
+
+<UserContext.Provider value={user}>   {/* keep this value referentially stable */}
+  <Layout />                          {/* no props at all */}
+</UserContext.Provider>
+```
+
+Good for values read in many places and changing rarely: theme, current user, locale, feature flags. The costs are that every consumer re-renders when the value changes, and a component that reads context is harder to reuse or test without its provider.
+
+I ran this in a React 19 test: with a memoized value object and a `memo` middle layer, clicking a counter in the provider's parent three times did not re-render the middle layer or the consumer after their first render.
+
+### Fix 3: an external store with selectors, for frequently changing state
+
+```tsx
+function createStore<T>(initial: T) {
+  let state = initial;
+  const subs = new Set<() => void>();
+  return {
+    get: () => state,
+    set(next: Partial<T>) { state = { ...state, ...next }; subs.forEach((s) => s()); },
+    subscribe(cb: () => void) { subs.add(cb); return () => subs.delete(cb); },
+  };
+}
+
+const store = createStore({ user: { name: 'Ada' }, theme: 'light' });
+
+function useStore<S>(selector: (s: AppState) => S): S {
+  return useSyncExternalStore(store.subscribe, () => selector(store.get()));
+}
+
+const theme = useStore((s) => s.theme);       // re-renders only when the theme changes
+const name = useStore((s) => s.user.name);
+```
+
+In the test, changing the theme re-rendered the component that selected the theme (2 renders) and left the component that selected the user name at 1. This is how Redux Toolkit's `useSelector` and Zustand work underneath. Selectors must return stable values: returning a new object each time makes every call look like a change.
+
+### Choosing
+
+| Situation | Use |
+|---|---|
+| One or two levels | Props, no fix needed |
+| A layout wraps a deep widget | Composition (`children` or slot props) |
+| Value read in many places, rarely changes | Context (split by update frequency) |
+| Server data | A query library (TanStack Query, SWR): components ask for it by key |
+| Shared, frequently changing client state | Store with selectors |
+| State used by one subtree | Lift it only as high as needed, no higher |
+
+### Things to say
+
+- Drilling is a smell only when many middle components carry data they ignore; do not reach for global state for everything.
+- Context is not a state manager: it delivers a value, and you still decide where state lives.
+- The React Compiler reduces unnecessary re-renders but does not change how data reaches components.
+- TypeScript helps drilling hurt less (rename a prop and the compiler finds every layer) but does not remove the coupling.
+
+### Follow-ups
+
+- **"Why does a context change re-render everything under it?"** Every consumer is subscribed to the whole value; see the context re-renders question.
+- **"Redux or context?"** Context for low-frequency values; a store with selectors for frequent updates and complex logic.
+- **"How do you test components that use context?"** Render them inside the provider, with a test value.
+
+### References
+
+- [React: Passing Data Deeply with Context](https://react.dev/learn/passing-data-deeply-with-context)
+- [React: Passing props to a component (children)](https://react.dev/learn/passing-props-to-a-component#passing-jsx-as-children)
+- [React: useSyncExternalStore](https://react.dev/reference/react/useSyncExternalStore)
+
+Appears in a shared list of React interview prompts (second-hand; source unverified). The explanation is my own; all three fixes were run in a React 19 test.
+
+## `useEffect`, `useMemo` and `useCallback`: syntax, the dependency array and when each one is the right hook
+<!--
+id: react-core-hooks-effect-memo-callback
+level: junior
+tags: react, hooks, useeffect, usememo, usecallback, dependency array, cleanup
+minutes: 15
+-->
+
+> [!PROMPT]
+> Explain `useEffect`, `useMemo` and `useCallback`: the syntax, what the dependency array does, when to use each, and when not to.
+
+> [!HINT]
+> - Which of the three runs code after render, and which two only remember a value or a function?
+> - What happens at unmount and when a dependency changes?
+> - What does `useCallback` give you if the child is not memoized?
+
+> [!TLDR]
+> `useEffect(setup, deps)` runs side effects after React has rendered and painted: it synchronizes the component with something outside React (a subscription, a timer, a network request, the document title). The optional function it returns is cleanup, which runs before the next run and on unmount; the dependency array lists the reactive values the effect reads, and the effect re-runs when any of them changes (`[]` runs once after mount, no array runs after every render). `useMemo(fn, deps)` caches the result of a calculation between renders, and `useCallback(fn, deps)` caches a function's identity; both are performance tools, not correctness tools, and only help when something downstream compares by reference (a `memo` child, another hook's dependency) or the calculation is genuinely expensive.
+
+### Syntax and behaviour
+
+```tsx
+useEffect(() => {
+  const conn = connect(room);              // setup
+  return () => conn.disconnect();          // cleanup: before the next run and on unmount
+}, [room]);                                // re-run when room changes
+
+const visible = useMemo(() => items.filter((x) => x > min), [items, min]);   // a value
+const onSave = useCallback(() => save(draft), [draft]);                      // a function
+```
+
+`useCallback(fn, deps)` is `useMemo(() => fn, deps)`.
+
+### What I observed in a test
+
+```tsx
+function Chat({ room }: { room: string }) {
+  useEffect(() => {
+    log.push(`connect ${room}`);
+    return () => { log.push(`disconnect ${room}`); };
+  }, [room]);
+  return <p>{room}</p>;
+}
+// render room "a", re-render with "a", re-render with "b", unmount:
+// ['connect a', 'disconnect a', 'connect b', 'disconnect b']
+```
+
+Re-rendering with the same room did nothing; changing it ran the cleanup and then the setup; unmounting ran the cleanup. (In development, Strict Mode runs an extra setup and cleanup on mount to expose missing cleanup, so you will see more logs there.)
+
+### `useEffect`: when and when not
+
+Use it to **synchronize with external systems**: subscribe to a WebSocket or `matchMedia`, set up a timer, fetch data (or better, use a data library), integrate a non-React widget, log analytics on a page view.
+
+Do not use it for things that are not synchronization:
+
+- **Derived values:** compute during render (`const total = a + b`), not in an effect that sets state.
+- **Reacting to a user action:** do it in the event handler.
+- **Resetting state when a prop changes:** use a `key` on the component.
+
+### Dependency array rules
+
+- List every reactive value (props, state, values derived from them) the effect reads; the `react-hooks/exhaustive-deps` lint rule finds the missing ones.
+- A missing dependency gives a **stale closure**: the effect keeps using old values. Fix it by adding the dependency, using a functional update (`setN((c) => c + 1)`), or moving the function inside the effect.
+- Objects and functions created during render are new every time, so as dependencies they make the effect run every render; move them outside the component, memoize them, or depend on primitives.
+- Always clean up what you start (listeners, timers, subscriptions), and ignore stale async results with a flag or `AbortController`.
+
+### `useMemo`: caching a calculation
+
+```tsx
+function Expensive({ items, filter, dark }: Props) {
+  const shown = useMemo(() => items.filter((x) => x > filter), [items, filter]);
+  return <ul className={dark ? 'd' : 'l'}>{shown.length}</ul>;
+}
+```
+
+In the test the filter ran twice for three renders: toggling `dark` reused the cached result, and changing `filter` recomputed it. Use it when the calculation is measurably slow, or when you need a stable object or array identity for a `memo` child or another hook's dependency. React may discard the cache, so never depend on it for correctness.
+
+### `useCallback`: a stable function identity
+
+```tsx
+const Child = memo(function Child({ onSave }: { onSave: () => void }) { /* ... */ });
+
+function Parent() {
+  const [n, setN] = useState(0);
+  const stable = useCallback(() => save(), []);     // same function every render
+  return <><button onClick={() => setN(n + 1)}>{n}</button><Child onSave={stable} /></>;
+}
+```
+
+I counted renders of the memoized child over two parent re-renders: **3** renders when the parent passed a fresh inline function each time, **1** when it passed the `useCallback` one. Without `memo` on the child (or another consumer comparing by reference), `useCallback` buys nothing and adds work.
+
+### When not to bother
+
+- Cheap calculations and components that are not memoized: the memo costs more than it saves.
+- Before measuring: use the Profiler first.
+- With the React Compiler enabled, most manual `useMemo` and `useCallback` calls are done for you (see the compiler question).
+
+### Follow-ups
+
+- **"`useEffect` versus `useLayoutEffect`?"** The layout version runs before paint, for measuring and adjusting layout.
+- **"Why did my effect run twice in development?"** Strict Mode checks your cleanup; it does not happen in production.
+- **"`useMemo` versus `React.memo`?"** `useMemo` caches a value inside a component; `memo` skips re-rendering a component when its props are equal.
+
+### References
+
+- [React: useEffect](https://react.dev/reference/react/useEffect)
+- [React: useMemo](https://react.dev/reference/react/useMemo)
+- [React: useCallback](https://react.dev/reference/react/useCallback)
+- [React: You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect)
+
+Appears in a shared list of React interview prompts (second-hand; source unverified). The explanation is my own; the effect log, the memo count and the render counts were measured in a React 19 test.
+
+## Functional versus class components: lifecycle mapping, state, `this`, and what still needs a class
+<!--
+id: react-functional-vs-class-components
+level: junior
+tags: react, class components, function components, hooks, lifecycle, error boundaries
+minutes: 12
+-->
+
+> [!PROMPT]
+> What is the difference between functional and class-based components? How do class lifecycle methods map to hooks, and is there anything only a class can do?
+
+> [!HINT]
+> - Where does state live in each, and how do you read the latest props and state?
+> - Which hook replaces `componentDidMount`, `componentDidUpdate` and `componentWillUnmount`?
+> - What can a function component still not be?
+
+> [!TLDR]
+> A class component extends `React.Component`, keeps state in `this.state`, updates it with `this.setState`, and splits side effects across lifecycle methods (`componentDidMount`, `componentDidUpdate`, `componentWillUnmount`). A function component is a plain function that returns JSX, keeps state with `useState` and organizes effects by what they synchronize with `useEffect`, so related setup and cleanup sit together. Function components with hooks are the standard: less boilerplate, no `this`, logic reusable through custom hooks, and better support for the React Compiler and concurrent features. Classes still work and are not deprecated, but one thing still requires a class: an error boundary, which uses `getDerivedStateFromError` or `componentDidCatch` (libraries such as `react-error-boundary` wrap it for you).
+
+### The same component both ways
+
+```tsx
+class ClassTimer extends Component<{ label: string }, { n: number }> {
+  state = { n: 0 };
+  id?: ReturnType<typeof setInterval>;
+
+  componentDidMount() {
+    this.id = setInterval(() => this.setState((s) => ({ n: s.n + 1 })), 1000);
+  }
+  componentDidUpdate(prev: { label: string }) {
+    if (prev.label !== this.props.label) document.title = this.props.label;
+  }
+  componentWillUnmount() {
+    clearInterval(this.id);
+  }
+  render() {
+    return <i>{this.props.label}: {this.state.n}</i>;
+  }
+}
+
+function FnTimer({ label }: { label: string }) {
+  const [n, setN] = useState(0);
+
+  useEffect(() => {
+    const id = setInterval(() => setN((c) => c + 1), 1000);
+    return () => clearInterval(id);                  // setup and cleanup together
+  }, []);
+
+  useEffect(() => { document.title = label; }, [label]);   // a separate effect per concern
+
+  return <i>{label}: {n}</i>;
+}
+```
+
+I ran both in a React 19 test and logged the lifecycle. The class logged `mount`, `update b`, `unmount`. The function logged `mount`, `label a`, `label b`, `unmount`: note the effect for `label` also ran on the first render, because an effect runs after mount as well as on change, while `componentDidUpdate` does not run on mount.
+
+### Lifecycle mapping
+
+| Class | Function component |
+|---|---|
+| `constructor`, `state` field | `useState` (or `useReducer`) |
+| `componentDidMount` | `useEffect(() => {...}, [])` |
+| `componentDidUpdate` | `useEffect(() => {...}, [deps])` (also runs on mount) |
+| `componentWillUnmount` | cleanup function returned from `useEffect` |
+| `shouldComponentUpdate`, `PureComponent` | `React.memo` |
+| `getDerivedStateFromProps` | compute during render, or `key` to reset |
+| `getSnapshotBeforeUpdate` | `useLayoutEffect` (roughly) |
+| `createRef` | `useRef` |
+| Context via `static contextType` | `useContext` |
+| `getDerivedStateFromError`, `componentDidCatch` | **no hook equivalent: still a class** |
+
+### Why functions won
+
+- **Less ceremony:** no `this`, no binding handlers (`this.handleClick = this.handleClick.bind(this)`), no constructor.
+- **Related code stays together:** a subscription's setup and cleanup are in one effect, instead of split across `componentDidMount` and `componentWillUnmount`, and unrelated logic is not mixed into the same lifecycle method.
+- **Reuse:** custom hooks share stateful logic without wrapper components or render props.
+- **Closures capture the render's props and state:** the handler sees the values from the render that created it (which is a feature, and also the source of stale-closure bugs). In a class, `this.props` is mutable and always the latest, which causes subtle bugs in async code.
+- **Tooling:** concurrent features, Strict Mode checks and the React Compiler are built around function components.
+
+### Where classes still appear
+
+- **Error boundaries** (the one thing you cannot write as a function today).
+- **Legacy code bases:** migrate incrementally; classes and functions interoperate, so you can convert one component at a time, starting with leaf components.
+- Interview questions about older patterns (HOCs, `setState` batching, lifecycle order).
+
+```tsx
+class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? <p>fallback</p> : this.props.children; }
+}
+```
+
+In the test, a child that threw during render was replaced by the fallback.
+
+### Follow-ups
+
+- **"Are class components deprecated?"** No, but new code uses functions; React's docs describe functions as the way to write components.
+- **"Why `setState((s) => ...)`?"** Updates can be batched and asynchronous, so base the next state on the previous one, as in function components' functional updates.
+- **"How do you migrate a class to a function?"** Move state to `useState`, map each lifecycle to an effect by the concern it handles (not one-to-one), replace `this.props` with props, and test behaviour before and after.
+
+### References
+
+- [React: Component (class) reference](https://react.dev/reference/react/Component)
+- [React: Your First Component](https://react.dev/learn/your-first-component)
+- [React: Catching rendering errors with an error boundary](https://react.dev/reference/react/Component#catching-rendering-errors-with-an-error-boundary)
+
+Appears in a shared list of React interview prompts (second-hand; source unverified). The explanation is my own; the lifecycle logs and the error boundary were run in a React 19 test.
