@@ -857,3 +857,107 @@ Most hosts have a switch for this (a Vercel rewrite, a Netlify `_redirects` line
 - [Vite: Building for production](https://vite.dev/guide/build)
 
 Appears in a shared list of Angular interview prompts (second-hand; source unverified). The explanation was written by me and the fallback logic was run in Node.
+
+## Find the node in a cloned DOM tree that matches a node in the original
+<!--
+id: dom-find-corresponding-node
+level: senior
+tags: dom, tree traversal, clonenode, index path, parentnode, siblings, space complexity, text nodes
+minutes: 12
+-->
+
+> [!PROMPT]
+> You are given the root of a DOM tree, the root of an identical clone of it, and a node inside the original tree. Return the node at the same position in the clone. Walk through your options and their time and space costs.
+
+> [!HINT]
+> - You cannot search the clone by `id` or selector: a clone has the same ids and attributes, and your target might have none.
+> - "Same position" means the same path of child indexes from the root.
+> - Nodes know their `parentNode` and their siblings.
+
+> [!TLDR]
+> Match by position, not by attributes. Three approaches: (1) traverse both trees in lockstep with two stacks until you reach the target (simple, O(n) time, but the stacks can grow to O(n) in a wide tree); (2) walk up from the target to the original root recording each node's index among its siblings, then walk down the clone using that index path (O(depth) space, and it touches only the nodes on the path plus their earlier siblings); (3) traverse both trees together with `firstChild`, `nextSibling` and `parentNode` and no stack at all (O(n) time, O(1) extra space). Use `childNodes`-style navigation (`previousSibling`, `firstChild`) rather than `children` if the target can be a text node, because `children` skips text and comments and the indexes then disagree. Return `null` when the target is not inside the original root.
+
+### Approach 1: two stacks (elements only)
+
+```js
+function findWithStacks(rootA, rootB, target) {
+  const sa = [rootA], sb = [rootB];
+  while (sa.length) {
+    const a = sa.pop(), b = sb.pop();
+    if (a === target) return b;
+    for (let i = a.children.length - 1; i >= 0; i--) { sa.push(a.children[i]); sb.push(b.children[i]); }
+  }
+  return null;
+}
+```
+
+Time O(n). Space: the stacks hold every unvisited sibling, so a node with 1,000 children puts 1,000 entries on each. It uses `children`, so it only finds elements.
+
+### Approach 2: index path (walk up, then down)
+
+```js
+function findByPath(rootA, rootB, target) {
+  const path = [];
+  for (let node = target; node !== rootA; node = node.parentNode) {
+    if (!node) return null;                                   // target is not inside rootA
+    let index = 0;
+    for (let s = node.previousSibling; s; s = s.previousSibling) index++;   // index among childNodes
+    path.push(index);
+  }
+  let node = rootB;
+  while (path.length) node = node.childNodes[path.pop()];
+  return node;
+}
+```
+
+Time is proportional to the depth times the number of siblings to count, which is far below n for typical pages; space is O(depth) for the path. This is the answer the write-up calls "O(1) extra space", but strictly it is O(depth): you store one number per level.
+
+### Approach 3: lockstep with no stack
+
+```js
+function findLockstep(rootA, rootB, target) {
+  let a = rootA, b = rootB;
+  while (a) {
+    if (a === target) return b;
+    if (a.firstChild) { a = a.firstChild; b = b.firstChild; continue; }          // go down
+    while (a && a !== rootA && !a.nextSibling) { a = a.parentNode; b = b.parentNode; }   // climb back up
+    if (!a || a === rootA) return null;
+    a = a.nextSibling; b = b.nextSibling;                                        // go across
+  }
+  return null;
+}
+```
+
+Time O(n), extra space O(1), because the parent pointers replace the stack. Both trees are walked in the same pre-order, so the clone's pointer is always at the matching node.
+
+### What I tested
+
+In jsdom, I built a 30-node tree (18 elements, plus text nodes), cloned it with `cloneNode(true)`, and for every node in the original compared each function's answer with the node at the same position in the clone (found by an independent `TreeWalker`):
+
+- Approaches 2 and 3 matched for all 30 nodes, including text nodes; approach 1 matched for all 18 elements.
+- For a text node, approach 1 returned `null`, because `children` ignores text and the index paths no longer line up.
+- The root returned the clone's root; a detached `div` returned `null` from approaches 2 and 3.
+- An 800-level-deep chain worked in approaches 2 and 3 with no recursion (jsdom's own `cloneNode` overflowed its stack at 5,000 levels, so I used 800).
+
+### Edge cases and design points
+
+- **Why not `querySelector`?** Duplicate ids and the same selectors exist in both trees; the target may have no stable selector; and the lookup would find the original's node anyway if you query the wrong root.
+- **The trees must have the same shape.** If the clone was changed after cloning (children added or removed), "the same position" is undefined: say so, and validate if needed.
+- **`cloneNode` copies structure and attributes, not behaviour:** event listeners and JavaScript properties you set on elements (and, by default, shadow roots) are not copied; this question assumes a faithful structural clone.
+- **Why pre-order in lockstep works:** both traversals visit the same positions in the same order, so the two pointers never diverge.
+- **Recursion** also works (`findRec(a, b)` returning when `a === target`), but a very deep tree can overflow the call stack.
+- **Real uses:** mapping a selection in a live page to a snapshot (print view, virtual DOM diffing, undo/redo of an editor) and translating a node between a document and its serialized copy.
+
+### Follow-ups
+
+- **"Can you make approach 2 O(1) space?"** Not while storing the path; approach 3 avoids storage by recomputing as it walks, at the cost of visiting up to n nodes.
+- **"What if the target appears in a shadow root?"** `parentNode` stops at the shadow root; you would continue through `host`.
+- **"What if you must do many lookups?"** Build a `Map` from original nodes to clone nodes in one lockstep pass, then each lookup is O(1).
+
+### References
+
+- [MDN: Node.cloneNode()](https://developer.mozilla.org/en-US/docs/Web/API/Node/cloneNode)
+- [MDN: Node.childNodes versus Element.children](https://developer.mozilla.org/en-US/docs/Web/API/Node/childNodes)
+- [MDN: TreeWalker](https://developer.mozilla.org/en-US/docs/Web/API/TreeWalker)
+
+Appears in an interview write-up shared online (second-hand; source unverified). All three functions were run in jsdom against `cloneNode(true)` trees; the shadow-root note is described, not run.

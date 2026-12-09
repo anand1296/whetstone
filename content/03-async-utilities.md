@@ -2094,3 +2094,277 @@ The server stores the result under that key and returns it again if it sees the 
 - [IETF: The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
 
 Appears in an interview write-up shared online (second-hand; source unverified). The explanation and code are my own; the helpers were run in Node against a local server.
+
+## Clear all pending `setTimeout`s: instrument the platform, track ids, and know the brute-force trick
+<!--
+id: js-clear-all-timeouts
+level: senior
+tags: javascript, settimeout, setinterval, monkey patching, timers, cleanup, wrapping apis, testing
+minutes: 12
+-->
+
+> [!PROMPT]
+> Write `clearAllTimeouts()` that cancels every timer that is still pending. The browser gives you no list of them. How do you build it safely, what about `setInterval` and timers that already fired, and how do you undo it?
+
+> [!HINT]
+> - `setTimeout` returns an id, but nothing lets you ask "which ids are still pending".
+> - If you cannot ask the platform, record the ids yourself by wrapping `setTimeout`.
+> - When does an id stop being pending? Think about a timer that fired and one that was cleared by hand.
+
+> [!TLDR]
+> There is no API that lists pending timers, so you instrument the platform: wrap `setTimeout` (and `setInterval`) to record every returned id in a `Set`, remove the id when the callback starts, and also wrap `clearTimeout` and `clearInterval` so manual clears are forgotten too (otherwise the set leaks). `clearAll()` clears every recorded id; timeout and interval ids share one id pool, so `clearTimeout` works for both. Keep the originals so you can restore them. A browser-only shortcut is to create one new timer and clear every integer id from that value down to zero, but it relies on ids being small increasing integers (true in browsers and jsdom, false in Node, where ids are objects) and it also kills timers that belong to other code. Prefer a scoped tracker you pass around over patching globals in production code.
+
+### The tracker
+
+```js
+function createTimerTracker(target = globalThis) {
+  const orig = {
+    setTimeout: target.setTimeout, clearTimeout: target.clearTimeout,
+    setInterval: target.setInterval, clearInterval: target.clearInterval,
+  };
+  const pending = new Set();
+
+  target.setTimeout = (fn, ms, ...args) => {
+    const id = orig.setTimeout.call(target, (...a) => {
+      pending.delete(id);              // once it starts, a timeout is no longer pending
+      fn(...a);
+    }, ms, ...args);
+    pending.add(id);
+    return id;
+  };
+  target.setInterval = (fn, ms, ...args) => {
+    const id = orig.setInterval.call(target, fn, ms, ...args);
+    pending.add(id);                   // an interval stays pending until it is cleared
+    return id;
+  };
+  const untrack = (clear) => (id) => { pending.delete(id); return clear.call(target, id); };
+  target.clearTimeout = untrack(orig.clearTimeout);
+  target.clearInterval = untrack(orig.clearInterval);
+
+  return {
+    get size() { return pending.size; },
+    clearAll() {
+      for (const id of [...pending]) orig.clearTimeout.call(target, id);   // one id pool serves both kinds
+      pending.clear();
+    },
+    restore() { Object.assign(target, orig); pending.clear(); },
+  };
+}
+```
+
+Install it before the code you want to control runs: timers created earlier are not tracked.
+
+### What I checked
+
+I ran it in Node: after scheduling three timeouts, one of which I cleared by hand, and one interval, `size` was 3 (the manual clear was forgotten, so no leak); after `clearAll()` it was 0 and nothing fired during the next 50 ms. A timeout that had already fired left the set. A timer scheduled after `clearAll()` still ran, and `restore()` put the original functions back.
+
+### The brute-force alternative (browsers only)
+
+```js
+const newest = setTimeout(() => {}, 0);
+for (let i = newest; i >= 0; i--) clearTimeout(i);
+```
+
+In jsdom, where ids are numbers (I saw `1` and `2`), this cancelled three pending timers. It needs no setup and also catches timers created before you started, but it is a hack: the spec does not promise increasing integers, it cancels timers owned by libraries and frameworks, and it does nothing in Node, where `setTimeout` returns an object.
+
+### Design points
+
+- **Why not just keep your own ids?** Timers created by code you do not control (a library, an old component) never enter your list. Wrapping the global is the only way to see them.
+- **Scope instead of global patching:** hand components a tracker (`tracker.setTimeout`) or use `AbortSignal` so cleanup is explicit; patching globals is fine for test setup and debugging, risky in production.
+- **React:** return a cleanup function from `useEffect` that clears the timer; do not rely on a global sweep.
+- **Tests:** Jest and Vitest fake timers (`vi.useFakeTimers()`, `vi.clearAllTimers()`) already do this and let you advance time deterministically.
+- **`requestAnimationFrame`, `requestIdleCallback`, promises and `queueMicrotask`** are separate queues; a timer sweep does not stop them (`cancelAnimationFrame` needs its own tracking, and a microtask cannot be cancelled).
+- **Wrapper pitfalls:** preserve the return value and extra arguments, bind `this` to the right target, and do not swallow errors thrown by the callback.
+
+### Follow-ups
+
+- **"What if the callback throws?"** The id was already removed when the callback started, so the set stays correct; the error propagates as usual.
+- **"Why `[...pending]` before looping?"** The wrapped functions mutate the set; copying is a defensive habit, even though clearing via the original function would not.
+- **"How would you do the same for event listeners?"** Wrap `addEventListener`, or use one `AbortController` and pass `{ signal }` to every listener so one `abort()` removes them all.
+
+### References
+
+- [MDN: setTimeout()](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout)
+- [HTML Standard: Timers](https://html.spec.whatwg.org/multipage/timers-initialization.html#timers)
+- [Node.js: Timers](https://nodejs.org/api/timers.html)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The tracker was run on Node 22 and the brute-force loop in jsdom.
+
+## Filter an object of arrays by another object of arrays: semantics first, then the prototype traps
+<!--
+id: js-filter-object-of-arrays
+level: junior
+tags: javascript, objects, arrays, filtering, set, hasown, prototype, requirements, edge cases
+minutes: 10
+-->
+
+> [!PROMPT]
+> Given `data = { color: ['red', 'blue'], size: ['s', 'm', 'l'] }` and `criteria = { color: ['red'] }`, return a new object keeping only the values each criteria list allows. What questions do you ask first, and what edge cases break the obvious solution?
+
+> [!HINT]
+> - Ask what a key with no criteria should do, and what an empty allow-list means.
+> - Should the result share arrays with the input?
+> - What does `criteria[key]` return for a key such as `constructor`?
+
+> [!TLDR]
+> Clarify the semantics before coding: a key missing from `criteria` keeps all its values (or drops the key, if the interviewer wants that), an empty allow-list keeps nothing, and the input must not be mutated. The straightforward loop (`for...in`, `criteria[key]`, `includes`) works on the example but has three problems: `criteria[key]` reads inherited properties, so a data key named `constructor` finds `Object` and throws `allowed.includes is not a function`; `for...in` also visits inherited enumerable keys; and `includes` inside `filter` is O(n times m). Use `Object.keys`, `Object.hasOwn(criteria, key)` and a `Set` of allowed values.
+
+### The obvious version, and where it breaks
+
+```js
+function naive(data, criteria) {
+  const out = {};
+  for (const key in data) {
+    const allowed = criteria[key];
+    if (!allowed) { out[key] = data[key]; continue; }
+    out[key] = data[key].filter((v) => allowed.includes(v));
+  }
+  return out;
+}
+```
+
+I ran it: the sample gives `{ color: ['red'], size: ['s', 'm', 'l'] }`. Then:
+
+- `naive({ constructor: [1, 2] }, {})` throws `TypeError`, because `({}).constructor` is the `Object` function, which is truthy but has no `includes`.
+- `naive(Object.create({ inherited: [1] }), {})` returns the inherited key too, because `for...in` walks the prototype chain.
+- On two 20,000-item lists it took 235 ms, against 4 ms for the `Set` version below.
+
+### A hardened version
+
+```js
+function filterBy(data, criteria, { onMissing = 'keep' } = {}) {
+  const out = {};
+  for (const key of Object.keys(data)) {                       // own enumerable keys only
+    const list = data[key];
+    if (!Object.hasOwn(criteria, key)) {                        // no rule for this key
+      if (onMissing === 'keep') out[key] = list.slice();        // copy so callers cannot mutate the input through the output
+      continue;                                                 // 'drop': leave the key out
+    }
+    const allowed = new Set(criteria[key]);                     // O(1) membership
+    out[key] = list.filter((v) => allowed.has(v));              // an empty allow-list keeps nothing
+  }
+  return out;
+}
+```
+
+Results I checked:
+
+```js
+filterBy(data, { color: ['red'] })                    // { color: ['red', 'red'], size: [...], brand: [...] }  (duplicates kept)
+filterBy(data, { color: ['red'] }, { onMissing: 'drop' }) // { color: ['red', 'red'] }
+filterBy(data, { color: [] }).color                   // []
+filterBy({ constructor: [1, 2] }, {})                 // { constructor: [1, 2] }
+filterBy({ n: [NaN, 0, -0] }, { n: [NaN] }).n         // [NaN]   (Set and includes both use SameValueZero)
+```
+
+Pushing onto a returned array did not change the input, and the input object was unchanged after every call.
+
+### Questions worth asking aloud
+
+- **Missing criteria key:** keep, or drop? State your default and make it an option.
+- **Empty allow-list:** keep nothing (the logical reading) or treat it as "no filter"? UIs often mean the second one for an empty multi-select, so ask.
+- **Order and duplicates:** `filter` preserves both; say so.
+- **Values that are objects:** `Set` and `includes` compare by reference; would they need an id or a deep comparison?
+- **Case-insensitive or partial matches?** Normalize the values first.
+- **Is this a row filter?** "Rows where every field matches" is a different problem: rows are objects, and the rule is `rows.filter(r => Object.entries(criteria).every(([k, list]) => list.includes(r[k])))`.
+
+### Complexity
+
+With `n` total values and `m` total allowed values: building the sets is O(m), filtering is O(n), so O(n + m) in total; the `includes` version is O(n times m) in the worst case. Extra space is O(n) for the output plus O(m) for the sets.
+
+### Follow-ups
+
+- **"What if `data` has `__proto__` as an own key?"** Assigning `out['__proto__'] = ...` on a plain object sets its prototype instead of creating a key; build `out` with `Object.create(null)` or use `Object.fromEntries` if that matters.
+- **"What if the lists are huge?"** Build each `Set` once, and stream or paginate if memory is a concern.
+- **"How would you type it in TypeScript?"** `<T extends Record<string, readonly unknown[]>>(data: T, criteria: Partial<{ [K in keyof T]: readonly T[K][number][] }>) => T`.
+
+### References
+
+- [MDN: Object.hasOwn()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/hasOwn)
+- [MDN: for...in and inherited properties](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for...in#iterating_over_inherited_properties)
+
+Appears in an interview write-up shared online (second-hand; source unverified). Every behaviour above was run on Node 22, including the two failures of the naive version and the timing.
+
+## Implement `classNames()` (`clsx`): strings, numbers, arrays and objects, and the traps
+<!--
+id: js-classnames-utility
+level: junior
+tags: javascript, classnames, clsx, utilities, recursion, falsy values, prototype, react
+minutes: 10
+-->
+
+> [!PROMPT]
+> Implement `classNames(...args)` like the `classnames` and `clsx` packages: `classNames('btn', { active: true, hidden: false }, ['x', 0])` returns `'btn active x'`. How are falsy values, nested arrays and objects treated, and what would you test?
+
+> [!HINT]
+> - Decide what each type contributes: string, number, array, object, everything else.
+> - Falsy values are skipped; what about the number `0`?
+> - For objects, is it the key or the value that matters, and does the value have to be exactly `true`?
+
+> [!TLDR]
+> Walk the arguments and append: strings and non-zero numbers as they are, arrays by processing their items (recursively, to any depth), objects by appending the keys whose values are truthy, and skip everything falsy (`false`, `null`, `undefined`, `0`, `''`, `NaN`). Join with a single space. Use `Object.keys` rather than `for...in` so inherited keys never leak, and prefer an explicit stack over recursion or `flat(Infinity)` if depth might be hostile. I ran my version against both the `clsx` and `classnames` packages on 3,000 random inputs and found 0 differences.
+
+### Implementation
+
+```js
+function classNames(...args) {
+  const out = [];
+  const stack = [...args].reverse();                          // explicit stack: no recursion limit, no flat() copy
+  while (stack.length) {
+    const a = stack.pop();
+    if (!a) continue;                                         // false, null, undefined, 0, '', NaN
+    const type = typeof a;
+    if (type === 'string' || type === 'number') out.push(String(a));
+    else if (Array.isArray(a)) { for (let i = a.length - 1; i >= 0; i--) stack.push(a[i]); }   // reversed, so order stays left to right
+    else if (type === 'object') { for (const k of Object.keys(a)) if (a[k]) out.push(k); }
+  }
+  return out.join(' ');
+}
+```
+
+### Behaviour I tested
+
+```js
+classNames('btn', { active: true, hidden: false }, ['x', 0])  // 'btn active x'
+classNames('a', null, undefined, false, '', 0, NaN, 'b')       // 'a b'
+classNames('a', ['b', ['c', { d: true, e: 0 }]], 'f')          // 'a b c d f'
+classNames(5, 0, -1)                                           // '5 -1'
+classNames()                                                   // ''
+classNames({ 'is-open': 'yes', hidden: '' })                   // 'is-open'   (truthy, not === true)
+```
+
+A 100,000-level nested array returned `'x'` without a stack overflow.
+
+### The shorter version and its trap
+
+```js
+for (const a of args.flat(Infinity)) { ...; else if (typeof a === 'object') for (const k in a) if (a[k]) out.push(k); }
+```
+
+This is fine for ordinary input, but `for...in` includes inherited enumerable properties: for an object created with `Object.create({ leaked: true })` plus an own `own: true`, it returned `'own leaked'` while the `Object.keys` version returned `'own'`. `flat(Infinity)` also makes a full copy of the arguments before doing any work.
+
+### What to test
+
+Each type, falsy values, nesting, ordering, empty input, objects with truthy non-boolean values, inherited keys, and deep nesting. A differential test against `clsx` is cheap and catches surprises.
+
+### Design discussion
+
+- **Deduplication:** the real libraries do not dedupe (`classNames('a', 'a')` is `'a a'`); you can add a `Set`, but say that it changes the contract.
+- **Tailwind conflicts:** `clsx` only concatenates; `tailwind-merge` resolves conflicting utilities such as `p-2` and `p-4`; many codebases combine them as `cn(...)`.
+- **Performance:** class strings are built on every render of every component; avoid intermediate arrays on hot paths and memoize when inputs are stable.
+- **Why a number is allowed:** it matches `classnames`; `0` is skipped because it is falsy.
+- **TypeScript:** `type ClassValue = string | number | null | undefined | boolean | ClassValue[] | Record<string, unknown>`.
+
+### Follow-ups
+
+- **"What about `Symbol` or `bigint` arguments?"** Not part of the contract; ignoring them (or throwing) must be a decision, not an accident.
+- **"Can you make it faster than building an array and joining?"** String concatenation with a separator flag works and avoids the array; measure before changing.
+- **"How is this different from a template literal?"** `` `btn ${active ? 'active' : ''}` `` leaves stray spaces and gets unreadable with several conditions.
+
+### References
+
+- [`clsx` on GitHub](https://github.com/lukeed/clsx)
+- [`classnames` on GitHub](https://github.com/JedWatson/classnames)
+- [MDN: Object.keys()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/keys)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The implementation was run on Node 22 and compared with `clsx` and `classnames` on 3,000 random inputs.

@@ -563,3 +563,172 @@ function createCheckout({ payments, clock }: Deps) { /* ... */ }
 ### Guidelines
 
 Assert outcomes (rendered UI, returned values) before interactions; reset mocks between tests; avoid asserting call counts unless the call itself is the requirement (analytics, payments); add contract tests where a service boundary exists.
+
+## Build a mini Jest: `test()`, `expect()`, matchers, `describe`, hooks and async tests
+<!--
+id: build-mini-jest-test-expect
+level: senior
+tags: testing, jest, test runner, expect, matchers, object.is, floating point, async tests, describe, beforeEach, javascript
+minutes: 18
+-->
+
+> [!PROMPT]
+> Implement a tiny version of Jest: `test(name, fn)`, `expect(actual).toBe(expected)` and a `run()` that reports PASS or FAIL. Then extend it: why does `expect(0.1 + 0.2).toBe(0.3)` fail, how do you add `.not` and `toEqual`, what do `describe` and `beforeEach` add, and how do you support async tests?
+
+> [!HINT]
+> - `test` only registers; `run` executes later, catching each failure so one failing test does not stop the rest.
+> - A matcher throws when the assertion is false. What does `toBe` compare with: `===` or `Object.is`?
+> - For `.not`, have every matcher return a pass flag and let the wrapper decide whether to throw.
+
+> [!TLDR]
+> A test runner is a registry plus a loop: `test()` pushes `{ name, fn }` into a list, `expect(actual)` returns an object of matchers that throw an `Error` on failure, and `run()` calls each test inside `try/catch`, awaiting it so async tests work, and prints PASS or FAIL with the message. `toBe` uses `Object.is`, which treats `NaN` as equal to itself and `-0` as different from `0` (unlike `===`); `0.1 + 0.2` is `0.30000000000000004` in binary floating point, so use a `toBeCloseTo` matcher with a tolerance. Make matchers return `{ pass, message }` so `.not` can invert them in one place, add recursive `toEqual` for deep equality, represent `describe` as a tree of suites so `beforeEach` runs outer to inner and `afterEach` inner to outer, and race each test against a timeout so a promise that never settles fails instead of hanging the run.
+
+### Minimal version
+
+```js
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+const expect = (actual) => ({
+  toBe(expected) {
+    if (!Object.is(actual, expected)) throw new Error(`expected ${expected}, got ${actual}`);
+  },
+});
+
+async function run() {
+  for (const { name, fn } of tests) {
+    try { await fn(); console.log(`PASS ${name}`); }
+    catch (e) { console.log(`FAIL ${name}, ${e.message}`); }
+  }
+}
+```
+
+The `await` already makes async tests work; without it, a rejected promise from an async test would escape the `try/catch` and the test would show as a pass.
+
+### Why `0.1 + 0.2` fails `toBe(0.3)`
+
+`0.1` and `0.2` have no exact binary representation, and their sum is `0.30000000000000004`. `Object.is` (like `===`) requires the exact value, so the assertion fails (the minimal runner prints `expected 0.3, got 0.30000000000000004`; the fuller one below prints `expected 0.30000000000000004 to be 0.3`). Jest's `toBeCloseTo(expected, digits = 2)` passes when `Math.abs(actual - expected) < 10 ** -digits / 2`. `Number.EPSILON` works for numbers near 1, but a fixed epsilon is wrong for very large or very small values, which is why a digits-based tolerance exists.
+
+`Object.is` versus `===`: `Object.is(NaN, NaN)` is `true` (`NaN === NaN` is `false`), and `Object.is(-0, 0)` is `false` (`-0 === 0` is `true`). Jest's `toBe` follows `Object.is`; I checked both cases below.
+
+### A fuller version
+
+```js
+function createRunner() {
+  const root = { name: '', tests: [], children: [], before: [], after: [], parent: null };
+  let current = root;
+  const describe = (name, fn) => {
+    const suite = { name, tests: [], children: [], before: [], after: [], parent: current };
+    current.children.push(suite);
+    const prev = current; current = suite; fn(); current = prev;
+  };
+  const test = (name, fn) => current.tests.push({ name, fn, suite: current });
+  const beforeEach = (fn) => current.before.push(fn);
+  const afterEach = (fn) => current.after.push(fn);
+
+  const deepEqual = (a, b, seen = new WeakMap()) => {
+    if (Object.is(a, b)) return true;
+    if (typeof a !== 'object' || typeof b !== 'object' || !a || !b) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    if (seen.get(a) === b) return true; seen.set(a, b);                         // cycles
+    if (a instanceof Date) return a.getTime() === b.getTime();
+    const ka = Reflect.ownKeys(a), kb = Reflect.ownKeys(b);
+    return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k], seen));
+  };
+  const show = (v) => typeof v === 'string' ? JSON.stringify(v) : Object.is(v, -0) ? '-0'
+    : typeof v === 'object' ? JSON.stringify(v) : String(v);
+
+  const matchers = {                                                            // each returns { pass, msg }, msg is lazy
+    toBe: (a, e) => ({ pass: Object.is(a, e), msg: () => `to be ${show(e)}` }),
+    toEqual: (a, e) => ({ pass: deepEqual(a, e), msg: () => `to equal ${show(e)}` }),
+    toBeCloseTo: (a, e, digits = 2) => ({ pass: Math.abs(a - e) < Math.pow(10, -digits) / 2, msg: () => `to be close to ${e} (${digits} digits)` }),
+    toBeTruthy: (a) => ({ pass: !!a, msg: () => 'to be truthy' }),
+    toContain: (a, e) => ({ pass: a.includes(e), msg: () => `to contain ${show(e)}` }),
+    toThrow: (a, e) => {
+      try { a(); return { pass: false, msg: () => 'to throw' }; }
+      catch (err) { return { pass: e === undefined || String(err.message).includes(e), msg: () => `to throw ${e ?? ''}` }; }
+    },
+  };
+  const expect = (actual) => {
+    const build = (negate) => new Proxy({}, {
+      get(_, name) {
+        if (name === 'not') return build(!negate);                              // expect(x).not.toBe(y)
+        const m = matchers[name];
+        if (!m) throw new Error(`unknown matcher ${String(name)}`);
+        return (...args) => {
+          const { pass, msg } = m(actual, ...args);
+          if (pass === negate) throw new Error(`expected ${show(actual)}${negate ? ' not' : ''} ${msg()}`);
+        };
+      },
+    });
+    return build(false);
+  };
+
+  const withTimeout = (p, ms) => {
+    let timer;
+    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`timeout after ${ms} ms`)), ms); });
+    return Promise.race([p, timeout]).finally(() => clearTimeout(timer));       // do not leave a live timer behind
+  };
+  const chain = (s) => { const c = []; for (let x = s; x; x = x.parent) c.unshift(x); return c; };
+
+  async function run({ timeout = 200 } = {}) {
+    const results = [];
+    const visit = async (suite) => {
+      for (const t of suite.tests) {
+        const path = chain(t.suite);
+        const full = [...path.map((s) => s.name).filter(Boolean), t.name].join(' > ');
+        try {
+          for (const s of path) for (const h of s.before) await h();            // outer to inner
+          await withTimeout(Promise.resolve(t.fn()), timeout);
+          results.push({ name: full, ok: true });
+        } catch (e) {
+          results.push({ name: full, ok: false, error: e.message });
+        } finally {
+          for (const s of [...path].reverse()) for (const h of s.after) try { await h(); } catch {}   // inner to outer
+        }
+      }
+      for (const c of suite.children) await visit(c);
+    };
+    await visit(root);
+    return results;
+  }
+  return { describe, test, expect, beforeEach, afterEach, run };
+}
+```
+
+### What I ran
+
+I registered 16 tests and ran them with a 100 ms timeout: 9 passed and 7 failed, as intended.
+
+- `expect(0.1 + 0.2).toBe(0.3)` failed with `expected 0.30000000000000004 to be 0.3`; `toBeCloseTo(0.3)` passed.
+- `expect(NaN).toBe(NaN)` passed; `expect(-0).toBe(0)` failed with `expected -0 to be 0`.
+- `toEqual` passed for nested objects, arrays and `Date`s, failed for `{ a: [1, 2] }` against `{ a: [1, 3] }`, and passed for two cyclic objects.
+- `expect(1).not.toBe(2)` passed; `expect(1).not.toBe(1)` failed with `expected 1 not to be 1`.
+- An async test that waits 10 ms passed; an async test that throws failed with its message; a test returning a promise that never settles failed with `timeout after 100 ms`.
+- An unknown matcher failed with `unknown matcher toBeAwesome`.
+- For a nested test, the hook order was `outer-before, inner-before, body, inner-after, outer-after`.
+
+### What real runners add
+
+- **`describe` and hooks:** grouping, shared setup and teardown, and nested scopes; `beforeAll` and `afterAll` once per suite.
+- **Isolation:** each test file runs in its own worker or VM context, so globals and mocks do not leak; tests in a file run in order, files run in parallel.
+- **Reporters, exit codes, `--watch`, filtering (`test.only`, `test.skip`), snapshots, coverage and mocks** (`jest.fn`, module mocking, fake timers).
+- **Better diffs:** a failed `toEqual` prints a structural diff, not two `JSON.stringify` strings.
+- **Asymmetric matchers** (`expect.any(Number)`, `expect.objectContaining`) and `resolves` and `rejects` for promises.
+- **Process exit:** set a non-zero exit code when any test fails so CI notices.
+
+### Follow-ups
+
+- **"Why do matchers return `pass` instead of throwing?"** So `.not` is implemented once in the wrapper; if each matcher threw directly, you would write every matcher twice.
+- **"Why a `Proxy` for `expect`?"** It lets `.not` and unknown matchers be handled in one place; a plain object with `not` pointing at a second object of inverted matchers also works.
+- **"Why compare floats with a tolerance rather than `Number.EPSILON`?"** The gap between adjacent doubles grows with magnitude, so a relative or digits-based tolerance is safer.
+- **"How would you run tests in parallel?"** Concurrency per file with a limit, and no shared mutable state between tests; sequential within a file keeps hook order predictable.
+
+### References
+
+- [Jest: expect API](https://jestjs.io/docs/expect)
+- [MDN: Object.is()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/is)
+- [MDN: Number.EPSILON](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/EPSILON)
+- [floating-point-gui.de: What every programmer should know about floating point](https://floating-point-gui.de/)
+
+Appears in an interview write-up shared online (second-hand; source unverified; the candidate needed a hint for `test()` and the follow-ups were `.not`, `toEqual` and what `describe`/`beforeEach` add). The runner above was run on Node 22 with the 16 tests listed.
