@@ -2368,3 +2368,235 @@ Each type, falsy values, nesting, ordering, empty input, objects with truthy non
 - [MDN: Object.keys()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/keys)
 
 Appears in an interview write-up shared online (second-hand; source unverified). The implementation was run on Node 22 and compared with `clsx` and `classnames` on 3,000 random inputs.
+
+## Memoize an async function with callbacks: cache, argument equality and concurrent calls for the same data
+<!--
+id: async-memoize-callbacks
+level: senior
+tags: javascript, memoization, async, callbacks, promises, cache, in-flight deduplication, ttl, lru, cache key
+minutes: 18
+-->
+
+> [!PROMPT]
+> Implement `memoizeAsync(fn)` for a callback-style asynchronous function `fn(...args, callback)`. Repeated calls with equal arguments must not call `fn` again. Several simultaneous calls for the same data must trigger one real call and share its result. Then say what you do about errors, argument equality, expiry, memory and `clear()` during a request.
+
+> [!HINT]
+> - Two cache states, not one: a finished value and a request that is still running.
+> - A waiter list on the running entry is what stops duplicate API calls.
+> - What should happen to the entry if `fn` calls back with an error?
+> - How do you decide that `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` are the same arguments?
+
+> [!TLDR]
+> Cache an entry per key that is either pending (with a list of waiting callbacks) or done (with the values and an expiry). A call with the same key while the entry is pending just pushes its callback onto the waiters; when `fn` calls back, every waiter gets the same result and the entry becomes done. Do not cache errors (the entry is deleted so the next call retries, and the waiters all receive the error). Deliver cached results asynchronously so a callback is never sometimes synchronous and sometimes not. Build the key deliberately: `JSON.stringify(args)` conflates `undefined`, `NaN` and `null` and depends on object key order, so use a stable, tagged serialisation or let the caller supply a key function; reference equality is the alternative. Guard against a function that calls back twice, against a `clear()` that happens while a request is in flight (the late result must not repopulate the cache), and bound memory with a TTL and a maximum size. For promises, caching the promise itself gives you in-flight deduplication for free; delete it on rejection.
+
+### Implementation
+
+```js
+// value-based key: sorts object keys and keeps undefined, NaN, -0 and bigint distinct from null and 0
+const stableKey = (args) => JSON.stringify(args, function replacer(k, v) {
+  if (v === undefined) return '__undefined__';
+  if (typeof v === 'number' && !Number.isFinite(v)) return `__num:${v}__`;
+  if (Object.is(v, -0)) return '__-0__';
+  if (typeof v === 'bigint') return `__big:${v}__`;
+  if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]]));
+  return v;
+});
+
+function memoizeAsync(fn, { key = stableKey, ttl = Infinity, max = Infinity, now = Date.now } = {}) {
+  const cache = new Map();                                   // key -> { pending, waiters } | { values, expires }
+  function memoized(...args) {
+    const cb = args.pop();
+    if (typeof cb !== 'function') throw new TypeError('last argument must be a callback');
+    const k = key(args);
+    const hit = cache.get(k);
+    if (hit && !hit.pending && hit.expires > now()) {          // fresh result
+      cache.delete(k); cache.set(k, hit);                      // refresh recency (a Map keeps insertion order)
+      queueMicrotask(() => cb(null, ...hit.values));           // always asynchronous: no sync/async split behaviour
+      return;
+    }
+    if (hit?.pending) { hit.waiters.push(cb); return; }        // same call already in flight: wait for it
+    const entry = { pending: true, waiters: [cb] };
+    cache.set(k, entry);
+    let settled = false;
+    fn.call(this, ...args, (err, ...values) => {
+      if (settled) return; settled = true;                     // ignore a buggy second callback
+      const current = cache.get(k) === entry;                  // false if clear() ran while we were waiting
+      if (err || !current) { if (current) cache.delete(k); }   // never cache failures
+      else {
+        cache.set(k, { values, expires: now() + ttl });
+        while (cache.size > max) cache.delete(cache.keys().next().value);   // evict the least recently used
+      }
+      for (const w of entry.waiters) w(err ?? null, ...values);
+    });
+  }
+  memoized.clear = () => cache.clear();
+  memoized.size = () => cache.size;
+  return memoized;
+}
+```
+
+Promise version: the promise is the cache entry.
+
+```js
+function memoizePromise(fn, { key = stableKey } = {}) {
+  const cache = new Map();
+  return function (...args) {
+    const k = key(args);
+    if (!cache.has(k)) {
+      const p = Promise.resolve(fn.apply(this, args)).catch((e) => { cache.delete(k); throw e; });   // do not cache rejections
+      cache.set(k, p);
+    }
+    return cache.get(k);
+  };
+}
+```
+
+### What I ran
+
+- Three simultaneous calls with the same id made one call to `fn`; all three callbacks received the same object. A later call was served from the cache, with the callback never running synchronously. A different id made a second real call.
+- `{ a: 1, b: [1, 2] }` and `{ b: [1, 2], a: 1 }` shared one entry; `undefined` and `null` were separate entries; two `NaN` calls shared one. With the naive key, `JSON.stringify([undefined])` and `JSON.stringify([null])` are the same string, `[NaN]` also gives `[null]`, and `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` give different strings.
+- Two simultaneous calls where `fn` failed both received the error after one attempt; the next call tried again and succeeded.
+- A function that called back twice delivered only its first result.
+- With an injected clock and `ttl: 100`, a call at t = 50 was cached and a call at t = 150 hit `fn` again.
+- With `max: 2` and the calls 1, 2, 1, 3, the entry for 2 was evicted (3 real calls so far; calling 1 again was cached, calling 2 again was a new call).
+- `clear()` during a request: the late result did not repopulate the cache (`size()` was 0 and the next call hit `fn` again).
+- `this` was preserved, and a callback that called the memoized function again from inside itself worked.
+- The promise version made one call for three simultaneous calls and retried after rejections.
+
+### Decisions to say out loud
+
+- **Argument equality.** Reference equality (what `memoize-one` does) treats two equal-looking objects as different and is cheap and safe; serialising is by value but costs time on large arguments, and it cannot see functions, `Map`, `Set`, `Date` details or cycles. Offer a `key` option instead of guessing for the caller.
+- **Never sometimes-sync.** If cached hits ran the callback immediately but misses ran it later, callers would see two different orderings. Always defer.
+- **Errors.** Failed requests are not cached, but all waiters of that request get the error; retries and negative caching with a short TTL are product decisions.
+- **Staleness.** `ttl` is simple; stale-while-revalidate (serve the old value, refresh in the background) is what libraries such as SWR and TanStack Query do.
+- **Memory.** An unbounded `Map` is a leak; `max` with least-recently-used eviction, or a `WeakRef`/`WeakMap` when keys are objects.
+- **Cancellation.** If one of several waiters leaves, the shared request should continue; if all leave, you may abort it (reference counting plus an `AbortSignal`).
+- **Multiple instances.** This cache is per process or per tab; sharing it across servers needs Redis or an HTTP cache with the same key rules.
+
+### Follow-ups
+
+- **"Why store waiters instead of the promise?"** The prompt uses callbacks; with promises, storing the promise is the same idea and shorter.
+- **"How would you test it without real timers?"** Control `fn` with callbacks you invoke by hand and inject `now`, as above.
+- **"What if the result is huge?"** Cache by reference, bound by size rather than count, or store only a handle.
+
+### References
+
+- [MDN: Map](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map)
+- [MDN: queueMicrotask()](https://developer.mozilla.org/en-US/docs/Web/API/Window/queueMicrotask)
+- [HTTP Cache-Control: stale-while-revalidate (RFC 5861)](https://datatracker.ietf.org/doc/html/rfc5861)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The implementation was run on Node 22 with the cases listed above.
+
+## A promise pool whose concurrency limit changes while it runs
+<!--
+id: dynamic-concurrency-limiter
+level: senior
+tags: javascript, promises, concurrency, rate limiting, backpressure, pool, aimd, async
+minutes: 16
+-->
+
+> [!PROMPT]
+> Implement a utility that runs an array of async tasks while enforcing a concurrency limit that can change during execution: `const pool = createPool(tasks, { limit: 2 }); pool.setLimit(5);`. What should happen when the limit goes up, when it goes down, and when it reaches 0?
+
+> [!HINT]
+> - Think of one function, `pump()`, that starts tasks until `active` reaches the current limit. When is it called?
+> - Lowering the limit must not cancel work that is already running.
+> - Why does raising the limit need an explicit `pump()` call, while lowering it does not?
+
+> [!TLDR]
+> Keep three numbers (`next` task index, `active` count, current `max`) and one function, `pump()`, that starts tasks while `active < max`. Call `pump()` at the start, whenever a task finishes, and inside `setLimit`. Raising the limit therefore starts new tasks immediately; lowering it never cancels anything: running tasks finish, and new ones start only once `active` has dropped below the new limit. A limit of 0 pauses the pool and a later `setLimit(n)` resumes it. Validate the limit (a non-negative integer or `Infinity`), convert synchronous throws into rejections, store results by index so order is preserved, and decide how failures are reported (this version records fulfilled or rejected per task, like `Promise.allSettled`, and does not stop on the first error; the abort-on-first-error variant is in the pool question with `AbortSignal`).
+
+### Implementation
+
+```js
+const validLimit = (n) => {
+  if (!(n === Infinity || (Number.isInteger(n) && n >= 0))) throw new RangeError(`limit must be a non-negative integer or Infinity, got ${n}`);
+  return n;
+};
+
+function createPool(tasks, { limit = 3 } = {}) {
+  let max = validLimit(limit);
+  let next = 0, active = 0, finished = 0;
+  const results = new Array(tasks.length);
+  let resolveAll; const done = new Promise((r) => { resolveAll = r; });
+  const stats = { peak: 0 };
+
+  function pump() {
+    while (active < max && next < tasks.length) {          // fill up to the CURRENT limit
+      const i = next++;
+      active++; stats.peak = Math.max(stats.peak, active);
+      Promise.resolve().then(tasks[i]).then(                 // a synchronous throw becomes a rejection
+        (value) => { results[i] = { status: 'fulfilled', value }; },
+        (reason) => { results[i] = { status: 'rejected', reason }; },
+      ).finally(() => {
+        active--; finished++;
+        if (finished === tasks.length) resolveAll(results);
+        else pump();                                          // a slot freed up: start more, if the limit allows
+      });
+    }
+  }
+  if (tasks.length === 0) resolveAll(results); else pump();
+  return {
+    done,
+    setLimit(n) { max = validLimit(n); pump(); },            // raising starts tasks now; lowering takes effect as tasks finish
+    get limit() { return max; }, get active() { return active; }, get waiting() { return tasks.length - next; }, stats,
+  };
+}
+```
+
+`tasks` is an array of functions that return promises (not promises, which would already be running).
+
+### What I ran
+
+I controlled every task by hand (each returns a promise I resolve myself), with 12 tasks:
+
+- Starting at limit 2, exactly tasks 0 and 1 started. `setLimit(5)` started tasks 2, 3 and 4 at once (5 active).
+- `setLimit(1)` with 5 running: nothing was cancelled. After one task finished, `active` was 4 and no new task started; after three more, `active` was 1 and still nothing new; when the last of the original five finished, exactly one new task started.
+- `setLimit(0)` and then finishing the running task: `active` was 0 and nothing started (paused). `setLimit(3)` started three tasks; `setLimit(Infinity)` started the rest.
+- All 12 results came back in input order, as `{ status, value }` objects.
+- A synchronous throw and a rejected promise were both recorded as `rejected`, and the other tasks still ran.
+- An empty array resolved to `[]`. The limits `-1`, `1.5`, `NaN`, `'3'` and `null` all threw `RangeError`.
+- Under random limit changes (0 to 5 every 2 ms, 400 tasks), a task only ever started while `active` was at most the limit in force (0 violations) and all 400 ran.
+
+### Why the limit might change
+
+- **Server pushback:** halve the limit on `429` or `503`, add one on success (additive increase, multiplicative decrease, as TCP does). I checked the arithmetic: from 4, two successes give 5 and 6, then three failures give 3, 1 and 1 (floored at the minimum).
+
+```js
+function aimd({ min = 1, max = 20, start = 4 } = {}) {
+  let limit = start;
+  return {
+    get limit() { return limit; },
+    success() { limit = Math.min(max, limit + 1); return limit; },
+    failure() { limit = Math.max(min, Math.floor(limit / 2)); return limit; },
+  };
+}
+// in a task wrapper: on success call pool.setLimit(c.success()), on a 429 call pool.setLimit(c.failure())
+```
+
+- **Device conditions:** fewer parallel downloads on a slow network or when the tab is hidden.
+- **User control:** a "pause" button (limit 0) or a speed slider in a bulk uploader.
+- **Server capacity signals:** `Retry-After`, queue depth or a latency target.
+
+### Edge cases and design choices
+
+- **Lowering is lazy.** Killing running work would waste it and cannot be done for promises anyway; if you need cancellation, pass an `AbortSignal` to the tasks.
+- **Fairness and order.** Tasks start in array order; priorities need a heap, as in the task-queue question.
+- **Error policy.** `allSettled`-style here; fail-fast needs a flag that stops `pump()`.
+- **Unbounded `peak`.** `stats.peak` shows the highest concurrency reached, which is handy in tests.
+- **Dynamic task sources.** If tasks arrive over time, switch to a queue with `run(task)` that returns a promise, and keep `pump()` the same.
+- **A stuck task** holds a slot forever; per-task timeouts belong in the task wrapper.
+
+### Follow-ups
+
+- **"Why `Promise.resolve().then(task)` instead of calling `task()`?"** It turns a synchronous throw into a rejection and avoids running task code inside `pump()`'s loop.
+- **"What if `setLimit` is called from inside a task?"** It works: `max` changes and `pump()` runs, possibly starting more tasks before the current one returns.
+- **"How is this different from `p-limit`?"** `p-limit` takes jobs over time and exposes a `limit.concurrency` property you can read and set; this version takes a fixed array and gives you results.
+
+### References
+
+- [MDN: Promise.allSettled()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled)
+- [sindresorhus/p-limit](https://github.com/sindresorhus/p-limit)
+- [Additive increase / multiplicative decrease](https://en.wikipedia.org/wiki/Additive_increase/multiplicative_decrease)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The pool and the limit arithmetic were run on Node 22 with hand-controlled tasks and a random limit-change stress test.
