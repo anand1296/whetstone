@@ -62,6 +62,7 @@ var Features = []Feature{
 	{"levelOverview", "Level breakdown", "The Senior / Lead / Principal progress cards on the overview.", true},
 	{"howItsBuilt", "How it's built", "Walkthroughs of how each feature of this app was built: architecture, code links and decisions (bottom of the sidebar).", true},
 	{"contribute", "Contribute", "The Contribute page: propose questions from your interviews (reviewed by admins) and how to send code changes.", true},
+	{"mockInterview", "Mock interview", "The Mock interview page: a friendly practice round of random questions for a role, with a gentle pace guide and saved results. Written-answer feedback also needs an AI key.", true},
 	{"emailReminders", "Email reminders", "Lets people opt in to progress reminders by email (each person chooses, default off). Needs SMTP settings on the server.", true},
 }
 

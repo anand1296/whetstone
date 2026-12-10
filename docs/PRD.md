@@ -73,6 +73,7 @@ Senior, lead and principal frontend interviews cover a wide surface: JavaScript 
 8. **Settings**: theme (system/light/dark), practice mode, export (copy/download JSON), import (merge/replace), reset with confirmation.
 9. **Deep links**: `#<topic-id>` and `#<question-id>` open the right topic and question.
 10. **Persistence**: survives reloads; syncs across tabs; syncs across devices where the host provides per-user storage.
+11. **Mock interview**: a friendly practice round of random questions for a chosen role, with a gentle pace guide (never a hard limit), kind self-rating or AI feedback on a written answer, and saved results.
 
 ## 6. Non-functional requirements
 

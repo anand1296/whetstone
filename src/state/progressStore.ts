@@ -4,10 +4,13 @@
  */
 import { createStore } from './createStore.ts';
 import type { ReviewGrade } from '../lib/srs.ts';
+import type { MockResult } from '../lib/mock.ts';
 import {
   deletePlan,
   EMPTY_PROGRESS,
+  mergeMocks,
   mergePlans,
+  recordMock,
   mergeProgress,
   progressEquals,
   recordReview,
@@ -21,6 +24,7 @@ import { loadProgress, onOtherTabWrite, PROGRESS_KEY, readJson, removeKey, saveP
 import { flushServerSync, startCloudSync, startServerSync } from './persistence/cloudSync.ts';
 import { computeSummary } from './summary.ts';
 import { getContent } from '../content/index.ts';
+import { SESSION_KEY } from './mockSession.ts';
 
 export const progressStore = createStore<ProgressState>(EMPTY_PROGRESS);
 
@@ -41,12 +45,16 @@ export const progressActions = {
   },
   importProgress(incoming: ProgressState, mode: 'merge' | 'replace'): void {
     // Replacing swaps the question progress; plans are merged so an old export without plans cannot wipe them.
-    progressStore.setState((s) => (mode === 'merge' ? mergeProgress(s, incoming) : { ...incoming, plans: mergePlans(s.plans, incoming.plans) }));
+    progressStore.setState((s) => (mode === 'merge' ? mergeProgress(s, incoming) : { ...incoming, plans: mergePlans(s.plans, incoming.plans), mocks: mergeMocks(s.mocks, incoming.mocks) }));
   },
   /** Creates or updates a plan. Returns false when it was rejected (empty name, too many plans). */
   savePlan(plan: { id: string; name: string; facets: readonly string[] }): boolean {
     progressStore.setState((s) => savePlan(s, plan, now()));
     return progressStore.getState().plans[plan.id]?.deleted === false;
+  },
+  /** Stores a finished mock interview. Results are written once and never edited. */
+  recordMock(result: MockResult): void {
+    progressStore.setState((s) => recordMock(s, result));
   },
   deletePlan(id: string): void {
     progressStore.setState((s) => deletePlan(s, id, now()));
@@ -63,7 +71,7 @@ export const progressActions = {
       for (const id of Object.keys(s.questions)) {
         questions[id] = { done: false, doneAt: null, stage: 0, dueAt: null, notes: '', updatedAt: t };
       }
-      return { version: 1, questions, plans: s.plans, lastVisit: null };
+      return { version: 1, questions, plans: s.plans, mocks: s.mocks, lastVisit: null };
     });
   },
 };
@@ -114,4 +122,5 @@ export async function forgetLocalProgress(): Promise<void> {
   await flushServerSync(progressStore);
   removeKey(PROGRESS_KEY);
   removeKey(OWNER_KEY);
+  removeKey(SESSION_KEY);
 }

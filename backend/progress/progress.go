@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -24,6 +25,12 @@ const (
 	PlanNameLimit    = 60
 	MaxPlanFacets    = 20
 	MaxFacetIDLength = 40
+
+	// Mock interviews: finished rounds kept per person (the newest MaxMocks).
+	MaxMocks       = 30
+	MaxMockItems   = 20
+	MaxMockSeconds = 6 * 3600
+	MaxMockRole    = 40
 )
 
 // Question is one question's progress. Field names match the TypeScript model.
@@ -54,17 +61,38 @@ type Plan struct {
 	Deleted   bool     `json:"deleted"`
 }
 
+// MockItem is one question in a finished mock interview.
+type MockItem struct {
+	QuestionID  string `json:"questionId"`
+	PaceSeconds int    `json:"paceSeconds"`
+	UsedSeconds int    `json:"usedSeconds"`
+	Score       int    `json:"score"`
+}
+
+// MockResult is a finished mock interview. The map key is its id. Results are written once;
+// mode is "self" (rated by the learner) or "ai" (written answer with feedback).
+type MockResult struct {
+	Role       string     `json:"role"`
+	Mode       string     `json:"mode"`
+	StartedAt  float64    `json:"startedAt"`
+	FinishedAt float64    `json:"finishedAt"`
+	Items      []MockItem `json:"items"`
+	UpdatedAt  float64    `json:"updatedAt"`
+	ID         string     `json:"id"`
+}
+
 // Doc is a whole progress document.
 type Doc struct {
-	Version   int                 `json:"version"`
-	Questions map[string]Question `json:"questions"`
-	Plans     map[string]Plan     `json:"plans"`
-	LastVisit *LastVisit          `json:"lastVisit"`
+	Version   int                   `json:"version"`
+	Questions map[string]Question   `json:"questions"`
+	Plans     map[string]Plan       `json:"plans"`
+	Mocks     map[string]MockResult `json:"mocks"`
+	LastVisit *LastVisit            `json:"lastVisit"`
 }
 
 // Empty returns a document with no progress.
 func Empty() Doc {
-	return Doc{Version: 1, Questions: map[string]Question{}, Plans: map[string]Plan{}}
+	return Doc{Version: 1, Questions: map[string]Question{}, Plans: map[string]Plan{}, Mocks: map[string]MockResult{}}
 }
 
 // ErrInvalid means the input is not a progress document at all.
@@ -149,6 +177,15 @@ func FromMap(envelope map[string]any) (Doc, error) {
 			}
 		}
 	}
+	// Mock interviews are optional too; keep the newest MaxMocks, like the browser does.
+	if mocks, ok := envelope["mocks"].(map[string]any); ok {
+		for id, value := range mocks {
+			if mock, ok := parseMock(id, value); ok {
+				doc.Mocks[id] = mock
+			}
+		}
+		doc.Mocks = newestMocks(doc.Mocks)
+	}
 	if visit, ok := envelope["lastVisit"].(map[string]any); ok {
 		section, okSection := visit["sectionId"].(string)
 		at, okAt := visit["at"].(float64)
@@ -208,6 +245,84 @@ func parsePlan(id string, value any) (Plan, bool) {
 	return Plan{Name: name, Facets: facets, CreatedAt: createdAt, UpdatedAt: updatedAt}, true
 }
 
+func clampInt(v any, max float64) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || !finite(f) {
+		return 0, false
+	}
+	return int(math.Min(max, math.Max(0, math.Round(f)))), true
+}
+
+func parseMockItem(value any) (MockItem, bool) {
+	entry, ok := value.(map[string]any)
+	if !ok {
+		return MockItem{}, false
+	}
+	id, _ := entry["questionId"].(string)
+	pace, okPace := clampInt(entry["paceSeconds"], MaxMockSeconds)
+	used, okUsed := clampInt(entry["usedSeconds"], MaxMockSeconds)
+	score, okScore := clampInt(entry["score"], 100)
+	if id == "" || len(id) > MaxIDLength || !okPace || !okUsed || !okScore {
+		return MockItem{}, false
+	}
+	return MockItem{QuestionID: id, PaceSeconds: pace, UsedSeconds: used, Score: score}, true
+}
+
+// parseMock validates one mock result the way parseMock does in the browser.
+func parseMock(id string, value any) (MockResult, bool) {
+	entry, ok := value.(map[string]any)
+	if !ok || id == "" || len(id) > MaxIDLength {
+		return MockResult{}, false
+	}
+	role, _ := entry["role"].(string)
+	mode, _ := entry["mode"].(string)
+	started, okStarted := entry["startedAt"].(float64)
+	finished, okFinished := entry["finishedAt"].(float64)
+	list, okList := entry["items"].([]any)
+	if role == "" || len(role) > MaxMockRole || (mode != "self" && mode != "ai") || !okStarted || !okFinished || !finite(started) || !finite(finished) || !okList {
+		return MockResult{}, false
+	}
+	items := []MockItem{}
+	for i, raw := range list {
+		if i >= MaxMockItems {
+			break
+		}
+		if item, ok := parseMockItem(raw); ok {
+			items = append(items, item)
+		}
+	}
+	if len(items) == 0 {
+		return MockResult{}, false
+	}
+	updated := finished
+	if u, ok := entry["updatedAt"].(float64); ok && finite(u) {
+		updated = u
+	}
+	return MockResult{ID: id, Role: role, Mode: mode, StartedAt: started, FinishedAt: finished, Items: items, UpdatedAt: updated}, true
+}
+
+// newestMocks keeps the MaxMocks most recent results (ties by id), so every replica keeps the same ones.
+func newestMocks(mocks map[string]MockResult) map[string]MockResult {
+	if len(mocks) <= MaxMocks {
+		return mocks
+	}
+	list := make([]MockResult, 0, len(mocks))
+	for _, m := range mocks {
+		list = append(list, m)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].FinishedAt != list[j].FinishedAt {
+			return list[i].FinishedAt > list[j].FinishedAt
+		}
+		return list[i].ID < list[j].ID
+	})
+	out := make(map[string]MockResult, MaxMocks)
+	for _, m := range list[:MaxMocks] {
+		out[m.ID] = m
+	}
+	return out
+}
+
 // Merge combines two replicas: per question the newest updatedAt wins, ties keep a.
 func Merge(a, b Doc) Doc {
 	out := Empty()
@@ -233,6 +348,16 @@ func Merge(a, b Doc) Doc {
 			out.Plans[id] = incoming
 		}
 	}
+	merged := map[string]MockResult{}
+	for id, m := range a.Mocks {
+		merged[id] = m
+	}
+	for id, incoming := range b.Mocks {
+		if existing, ok := merged[id]; !ok || incoming.UpdatedAt > existing.UpdatedAt {
+			merged[id] = incoming
+		}
+	}
+	out.Mocks = newestMocks(merged)
 	out.LastVisit = a.LastVisit
 	if b.LastVisit != nil && (out.LastVisit == nil || b.LastVisit.At > out.LastVisit.At) {
 		out.LastVisit = b.LastVisit

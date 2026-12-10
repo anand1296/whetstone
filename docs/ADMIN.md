@@ -183,3 +183,7 @@ Community submissions may arrive as a **question only** (shown with a "No answer
 - Drafts only fill the editor. Nothing changes in the app until you review the text and **Approve** or **Save**, which validates it like any other answer, so the app updates only after a human has read it.
 - Verify facts and code; the draft is a starting point.
 - The button appears only when `ANTHROPIC_API_KEY` is set in the deployment's environment variables (Vercel: Project, Settings, Environment Variables, then redeploy). Usage is capped by `AI_DAILY_LIMIT` (default 40 per rolling 24 hours) and shown next to the button.
+
+## Mock interview feedback (written answers)
+
+Learners can practise on the **Mock interview** page. Saying answers out loud and rating yourself needs nothing. The **Write it down** option, which returns written feedback, needs the same `ANTHROPIC_API_KEY` as the AI drafts above, and a signed-in learner. It spends your key, so it has its own budgets, separate from the drafting one: `MOCK_AI_USER_DAILY_LIMIT` (default 25 requests per person per rolling 24 hours) and `MOCK_AI_DAILY_LIMIT` (default 300 across everyone). When a limit is reached the learner is told kindly and can still rate their own answers. You can switch the whole page off under **Features & settings → Mock interview**.

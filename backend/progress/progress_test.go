@@ -181,3 +181,77 @@ func TestMergePlansLastWriterWinsAndTombstonesWin(t *testing.T) {
 		t.Fatal("a newer tombstone must beat an older live plan")
 	}
 }
+
+func mockJSON(id string, finishedAt float64) map[string]any {
+	return map[string]any{
+		"role": "backend", "mode": "self", "startedAt": finishedAt - 100, "finishedAt": finishedAt, "updatedAt": finishedAt,
+		"items": []any{map[string]any{"questionId": "q1", "paceSeconds": 180, "usedSeconds": 95, "score": 50}},
+	}
+}
+
+func TestParseMocksValidatesAndClamps(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"version": 1, "questions": map[string]any{},
+		"mocks": map[string]any{
+			"good":     mockJSON("good", 1000),
+			"bad-mode": map[string]any{"role": "backend", "mode": "robot", "startedAt": 1, "finishedAt": 2, "items": []any{map[string]any{"questionId": "q", "paceSeconds": 1, "usedSeconds": 1, "score": 1}}},
+			"no-items": map[string]any{"role": "backend", "mode": "self", "startedAt": 1, "finishedAt": 2, "items": []any{}},
+			"clamped": map[string]any{"role": "sre", "mode": "ai", "startedAt": 1, "finishedAt": 2, "items": []any{
+				map[string]any{"questionId": "q", "paceSeconds": -5, "usedSeconds": 99999999, "score": 250.6},
+				map[string]any{"questionId": "", "paceSeconds": 1, "usedSeconds": 1, "score": 1},
+			}},
+		},
+	})
+	doc, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Mocks) != 2 {
+		t.Fatalf("expected 2 valid mocks, got %+v", doc.Mocks)
+	}
+	c := doc.Mocks["clamped"]
+	if len(c.Items) != 1 || c.Items[0].PaceSeconds != 0 || c.Items[0].UsedSeconds != MaxMockSeconds || c.Items[0].Score != 100 {
+		t.Fatalf("not clamped: %+v", c)
+	}
+	// A document from before mock interviews existed has none.
+	old, err := Parse([]byte(`{"version":1,"questions":{}}`))
+	if err != nil || len(old.Mocks) != 0 {
+		t.Fatalf("old document: %+v %v", old, err)
+	}
+}
+
+func TestMocksKeepTheNewestAndMergeConverges(t *testing.T) {
+	many := map[string]any{}
+	for i := 0; i < MaxMocks+10; i++ {
+		id := "m" + string(rune('A'+i%26)) + string(rune('a'+i/26))
+		many[id] = mockJSON(id, float64(1000+i))
+	}
+	raw, _ := json.Marshal(map[string]any{"version": 1, "questions": map[string]any{}, "mocks": many})
+	doc, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Mocks) != MaxMocks {
+		t.Fatalf("kept %d", len(doc.Mocks))
+	}
+	for _, m := range doc.Mocks {
+		if m.FinishedAt < 1010 {
+			t.Fatalf("an old mock survived: %+v", m)
+		}
+	}
+
+	a, b := Empty(), Empty()
+	a.Mocks["x"] = MockResult{ID: "x", Role: "backend", Mode: "self", FinishedAt: 5, UpdatedAt: 5, Items: []MockItem{{QuestionID: "q", Score: 10}}}
+	b.Mocks["x"] = MockResult{ID: "x", Role: "backend", Mode: "self", FinishedAt: 5, UpdatedAt: 9, Items: []MockItem{{QuestionID: "q", Score: 90}}}
+	b.Mocks["y"] = MockResult{ID: "y", Role: "sre", Mode: "ai", FinishedAt: 7, UpdatedAt: 7, Items: []MockItem{{QuestionID: "q", Score: 40}}}
+	ab, ba := Merge(a, b), Merge(b, a)
+	if !reflect.DeepEqual(ab, ba) {
+		t.Fatalf("merge is not commutative:\n%+v\n%+v", ab, ba)
+	}
+	if len(ab.Mocks) != 2 || ab.Mocks["x"].Items[0].Score != 90 {
+		t.Fatalf("newer copy should win: %+v", ab.Mocks)
+	}
+	if !reflect.DeepEqual(Merge(ab, a), ab) {
+		t.Fatal("merge is not idempotent")
+	}
+}

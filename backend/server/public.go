@@ -80,6 +80,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 		"announcement": snap.announcement,
 		"auth":         map[string]bool{"github": s.github.Configured(), "dev": s.cfg.DevLogin},
 		"email":        s.mailer.Configured(),
+		"mockAI":       s.ai != nil,
 		"user":         nil,
 		"content":      nil,
 		"locked":       false,
