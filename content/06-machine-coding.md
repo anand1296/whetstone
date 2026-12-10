@@ -1,7 +1,7 @@
 ---
 id: machine-coding
 title: Machine Coding
-description: Timed UI builds done to a senior bar: accessible typeahead, virtual list, modal, OTP input, undo/redo, infinite feed, accurate timers, an uploader, a kanban board and a queued progress bar.
+description: Timed UI builds done to a senior bar: accessible typeahead, virtual list, modal, OTP input, undo/redo, infinite feed, accurate timers, an uploader, a kanban board (React and vanilla), a config-driven form builder, a checkers game and a queued progress bar.
 facets: frontend, javascript, react, machine-coding
 ---
 
@@ -3550,3 +3550,702 @@ With four sample tasks: the pure function returned ids 1 and 4 for `"  REPORT "`
 - [React: Sharing State Between Components](https://react.dev/learn/sharing-state-between-components)
 
 Appears in an interview write-up shared online (second-hand; source unverified). The explanation is my own; the function and component were run in a React 19 test.
+
+## Build a Kanban board with vanilla JavaScript and CSS (no framework): state, one render, delegated events, drag and drop
+<!--
+id: kanban-vanilla-js
+level: lead
+tags: machine coding, vanilla javascript, kanban, html drag and drop, event delegation, dom rendering, localstorage, accessibility, no framework
+minutes: 60
+-->
+
+> [!PROMPT]
+> Build a working Kanban board using only vanilla JavaScript and CSS, with no React and no libraries. Users can add cards to columns, delete cards, and move cards between and within columns. Say how you structure the code so the DOM never drifts from the data, and what makes native drag and drop hard.
+
+> [!HINT]
+> - Keep the data in one plain object and change it only through small pure functions such as `addCard` and `moveCard`.
+> - One `render(state)` function rebuilds the DOM from the data; no other code touches the DOM tree.
+> - Attach event listeners once, to the root, and find the card with `event.target.closest(...)` (event delegation); the cards are recreated on every render.
+> - A drop needs `preventDefault()` on `dragover`. Where do you compute the drop position?
+
+> [!TLDR]
+> Without a framework you rebuild what React gave you, in three small parts. State is plain data (`columns` with ordered `cardIds`, plus a `cards` map) changed only by pure functions, where `moveCard` is the interesting one. A single `render()` builds the DOM from the state (with `textContent`, so user text can never become HTML) and restores focus afterwards, because re-rendering destroys it. Events use delegation: one listener per event type on the root, so re-rendering never loses a handler. Native drag and drop has sharp edges: `dragover` must be cancelled or `drop` never fires, `dataTransfer.getData` cannot be read during `dragover` (keep the dragged id in a variable), Firefox needs `setData`, the drop index comes from comparing the pointer with the midpoints of the other cards, and touch screens do not fire these events at all. Add a keyboard path (`Alt` plus arrow keys here), validate what you read back from `localStorage`, and keep working when storage throws.
+
+### Structure
+
+```text
+state (plain object)  --pure functions-->  new state  --commit()-->  save to localStorage  +  render()
+        ^                                                                     |
+        +---------- event handlers (delegated on the root) <------------------+
+```
+
+### The code (one module)
+
+```js
+// ---------- state: plain data and pure functions ----------
+let counter = 0;
+const newId = () => `card-${Date.now().toString(36)}-${++counter}`;
+export const emptyBoard = () => ({
+  columns: [{ id: 'todo', title: 'To do', cardIds: [] }, { id: 'doing', title: 'Doing', cardIds: [] }, { id: 'done', title: 'Done', cardIds: [] }],
+  cards: {},
+});
+
+export function addCard(state, columnId, text) {
+  const trimmed = text.trim();
+  if (!trimmed) return state;                                              // same reference: nothing changed
+  const id = newId();
+  return {
+    cards: { ...state.cards, [id]: { id, text: trimmed } },
+    columns: state.columns.map((c) => (c.id === columnId ? { ...c, cardIds: [...c.cardIds, id] } : c)),
+  };
+}
+export function deleteCard(state, cardId) {
+  const { [cardId]: _gone, ...cards } = state.cards;
+  return { cards, columns: state.columns.map((c) => ({ ...c, cardIds: c.cardIds.filter((id) => id !== cardId) })) };
+}
+// toIndex is the insertion position in the target list WITHOUT the moving card in it
+export function moveCard(state, cardId, toColumnId, toIndex) {
+  const from = state.columns.find((c) => c.cardIds.includes(cardId));
+  const to = state.columns.find((c) => c.id === toColumnId);
+  if (!from || !to) return state;
+  const without = from.cardIds.filter((id) => id !== cardId);
+  const index = Math.max(0, Math.min(toIndex, (from === to ? without : to.cardIds).length));
+  if (from === to && from.cardIds[index] === cardId) return state;        // dropped where it already is: no change, no save
+  return {
+    ...state,
+    columns: state.columns.map((c) => {
+      if (c === from && c === to) return { ...c, cardIds: [...without.slice(0, index), cardId, ...without.slice(index)] };
+      if (c === from) return { ...c, cardIds: without };
+      if (c === to) return { ...c, cardIds: [...c.cardIds.slice(0, index), cardId, ...c.cardIds.slice(index)] };
+      return c;
+    }),
+  };
+}
+// pointer y against the rectangles of the cards that are NOT being dragged: the first card whose midpoint is below the pointer
+export function indexFromPointer(rects, y) {
+  const i = rects.findIndex((r) => y < r.top + r.height / 2);
+  return i === -1 ? rects.length : i;
+}
+function validate(raw) {                                                   // never trust storage
+  try {
+    const s = JSON.parse(raw);
+    const ids = new Set(Object.keys(s.cards));
+    const used = s.columns.flatMap((c) => c.cardIds);
+    const ok = Array.isArray(s.columns) && s.columns.every((c) => typeof c.id === 'string' && typeof c.title === 'string' && Array.isArray(c.cardIds))
+      && used.every((id) => ids.has(id)) && new Set(used).size === used.length && Object.values(s.cards).every((c) => typeof c.text === 'string');
+    return ok ? s : null;
+  } catch { return null; }
+}
+
+// ---------- view: one render() from state to DOM, and ONE set of delegated listeners ----------
+export function mountKanban(root, { storage = globalThis.localStorage, key = 'kanban:v1' } = {}) {
+  const doc = root.ownerDocument;
+  let state = validate(storage?.getItem(key) ?? 'null') ?? emptyBoard();
+  let dragId = null;                                                       // dataTransfer.getData() is unreadable during dragover, so remember it
+
+  const el = (tag, { dataset, ...props } = {}, ...kids) => { const n = Object.assign(doc.createElement(tag), props); Object.assign(n.dataset, dataset); n.append(...kids); return n; };
+
+  function commit(next) {
+    if (next === state) return;
+    state = next;
+    try { storage?.setItem(key, JSON.stringify(state)); } catch { /* quota or private mode: keep working in memory */ }
+    render();
+  }
+
+  function render() {
+    const focusedId = doc.activeElement?.closest?.('[data-card-id]')?.dataset.cardId;      // re-rendering destroys focus: remember it
+    root.replaceChildren(el('div', { className: 'board' }, ...state.columns.map((col) =>
+      el('section', { className: 'column' },
+        el('h2', { textContent: `${col.title} (${col.cardIds.length})` }),
+        el('div', { className: 'cards', role: 'list', dataset: { columnId: col.id } }, ...col.cardIds.map((id) => el('article', {
+          className: 'card', draggable: true, tabIndex: 0, role: 'listitem', textContent: state.cards[id].text,     // textContent: user text is never parsed as HTML
+          dataset: { cardId: id },
+        }, el('button', { className: 'del', type: 'button', ariaLabel: `Delete ${state.cards[id].text}`, textContent: '×' })))),
+        el('form', { className: 'add', dataset: { columnId: col.id } },
+          el('input', { name: 'text', placeholder: 'Add a card', ariaLabel: `Add a card to ${col.title}` }), el('button', { textContent: 'Add' })),
+      ))));
+    if (focusedId) root.querySelector(`[data-card-id="${focusedId}"]`)?.focus();
+  }
+
+  const clearDropMarks = () => root.querySelectorAll('.drop-line').forEach((n) => n.remove());
+  const dropIndex = (list, y) => indexFromPointer([...list.querySelectorAll('.card')].filter((c) => c.dataset.cardId !== dragId).map((c) => c.getBoundingClientRect()), y);
+
+  root.addEventListener('click', (e) => {
+    const card = e.target.closest('.del')?.closest('.card');
+    if (card) commit(deleteCard(state, card.dataset.cardId));
+  });
+  root.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const form = e.target; commit(addCard(state, form.dataset.columnId, form.elements.text.value));
+    root.querySelector(`form[data-column-id="${form.dataset.columnId}"] input`)?.focus();         // keep typing in the same column
+  });
+  root.addEventListener('dragstart', (e) => {
+    const card = e.target.closest?.('.card'); if (!card) return;
+    dragId = card.dataset.cardId; e.dataTransfer.setData('text/plain', dragId); e.dataTransfer.effectAllowed = 'move';   // Firefox needs setData
+    setTimeout(() => card.classList.add('dragging'));                      // after the browser has taken its drag image
+  });
+  root.addEventListener('dragover', (e) => {
+    const list = e.target.closest?.('.cards'); if (!list || !dragId) return;
+    e.preventDefault();                                                    // without this the drop event never fires
+    e.dataTransfer.dropEffect = 'move';
+    clearDropMarks();
+    const rest = [...list.querySelectorAll('.card')].filter((c) => c.dataset.cardId !== dragId);
+    list.insertBefore(el('div', { className: 'drop-line' }), rest[dropIndex(list, e.clientY)] ?? null);
+  });
+  root.addEventListener('drop', (e) => {
+    const list = e.target.closest?.('.cards'); if (!list || !dragId) return;
+    e.preventDefault(); const index = dropIndex(list, e.clientY);
+    clearDropMarks(); const id = dragId; dragId = null;
+    commit(moveCard(state, id, list.dataset.columnId, index));
+  });
+  root.addEventListener('dragend', () => { dragId = null; clearDropMarks(); root.querySelectorAll('.dragging').forEach((n) => n.classList.remove('dragging')); });
+  root.addEventListener('keydown', (e) => {                                // keyboard alternative: Alt + arrows
+    const card = e.target.closest?.('.card'); if (!card || !e.altKey || e.target !== card) return;
+    const id = card.dataset.cardId, col = state.columns.findIndex((c) => c.cardIds.includes(id)), at = state.columns[col].cardIds.indexOf(id);
+    const move = { ArrowLeft: [col - 1, at], ArrowRight: [col + 1, at], ArrowUp: [col, at - 1], ArrowDown: [col, at + 1] }[e.key];
+    if (!move || !state.columns[move[0]]) return;
+    e.preventDefault(); commit(moveCard(state, id, state.columns[move[0]].id, move[1]));
+  });
+  render();
+  return { get state() { return state; } };
+}
+```
+
+Page and styles:
+
+```html
+<div id="app"></div>
+<script type="module">
+  import { mountKanban, css } from './kanban.mjs';
+  const style = document.createElement('style'); style.textContent = css; document.head.append(style);
+  mountKanban(document.getElementById('app'));
+</script>
+```
+
+```css
+.board { display: flex; gap: 12px; align-items: flex-start; overflow-x: auto; padding: 12px; }
+.column { flex: 0 0 260px; background: #eef0f3; border-radius: 8px; padding: 8px; }
+.cards { min-height: 40px; display: grid; gap: 6px; }
+.card { position: relative; background: #fff; border-radius: 6px; padding: 8px 28px 8px 8px; box-shadow: 0 1px 2px #0003; cursor: grab; }
+.card:focus-visible { outline: 2px solid #2563eb; }
+.card.dragging { opacity: .4; }
+.del { position: absolute; top: 4px; right: 4px; border: 0; background: none; cursor: pointer; }
+.drop-line { height: 3px; background: #2563eb; border-radius: 2px; }
+.add { display: flex; gap: 4px; margin-top: 8px; }
+.add input { flex: 1; min-width: 0; }
+```
+
+### How I tested it
+
+**Pure state (Node).** Adding a blank card returns the same object (nothing to save). Moving a card into the middle of another column, to the end of its own column and to the start of its own column gave `XBY`, `BCA` and `CAB` for the sample cards, and the old state was untouched. Dropping a card where it already is returns the same object, so no write happens. An index past the end is clamped, and an unknown card id changes nothing. After 500 pseudo-random moves, every card was in exactly one column. The pointer rule (`indexFromPointer`) returned `0, 0, 1, 1, 2, 3` for pointers at y = 5, 19, 21, 60, 71 and 200 over three 40 px cards.
+
+**DOM (jsdom).** Cards added from the form appeared in order, and a card whose text was `<img src=x onerror=alert(1)>` produced no `img` element. A synthetic `dragstart`, `dragover` and `drop` sequence moved a card to the top of another column, `dragover` was cancelled (which is what allows the drop), the drop line appeared only during the drag, and the state was saved and restored by a second mounted board. Dropping on the same spot caused no storage write. The delete button worked, and `Alt` plus the right arrow moved a focused card one column over with focus still on it after the re-render. Five kinds of bad stored data (invalid JSON, a card id that does not exist, `null`, wrong types, a duplicated id) all produced an empty board, and a storage object that throws still allowed adding cards.
+
+**Real browser (Chromium via Playwright).** `dragTo` performs a real mouse drag. Dropping on the upper half of a card inserted before it; dropping on the lower half inserted after it; dropping on an empty column worked; a reload restored the order; the keyboard move kept focus; and the page logged no errors. jsdom has no layout, so I stubbed `getBoundingClientRect` there; the real-browser run is what proves the pointer maths.
+
+### Why it is built this way
+
+- **One `render()`.** Patching the DOM by hand in each handler is where vanilla apps drift out of sync. Rebuilding is fine at this size; for hundreds of cards, key the cards and reuse their elements, or render only the changed column.
+- **Delegation.** Listeners on the root survive re-renders and cost one registration instead of one per card.
+- **`textContent`, never `innerHTML`,** for user text. Cards and column titles are untrusted input.
+- **Focus.** `replaceChildren` destroys the focused element. Remember `data-card-id` before rendering and focus it again afterwards, or keyboard users lose their place after every action.
+- **The drop index** is computed from the cards that are not being dragged, which is why `moveCard` documents its index as "without the moving card in it". Otherwise moving down inside one column is off by one.
+- **Persistence.** Validate shape and references on load, ignore storage errors on save, and version the key (`kanban:v1`) so you can migrate later. Debounce the write if state changes rapidly.
+- **Accessibility.** Drag and drop is mouse-only. Cards are focusable (`tabindex="0"`) and move with `Alt` plus arrows; announce the result in an `aria-live` region in a real product, and give delete buttons accessible names.
+- **Touch.** HTML5 drag events do not fire on most touch browsers; build a pointer-events version (`pointerdown`, `pointermove`, `setPointerCapture`) or a "move to" menu if mobile matters. I did not build that here.
+
+### Follow-ups
+
+- **"How would you add columns and rename cards?"** Add `addColumn` and `renameCard` to the pure functions and one more delegated handler each; the render and the persistence do not change.
+- **"How would you sync between tabs?"** Listen to the `storage` event and reload the state, or use `BroadcastChannel`.
+- **"How would you add undo?"** Keep a stack of previous states; the pure functions make that one array.
+- **"How would you handle 1,000 cards?"** Virtualise each column or render per column, and avoid re-rendering the whole board on every drag.
+- **"React instead?"** Same state and reducer; the render becomes JSX and the delegated events become props. See the React Kanban question.
+
+### References
+
+- [MDN: HTML Drag and Drop API](https://developer.mozilla.org/en-US/docs/Web/API/HTML_Drag_and_Drop_API)
+- [MDN: Event delegation](https://developer.mozilla.org/en-US/docs/Learn_web_development/Core/Scripting/Event_bubbling#event_delegation)
+- [MDN: Node.replaceChildren()](https://developer.mozilla.org/en-US/docs/Web/API/Element/replaceChildren)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The code was run in Node (pure state), jsdom and Chromium as described above.
+
+## Build a configuration-driven dynamic form: nested fields, dependent fields, derived values and validation
+<!--
+id: dynamic-form-builder
+level: lead
+tags: machine coding, form builder, dynamic forms, schema driven ui, dependencies, validation, nested fields, react, usesyncexternalstore, topological sort
+minutes: 60
+-->
+
+> [!PROMPT]
+> Build a form from a JSON configuration. It must support nested fields (groups and repeatable lists), and dependencies, where changing one field affects another: showing or hiding fields, changing the options of a select, resetting values that are no longer valid, and computing derived values. Explain how you represent the rules and how you keep everything consistent after each change.
+
+> [!HINT]
+> - Put the logic in a plain engine (values, rules, validation) and keep the React component a thin renderer over it.
+> - Express rules as data (`{ field, equals }`), not as functions, so a form can come from a server.
+> - What order should fields be re-evaluated in so that a chain `a` to `b` to `c` settles in one pass? Think about a graph.
+> - What happens to the value of a field when it becomes hidden, or when its options change?
+
+> [!TLDR]
+> Split the problem in two. A framework-free engine owns the values, the dependency rules and validation; a small React component renders whatever the engine says. The schema is JSON: fields with a `type`, `required`, `pattern`, `options`, and rules such as `visibleWhen: { field: 'country', in: ['IN', 'US'] }` or `options: { dependsOn: 'country', map: {...} }`. At build time, turn every rule into a dependency edge, reject unknown references and cycles with a clear error, and sort the fields topologically; after every change run one pass in that order so each field is evaluated after everything it depends on (visibility, then options, then resetting a value whose option vanished, then derived values). Hidden fields are cleared and skipped by validation, groups and list items get their own paths (`address.pin`, `dependents.1.name`), and the engine exposes `getSnapshot` and `subscribe` so React can read it with `useSyncExternalStore`. Show errors after blur or submit, and submit only visible, valid values.
+
+### The configuration
+
+```js
+const schema = { fields: [
+  { name: 'country', type: 'select', label: 'Country', required: true, options: [{ value: 'IN', label: 'India' }, { value: 'US', label: 'United States' }] },
+  { name: 'state', type: 'select', label: 'State', required: true, visibleWhen: { field: 'country', in: ['IN', 'US'] },
+    options: { dependsOn: 'country', map: { IN: [{ value: 'KA', label: 'Karnataka' }, { value: 'MH', label: 'Maharashtra' }], US: [{ value: 'CA', label: 'California' }, { value: 'NY', label: 'New York' }] } } },
+  { name: 'hasInsurance', type: 'checkbox', label: 'I have insurance' },
+  { name: 'insurer', type: 'text', label: 'Insurer', required: true, visibleWhen: { field: 'hasInsurance', equals: true } },
+  { name: 'quantity', type: 'number', label: 'Quantity', min: 1, max: 10 },
+  { name: 'price', type: 'number', label: 'Price' },
+  { name: 'total', type: 'number', label: 'Total', compute: { op: 'mul', fields: ['quantity', 'price'] } },
+  { name: 'address', type: 'group', label: 'Address', fields: [
+    { name: 'line1', type: 'text', label: 'Address line', required: true },
+    { name: 'pin', type: 'text', label: 'PIN code', pattern: '^\\d{6}$', patternMessage: 'PIN must be 6 digits', visibleWhen: { field: '$.country', equals: 'IN' } },
+  ] },
+  { name: 'dependents', type: 'array', label: 'Dependents', itemFields: [
+    { name: 'name', type: 'text', label: 'Name', required: true },
+    { name: 'age', type: 'number', label: 'Age', min: 0 },
+    { name: 'guardian', type: 'text', label: 'Guardian', required: true, visibleWhen: { field: 'age', gt: -1, } },
+  ] },
+] };
+```
+
+Rules in this format: `{ field, equals | in | gt | truthy }`, combined with `{ all: [...] }`, `{ any: [...] }` and `{ not: ... }`. Names are siblings by default, and `$.country` is an absolute reference (used inside a group or list item to reach a top-level field).
+
+### The engine
+
+```js
+// ---------- paths: 'address.city', 'dependents.1.name' ----------
+const getIn = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+function setIn(obj, path, value) {                                         // immutable update along the path
+  const [head, ...rest] = path.split('.');
+  const copy = Array.isArray(obj) ? obj.slice() : { ...obj };
+  copy[head] = rest.length ? setIn(obj?.[head] ?? (/^\d+$/.test(rest[0]) ? [] : {}), rest.join('.'), value) : value;
+  if (value === undefined && !rest.length) { if (Array.isArray(copy)) copy[head] = undefined; else delete copy[head]; }
+  return copy;
+}
+const isEmpty = (v) => v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && v.length === 0);
+
+// ---------- rules are DATA, so a form can come from JSON: { field, equals | in | gt | truthy } | { all } | { any } | { not } ----------
+const conditionRefs = (c) => (!c ? [] : c.all ? c.all.flatMap(conditionRefs) : c.any ? c.any.flatMap(conditionRefs) : c.not ? conditionRefs(c.not) : [c.field]);
+function test(c, get) {
+  if (!c) return true;
+  if (c.all) return c.all.every((x) => test(x, get));
+  if (c.any) return c.any.some((x) => test(x, get));
+  if (c.not) return !test(c.not, get);
+  const v = get(c.field);
+  if ('equals' in c) return v === c.equals;
+  if ('in' in c) return c.in.includes(v);
+  if ('gt' in c) return typeof v === 'number' && v > c.gt;
+  return !!v;                                                              // truthy
+}
+const computeOps = { mul: (xs) => xs.reduce((a, b) => a * b, 1), sum: (xs) => xs.reduce((a, b) => a + b, 0), concat: (xs) => xs.filter(Boolean).join(' ') };
+
+export function createForm(schema, initial = {}) {
+  // 1. flatten the schema into nodes with static ids; array items use a wildcard: 'dependents.*.age'
+  const nodes = new Map();
+  (function walk(fields, prefix, container) {
+    for (const def of fields) {
+      const id = prefix ? `${prefix}.${def.name}` : def.name;
+      nodes.set(id, { id, def, base: prefix, container });
+      if (def.type === 'group') walk(def.fields, id, id);
+      if (def.type === 'array') walk(def.itemFields, `${id}.*`, id);
+    }
+  })(schema.fields, '', null);
+  // refs: '$.x.y' is absolute, anything else is a sibling inside the same group or array item
+  const refId = (node, name) => (name.startsWith('$.') ? name.slice(2) : node.base ? `${node.base}.${name}` : name);
+  const refsOf = (node) => {
+    const d = node.def;
+    const names = [...conditionRefs(d.visibleWhen), ...(d.options?.dependsOn ? [d.options.dependsOn] : []), ...(d.compute?.fields ?? [])];
+    return [...names.map((n) => refId(node, n)), ...(node.container ? [node.container] : [])];     // children depend on their container
+  };
+  // 2. dependency graph, checked once at build time: unknown references and cycles are configuration errors
+  const deps = new Map();
+  for (const node of nodes.values()) {
+    const list = refsOf(node);
+    for (const r of list) if (!nodes.has(r)) throw new Error(`Field "${node.id}" refers to unknown field "${r}"`);
+    deps.set(node.id, list);
+  }
+  const order = [], mark = new Map();                                       // depth-first topological sort with cycle detection
+  const visit = (id, stack = []) => {
+    if (mark.get(id) === 'done') return;
+    if (mark.get(id) === 'visiting') throw new Error(`Dependency cycle: ${[...stack.slice(stack.indexOf(id)), id].join(' -> ')}`);
+    mark.set(id, 'visiting');
+    for (const d of deps.get(id)) visit(d, [...stack, id]);
+    mark.set(id, 'done'); order.push(id);                                   // a field is listed only after everything it depends on
+  };
+  for (const id of nodes.keys()) visit(id);
+  // 3. concrete paths for a node id given the current values: 'dependents.*.age' -> ['dependents.0.age', 'dependents.1.age']
+  function instances(id, values) {
+    let paths = [''];
+    for (const part of id.split('.')) paths = paths.flatMap((p) => (part === '*' ? (getIn(values, p) ?? []).map((_, i) => `${p}.${i}`) : [p ? `${p}.${part}` : part]));
+    return paths;
+  }
+  // 4. one pass, in dependency order, brings everything consistent: visibility, options, derived values, resets
+  function settle(values) {
+    const meta = {};
+    for (const id of order) {
+      const node = nodes.get(id), d = node.def;
+      for (const path of instances(id, values)) {
+        const parent = path.includes('.') ? path.slice(0, path.lastIndexOf('.')) : '';
+        const get = (name) => getIn(values, name.startsWith('$.') ? name.slice(2) : parent ? `${parent}.${name}` : name);
+        let visible = test(d.visibleWhen, get);
+        if (node.container) {                                              // a hidden group or array hides everything inside it
+          const containerPath = node.base.endsWith('*') ? parent.replace(/\.\d+$/, '') : parent;
+          visible = visible && meta[containerPath]?.visible !== false;
+        }
+        let options = Array.isArray(d.options) ? d.options : undefined;
+        if (d.options?.dependsOn) options = d.options.map[get(d.options.dependsOn)] ?? [];
+        let value = getIn(values, path);
+        if (!visible && d.clearOnHide !== false && value !== undefined && d.type !== 'group' && d.type !== 'array') { values = setIn(values, path, undefined); value = undefined; }
+        if (options && value !== undefined && !options.some((o) => o.value === value)) { values = setIn(values, path, undefined); value = undefined; }   // the old choice no longer exists
+        if (d.compute) {
+          const nums = d.compute.fields.flatMap((f) => { const v = get(f); return Array.isArray(v) ? v : [v]; });
+          const next = nums.some((n) => n === undefined || n === '') ? undefined : computeOps[d.compute.op](nums.map(Number));
+          if (next !== value) values = setIn(values, path, next);
+        }
+        meta[path] = { visible, options, def: d };
+      }
+    }
+    return { values, meta };
+  }
+  function validate(values, meta) {
+    const errors = {};
+    for (const [path, m] of Object.entries(meta)) {
+      const d = m.def; if (!m.visible || d.type === 'group' || d.type === 'array' || d.compute) continue;
+      const v = getIn(values, path);
+      if (d.required && isEmpty(v)) errors[path] = `${d.label ?? d.name} is required`;
+      else if (!isEmpty(v)) {
+        if (d.pattern && !new RegExp(d.pattern).test(String(v))) errors[path] = d.patternMessage ?? `${d.label ?? d.name} is not valid`;
+        else if (d.type === 'number' && ((d.min !== undefined && v < d.min) || (d.max !== undefined && v > d.max))) errors[path] = `${d.label ?? d.name} must be between ${d.min ?? '-∞'} and ${d.max ?? '∞'}`;
+      }
+    }
+    return errors;
+  }
+  // 5. a tiny external store: React reads it with useSyncExternalStore
+  let touched = new Set(), submitted = false, listeners = new Set();
+  let { values, meta } = settle(initial);
+  let snapshot;
+  const rebuild = () => { const errors = validate(values, meta); snapshot = { values, meta, errors, shown: Object.fromEntries(Object.entries(errors).filter(([p]) => submitted || touched.has(p))) }; };
+  const emit = () => { rebuild(); listeners.forEach((l) => l()); };
+  rebuild();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: (l) => { listeners.add(l); return () => listeners.delete(l); },
+    setValue(path, v) { ({ values, meta } = settle(setIn(values, path, v))); emit(); },
+    touch(path) { touched = new Set(touched).add(path); emit(); },
+    addItem(path, item = {}) { ({ values, meta } = settle(setIn(values, path, [...(getIn(values, path) ?? []), item]))); emit(); },
+    removeItem(path, index) { ({ values, meta } = settle(setIn(values, path, (getIn(values, path) ?? []).filter((_, i) => i !== index)))); touched = new Set(); emit(); },
+    submit() { submitted = true; emit(); return Object.keys(snapshot.errors).length ? { ok: false, errors: snapshot.errors } : { ok: true, values }; },
+    order,                                                                  // exposed so tests can check the evaluation order
+  };
+}
+```
+
+### The React view
+
+```jsx
+import { useSyncExternalStore } from 'react';
+
+export function DynamicForm({ form, schema, onSubmit }) {
+  const snap = useSyncExternalStore(form.subscribe, form.getSnapshot);
+  const value = (path) => path.split('.').reduce((o, k) => o?.[k], snap.values);
+
+  function renderField(def, path) {
+    const meta = snap.meta[path];
+    if (!meta || !meta.visible) return null;                              // hidden: not rendered at all
+    const error = snap.shown[path], id = `f-${path}`;
+    if (def.type === 'group') return <fieldset key={path}><legend>{def.label}</legend>{def.fields.map((f) => renderField(f, `${path}.${f.name}`))}</fieldset>;
+    if (def.type === 'array') {
+      const items = value(path) ?? [];
+      return (
+        <fieldset key={path}><legend>{def.label}</legend>
+          {items.map((_, i) => (
+            <div key={i} role="group" aria-label={`${def.label} ${i + 1}`}>
+              {def.itemFields.map((f) => renderField(f, `${path}.${i}.${f.name}`))}
+              <button type="button" onClick={() => form.removeItem(path, i)}>Remove {def.label} {i + 1}</button>
+            </div>
+          ))}
+          <button type="button" onClick={() => form.addItem(path)}>Add {def.label}</button>
+        </fieldset>
+      );
+    }
+    const common = { id, name: path, 'aria-invalid': !!error, 'aria-describedby': error ? `${id}-err` : undefined, onBlur: () => form.touch(path) };
+    let input;
+    if (def.type === 'select') input = (
+      <select {...common} value={value(path) ?? ''} onChange={(e) => form.setValue(path, e.target.value || undefined)}>
+        <option value="">Select…</option>{meta.options.map((o) => <option key={o.value} value={o.value}>{o.label ?? o.value}</option>)}
+      </select>);
+    else if (def.type === 'checkbox') input = <input {...common} type="checkbox" checked={!!value(path)} onChange={(e) => form.setValue(path, e.target.checked)} />;
+    else if (def.type === 'number') input = <input {...common} type="number" readOnly={!!def.compute} value={value(path) ?? ''} onChange={(e) => form.setValue(path, e.target.value === '' ? undefined : Number(e.target.value))} />;
+    else input = <input {...common} type="text" value={value(path) ?? ''} onChange={(e) => form.setValue(path, e.target.value)} />;
+    return (
+      <div key={path}>
+        <label htmlFor={id}>{def.label}</label>{input}
+        {error && <p id={`${id}-err`} role="alert">{error}</p>}
+      </div>
+    );
+  }
+  return (
+    <form noValidate onSubmit={(e) => { e.preventDefault(); const r = form.submit(); if (r.ok) onSubmit(r.values); }}>
+      {schema.fields.map((f) => renderField(f, f.name))}
+      <button type="submit">Submit</button>
+    </form>
+  );
+}
+```
+
+### How I tested it
+
+**Engine (Node).**
+- Dependent options: with no country, the state select had no options; `IN` gave `KA` and `MH`; choosing `KA` and then switching the country to `US` reset the state to empty and offered `CA` and `NY`.
+- Visibility and clearing: the insurer field appeared when the checkbox was ticked; unticking it cleared its value and removed its error; ticking it again did not bring the old value back and showed "required".
+- An absolute reference from inside a group: the PIN field was visible for `IN` and hidden for `US`, its value was cleared when it was hidden, and an invalid PIN produced the configured message.
+- A derived field: quantity 3 with no price gave no total; price 20 gave 60; quantity 4 gave 80; quantity 11 reported a range error.
+- Lists: each item had its own visibility (a guardian field showed only for the item with an age) and its own errors; removing the first item shifted the second one into its place with its data.
+- Errors showed only after `touch` or `submit`; a failed submit showed errors for exactly the visible required fields; a valid submit returned only visible values.
+- Build-time checks: a reference to a missing field threw `unknown field "ghost"`, and a three-field loop threw a `Dependency cycle` error naming the fields.
+- A chain `a` to `b` to `c` was listed in the schema in the reverse order, the topological order came out as `a, b, c`, and turning `a` off cleared `b`, which hid and cleared `c`, in a single update.
+- `all`, `any` and `not` conditions behaved as expected, and the store gave subscribers a new snapshot per change and the same snapshot between changes.
+
+**View (React 19 and jsdom).** Conditional fields were not in the DOM until needed; choosing a country filled the state select and changing it reset the state; the insurer field appeared and disappeared with the checkbox; typing quantity 3 and price 25 showed a read-only total of 75; adding and removing list items worked, with the right item keeping its data; errors appeared after blur (`aria-invalid` and a `role="alert"` message) and on submit, and the `onSubmit` handler received exactly `{ country: 'IN', state: 'MH', hasInsurance: false, quantity: 3, price: 25, total: 75, address: {...}, dependents: [{ age: 9, name: 'Asha', guardian: 'Ravi' }] }` after everything was fixed.
+
+### Design decisions
+
+- **Rules as data.** A server can send the form, it can be stored and versioned, validated against a schema, and read by non-engineers. The cost is a small expression language; when you outgrow it, allow a named function registry rather than raw `eval`.
+- **A dependency graph instead of ad-hoc effects.** Chains of `useEffect` calls that reset each other cause extra renders and flicker, and bugs when two fields depend on each other. One ordered pass gives a single consistent state per keystroke.
+- **Cycle detection at build time.** A configuration with `a` depending on `b` depending on `a` is a bug in the configuration, so fail early with the path.
+- **What a hidden field means.** Clear its value (default), skip validation and leave it out of the submit payload; make it configurable (`clearOnHide: false`) for forms that must keep a draft.
+- **Option changes.** If the current value is no longer an option, reset it. Silently keeping an invalid choice is the classic dependent-dropdown bug.
+- **Paths.** Dotted paths work for nested objects and arrays and keep the engine independent of the view. Wildcard ids (`dependents.*.age`) let rules be written once and applied to every list item.
+- **Immutable snapshots.** `useSyncExternalStore` requires the snapshot to be stable between changes; the engine builds a new one only when something changed.
+- **Validation timing.** Show errors after a field is touched or after submit so users are not shouted at while typing; keep all errors available for the submit check.
+- **Accessibility.** Labels tied with `htmlFor`, `aria-invalid`, errors linked with `aria-describedby`, and `role="alert"` for new errors; move focus to the first invalid field on a failed submit (not built here).
+
+### What I left out
+
+Async validation (uniqueness checks), cross-field validation messages, conditional required (add a `requiredWhen` rule with the same condition language), arrays inside arrays, drag-to-reorder list items, saving drafts, and server-side validation errors mapped back to paths. Each fits the same structure: a new rule type in the engine and a new case in the view.
+
+### Follow-ups
+
+- **"Why not just use React Hook Form or Formik?"** They are good for hand-written forms; a configuration-driven form needs the engine described here, and you can still use one of them for field wiring. Say what you would borrow (resolvers such as Zod, field arrays) and why.
+- **"How do you test a config?"** Snapshot the engine's output for a table of (config, input sequence, expected values and visibility); the engine is pure enough to do that without a DOM.
+- **"What if two fields change at once (paste, autofill)?"** `setValue` settles after each call; add a `setValues(patch)` that applies the patch and settles once.
+- **"How would you scale to hundreds of fields?"** Evaluate only the dependents of the changed field (the graph tells you which), and subscribe per field instead of re-rendering the whole form.
+
+### References
+
+- [React: useSyncExternalStore](https://react.dev/reference/react/useSyncExternalStore)
+- [MDN: ARIA: aria-invalid attribute](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-invalid)
+- [Topological sorting](https://en.wikipedia.org/wiki/Topological_sorting)
+- [JSON Schema](https://json-schema.org/)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The engine was run in Node and the view with React 19 in jsdom, with the checks listed above.
+
+## Build a playable Checkers game with HTML, CSS and JavaScript: moves, forced captures, kings, turns, scoring and game over
+<!--
+id: checkers-game
+level: lead
+tags: machine coding, checkers, draughts, game engine, rules, recursion, immutable state, perft, dom rendering, testing
+minutes: 75
+-->
+
+> [!PROMPT]
+> Build a playable Checkers (English draughts) game using HTML, CSS and JavaScript. Handle piece movement, captures, turns, scoring and game-over conditions. Pick the rules you implement, state them, and show how you know the move generator is correct.
+
+> [!HINT]
+> - Separate the rules (pure functions on a board) from the page that draws it. Almost all the difficulty is in the rules.
+> - Write `legalMoves(state)` first. If any capture exists, only captures are legal.
+> - A capture can continue: model one move as the whole sequence of jumps, found recursively.
+> - How can you test a move generator without playing games by hand?
+
+> [!TLDR]
+> Treat the game as a pure state machine: `state = { board, turn, captured }`, `legalMoves(state)` returns complete moves (a start square, the path of landing squares and the captured pieces), `applyMove(state, move)` returns a new state, and `status(state)` says whether the side to move has lost. State the rules you chose: black moves first, men move one square diagonally forward and capture forward only, kings move and capture in all four diagonal directions one square at a time, capturing is mandatory, a jump must be continued while another jump is possible, a piece cannot be jumped twice in one move, a man that reaches the far row becomes a king and its move ends there, and a player with no pieces or no legal move loses. Score is the number of pieces captured. Verify the generator with perft, which counts every possible move sequence to a given depth: published counts for the start position are 7, 49, 302, 1,469, 7,361, 36,768, 179,740 and 845,931, and this implementation matched all eight. The UI is a click handler: select a piece, highlight the legal next squares, and extend a multi-jump one landing square at a time.
+
+### Rules I implemented
+
+English draughts rules as played in the US (American checkers) on an 8 by 8 board, 12 pieces each, play on the dark squares. Black moves first. Men step forward diagonally and jump forward only. Kings do both in all four directions, one square at a time (no flying kings, which are an international draughts rule). Captures are mandatory, but you may choose which capture; you do not have to take the longest chain, though you must finish the chain you start. A man that reaches the king row stops there and cannot continue jumping in the same move. A player who cannot move, because no pieces are left or all are blocked, loses. I did not implement draw rules (for example a limit on moves without a capture or a man move, or repetition); say that if asked.
+
+### Engine (pure functions)
+
+```js
+import assert from 'node:assert/strict';
+
+// ---- pure engine. Board: 8x8 array, null | 'b' | 'B' | 'r' | 'R' (lowercase = man, uppercase = king). Dark squares: (row + col) odd.
+// Black moves first and starts on rows 0-2, moving down (row + 1). Red starts on rows 5-7, moving up.
+const owner = (p) => (p === 'b' || p === 'B' ? 'black' : 'red');
+const isKing = (p) => p === 'B' || p === 'R';
+const other = (side) => (side === 'black' ? 'red' : 'black');
+const inside = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+const kingRow = (side) => (side === 'black' ? 7 : 0);
+
+function newGame() {
+  const board = Array.from({ length: 8 }, () => Array(8).fill(null));
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if ((r + c) % 2 === 1) { if (r < 3) board[r][c] = 'b'; else if (r > 4) board[r][c] = 'r'; }
+  return { board, turn: 'black', captured: { black: 0, red: 0 } };
+}
+const directions = (p) => { const fwd = owner(p) === 'black' ? 1 : -1; return isKing(p) ? [[1, -1], [1, 1], [-1, -1], [-1, 1]] : [[fwd, -1], [fwd, 1]]; };
+
+// all jump sequences for the piece at (r, c); `taken` holds squares already jumped so a piece is never jumped twice
+function jumpsFrom(board, r, c, piece, start, taken = new Set()) {
+  const out = [];
+  for (const [dr, dc] of directions(piece)) {
+    const mr = r + dr, mc = c + dc, tr = r + 2 * dr, tc = c + 2 * dc;
+    if (!inside(tr, tc) || board[tr][tc] !== null && !(tr === start.r && tc === start.c)) continue;   // the start square counts as empty
+    const mid = board[mr][mc];
+    if (!mid || owner(mid) === owner(piece) || taken.has(mr * 8 + mc)) continue;
+    const becomesKing = !isKing(piece) && tr === kingRow(owner(piece));
+    const nextPiece = becomesKing ? piece.toUpperCase() : piece;
+    const nextTaken = new Set(taken).add(mr * 8 + mc);
+    // American rules: a man that reaches the king row stops there; a king continues if it can
+    const more = becomesKing ? [] : jumpsFrom(board, tr, tc, nextPiece, start, nextTaken);
+    if (more.length) for (const rest of more) out.push({ path: [[tr, tc], ...rest.path], captures: [[mr, mc], ...rest.captures] });
+    else out.push({ path: [[tr, tc]], captures: [[mr, mc]] });
+  }
+  return out;
+}
+function legalMoves(state) {
+  const { board, turn } = state;
+  const jumps = [], steps = [];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const p = board[r][c]; if (!p || owner(p) !== turn) continue;
+    for (const j of jumpsFrom(board, r, c, p, { r, c })) jumps.push({ from: [r, c], ...j });
+    for (const [dr, dc] of directions(p)) { const tr = r + dr, tc = c + dc; if (inside(tr, tc) && board[tr][tc] === null) steps.push({ from: [r, c], path: [[tr, tc]], captures: [] }); }
+  }
+  return jumps.length ? jumps : steps;                               // capturing is mandatory
+}
+function applyMove(state, move) {
+  const board = state.board.map((row) => row.slice());
+  const [fr, fc] = move.from; let piece = board[fr][fc]; board[fr][fc] = null;
+  for (const [r, c] of move.captures) board[r][c] = null;
+  const [tr, tc] = move.path[move.path.length - 1];
+  if (!isKing(piece) && tr === kingRow(owner(piece))) piece = piece.toUpperCase();
+  board[tr][tc] = piece;
+  const captured = { ...state.captured, [state.turn]: state.captured[state.turn] + move.captures.length };
+  return { board, turn: other(state.turn), captured };
+}
+function status(state) {
+  const moves = legalMoves(state);
+  return moves.length ? { over: false } : { over: true, winner: other(state.turn) };    // no pieces or no legal move: you lose
+}
+
+
+export { newGame, legalMoves, applyMove, status, owner, isKing, other, inside };
+```
+
+### The page
+
+```js
+import { newGame, legalMoves, applyMove, status } from './engine.mjs';
+
+export function mountCheckers(root, initial = newGame()) {
+  const doc = root.ownerDocument;
+  let state = initial;
+  let selected = null;       // [r, c] of the piece being moved
+  let path = [];             // squares already chosen during a multi-jump
+
+  const candidates = () => (selected ? legalMoves(state).filter((m) => m.from.join() === selected.join()
+    && path.every((sq, i) => m.path[i].join() === sq.join())) : []);
+  const movable = () => new Set(legalMoves(state).map((m) => m.from.join()));
+
+  function onSquareClick(r, c) {
+    if (status(state).over) return;
+    const key = [r, c].join();
+    const next = candidates().find((m) => m.path[path.length].join() === key);
+    if (next) {                                               // the click extends the current move
+      path = [...path, [r, c]];
+      const full = candidates().find((m) => m.path.length === path.length);   // a complete jump sequence never prefixes a longer one
+      if (full) { state = applyMove(state, full); selected = null; path = []; }
+    } else if (movable().has(key)) { selected = [r, c]; path = []; }          // pick (or switch to) another piece
+    else { selected = null; path = []; }
+    render();
+  }
+
+  function render() {
+    const st = status(state);
+    const targets = new Set(candidates().map((m) => m.path[path.length].join()));
+    const can = movable();
+    const board = doc.createElement('div');
+    board.className = 'board'; board.setAttribute('role', 'grid');
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+      const sq = doc.createElement('button');
+      const piece = state.board[r][c], key = [r, c].join(), dark = (r + c) % 2 === 1;
+      sq.className = `sq ${dark ? 'dark' : 'light'}`; sq.dataset.r = r; sq.dataset.c = c; sq.disabled = !dark;
+      if (selected && selected.join() === key) sq.classList.add('selected');
+      if (targets.has(key)) sq.classList.add('target');
+      if (piece) { sq.dataset.piece = piece; sq.classList.add(piece.toLowerCase() === 'b' ? 'black' : 'red', ...(piece === piece.toUpperCase() ? ['king'] : [])); }
+      sq.setAttribute('aria-label', `row ${r + 1}, column ${c + 1}${piece ? `, ${piece.toLowerCase() === 'b' ? 'black' : 'red'} ${piece === piece.toUpperCase() ? 'king' : 'man'}` : ''}${targets.has(key) ? ', move here' : ''}`);
+      sq.onclick = () => onSquareClick(r, c);
+      board.append(sq);
+    }
+    const info = doc.createElement('p'); info.setAttribute('role', 'status');
+    info.textContent = st.over ? `Game over: ${st.winner} wins` : `${state.turn}'s turn${can.size ? '' : ''}`;
+    const score = doc.createElement('p'); score.className = 'score';
+    score.textContent = `Black ${state.captured.black} - Red ${state.captured.red}`;
+    const restart = doc.createElement('button'); restart.textContent = 'New game'; restart.className = 'restart';
+    restart.onclick = () => { state = newGame(); selected = null; path = []; render(); };
+    root.replaceChildren(info, score, board, restart);
+  }
+  render();
+  return { get state() { return state; } };
+}
+```
+
+Dark squares are `<button>`s in an 8 by 8 grid (light squares are disabled), so the board is keyboard and screen-reader accessible; each button has an `aria-label` such as `row 3, column 2, black man, move here`. Style the `.sq`, `.dark`, `.light`, `.black`, `.red`, `.king`, `.selected` and `.target` classes with CSS grid (`grid-template-columns: repeat(8, 1fr)`), a round piece drawn with `::before`, and a crown for `.king`.
+
+### How I know the rules are right
+
+**Perft.** The number of move sequences of length `d` from the start position, counting a whole multi-jump as one move:
+
+```text
+depth 1:       7        depth 5:     7,361
+depth 2:      49        depth 6:    36,768
+depth 3:     302        depth 7:   179,740
+depth 4:   1,469        depth 8:   845,931   (about 1.5 s in Node)
+```
+
+These match the published figures for English draughts (OEIS A133046, computed by Aart Bik), including forced captures, since a perft that ignored them would diverge at depth 3 or 4. Matching eight numbers is strong evidence for the common positions, not proof for every rare capture, so I also wrote focused tests.
+
+**Focused cases (Node).**
+- Start position: 12 pieces each and 7 legal opening moves.
+- Capture is mandatory: with a jump available, the plain steps were not offered.
+- A three-jump chain was one move with three captures, and the man ended on row 6 as a man.
+- A man stepping onto the last row became a king.
+- A man whose jump lands on the king row stops there, even if a king could keep jumping from that square.
+- A king jumped backwards in a chain, and in a loop of four pieces it ended on its own starting square (which counts as empty) without jumping any piece twice.
+- A man had no backward steps or captures.
+- Game over: a side with no pieces lost, and so did a side whose only piece was blocked.
+- `applyMove` did not mutate its input.
+- 300 random games ran to the end by the rules (the longest lasted 195 half-moves), pieces never increased, and the score equalled the number of pieces missing from the other side.
+
+**UI (jsdom).** 64 squares with 32 disabled, 24 pieces, "black's turn", score `Black 0 - Red 0`. Selecting a piece highlighted exactly its two destinations; a move switched the turn; a piece belonging to the other side could not be selected. After red stepped next to a black man with an empty square behind it, only the capturing piece could be selected, the only target was highlighted, and the capture updated the score to `Black 1 - Red 0` and removed the piece. A three-jump capture chosen one landing square at a time applied only on the last click; a position where red's only piece was blocked showed "Game over: black wins" and ignored further clicks; "New game" restored 24 pieces.
+
+### Design decisions
+
+- **Immutable state.** `applyMove` copies the board, so undo, redo and replay are a stack of states, and the UI can compare states safely.
+- **A move is a whole sequence.** That keeps the rules in one place and makes the UI a simple filter: pick the legal moves from the selected piece whose path starts with the squares clicked so far.
+- **Mandatory capture falls out of `legalMoves`:** if any jump exists, return only jumps.
+- **The start square counts as empty during a chain,** otherwise a king cannot complete a loop; the set of jumped squares prevents jumping the same piece twice (and an infinite loop).
+- **Where the complexity lives.** Move generation is a depth-first search per piece; board size is fixed, so it is cheap. For an AI opponent, the same functions give you minimax or alpha-beta: evaluate by piece count (kings are commonly valued at about 1.5 men), search a few plies, and use the same perft numbers to prove the generator before trusting the search.
+- **UI choices.** Show legal targets as soon as a piece is selected, and show the partial path during a multi-jump; here the board updates when the sequence is complete, which is simpler but hides intermediate steps. Add `aria-live` announcements for the turn and for game over.
+- **Extensions:** draw rules, undo, move history in algebraic notation (1. 11-15), a clock, a computer player, drag and drop, and saving a game as the list of moves.
+
+### Follow-ups
+
+- **"How would you add an AI?"** Minimax with alpha-beta pruning over `legalMoves` and `applyMove`, an evaluation of material plus advancement, iterative deepening within a time budget, and move ordering that tries captures first.
+- **"How would you detect a draw?"** Count moves since the last capture or man move (tournament rules set a limit), and keep a map of position keys for repetition.
+- **"Why did you not just test by playing?"** Rare rules (backward king chains, loops, promotion mid-chain) almost never occur in casual play; perft and targeted positions exercise them every time.
+- **"How would you handle the international variant?"** A 10 by 10 board, men capturing backwards, flying kings and the majority-capture rule; the structure stays the same and `jumpsFrom` and `directions` change.
+
+### References
+
+- [Wikipedia: English draughts (rules)](https://en.wikipedia.org/wiki/English_draughts)
+- [OEIS A133046: perft numbers for English draughts](https://oeis.org/A133046)
+- [Aart Bik: perft for 8x8 checkers (TalkChess)](https://talkchess.com/viewtopic.php?p=482610)
+- [Chess Programming Wiki: Perft](https://www.chessprogramming.org/Perft)
+
+Appears in an interview write-up shared online (second-hand; source unverified). The engine was checked against published perft figures to depth 8, plus focused cases, 300 random games and a jsdom click-through of the page.
