@@ -5077,3 +5077,705 @@ When the question is about equality, membership, duplicates or "have I seen this
 - LeetCode 209 (Minimum Size Subarray Sum), 560 (Subarray Sum Equals K), 325 (Maximum Size Subarray Sum Equals k), 322 (Coin Change), 242 (Valid Anagram), 49 (Group Anagrams).
 
 From a shared "50 Coding Patterns" handbook (the closing summary of the patterns). I checked each function against brute force on 3,000 random inputs: the window version agrees with brute force on non-negative arrays and disagrees on 242 of 3,000 random arrays with negatives (the smallest is `[2, -1]` with `k = 1`), the prefix-map version agrees everywhere, the greedy coin function fails on `{1, 3, 4}`, 6 (and on 470 of 3,000 random coin sets) while the DP function matches brute force, and the sorted and counting anagram checks agree on random lowercase strings.
+
+## Moving average of a stream, then excluding the k largest values in the window
+<!--
+id: algo-moving-average-exclude-k-largest
+level: senior
+tags: dsa, sliding window, streaming, running sum, heap, two heaps, lazy deletion, floating point, design
+minutes: 26
+-->
+
+> [!PROMPT]
+> A continuous stream of floating-point numbers arrives one at a time. Design a structure that returns the moving average of the latest n numbers at any instant. Follow-up: before averaging, exclude the k largest values currently in the window. Keep a running sum for the base case, and optimize the follow-up beyond a basic heap approach. Mention what you would watch out for with floating-point numbers.
+
+> [!HINT]
+> - What do you have to remember to know which value falls out of the window? What can you update in constant time?
+> - For the follow-up, which values change position in the ranking when one value enters and one leaves?
+> - A heap cannot delete an arbitrary element cheaply. How can you delete "lazily"?
+
+> [!TLDR]
+> Base case: keep a queue of the last n values and a running sum. On each new value, add it, and if the window is over size, remove the oldest from the queue and subtract it. The average is sum divided by count, so each update and each query is O(1) with O(n) memory. For floats, a running sum slowly accumulates rounding error, so recompute it exactly every so often or use compensated (Kahan or Neumaier) summation. Follow-up, excluding the k largest: the naive way sorts or heaps the window on every query, O(n log k) or worse. Better, keep the window split into two groups, the k largest ("top") and everything else ("rest"), each with its own running sum and a heap (a min-heap for top, a max-heap for rest). A new value goes into top if it beats the smallest top value, pushing that one down to rest; when the oldest value expires, remove it from whichever group holds it (lazy deletion: mark it dead and drop it when it surfaces at the heap root) and promote the largest of rest if top lost a member. Updates cost O(log n), and the answer is restSum divided by restCount in O(1). A balanced tree with order statistics does the same, and if the values come from a small known range you can use counts per bucket.
+
+### The base case: a queue and a running sum
+
+```ts
+class MovingAverage {
+  private readonly window: number[] = [];
+  private head = 0; // index of the oldest value still in the window (avoids O(n) shift())
+  private sum = 0;
+
+  constructor(private readonly n: number) {
+    if (!Number.isInteger(n) || n < 1) throw new RangeError('n must be a positive integer');
+  }
+
+  add(value: number): number {
+    this.window.push(value);
+    this.sum += value;
+    if (this.window.length - this.head > this.n) this.sum -= this.window[this.head++]!;
+    // Reclaim memory now and then instead of shifting on every call.
+    if (this.head > 1024 && this.head * 2 > this.window.length) {
+      this.window.splice(0, this.head);
+      this.head = 0;
+    }
+    return this.average();
+  }
+
+  average(): number {
+    const count = this.window.length - this.head;
+    return count === 0 ? NaN : this.sum / count;
+  }
+}
+```
+
+Before the window is full, the average is over the values seen so far (state this assumption out loud). `Array.prototype.shift()` is O(n) in the worst case, so use a head index, a circular buffer or a linked list. A fixed circular buffer of size n is the cleanest answer when n is known.
+
+**Floating point.** Adding and subtracting values of very different sizes loses low-order bits, and the error in `sum` accumulates over many updates. For data of similar magnitude it stays tiny, but a huge value that enters and leaves can leave a visible residue (adding 0.1, then 1e16, then subtracting 1e16 and 0.1 gives -0.1, not 0). Mitigations: recompute the sum from the window every n or so updates, use Kahan or Neumaier summation, or work in integers (fixed point, such as cents) when the data allows. Also ask what to do with NaN or Infinity in the stream, since one NaN poisons a running sum forever, whereas recomputation would recover once it leaves the window.
+
+### The follow-up: exclude the k largest
+
+Naive: on each query copy the window, sort or partial-select the k largest and average the rest. That is O(n log n) or O(n) per query. A single heap of size k does not help by itself, because a heap cannot remove an arbitrary expired element.
+
+Two groups do. Think of the window sorted by value: the top k are excluded, the rest are averaged. When one value enters and one leaves, at most one element crosses the boundary in each direction, so the groups can be maintained with a few heap operations.
+
+```ts
+class Heap<T> {
+  private a: T[] = [];
+  constructor(private readonly before: (x: T, y: T) => boolean) {} // true when x should be above y
+  get size(): number { return this.a.length; }
+  peek(): T | undefined { return this.a[0]; }
+  push(x: T): void {
+    const a = this.a;
+    a.push(x);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!this.before(a[i]!, a[p]!)) break;
+      [a[i], a[p]] = [a[p]!, a[i]!];
+      i = p;
+    }
+  }
+  pop(): T | undefined {
+    const a = this.a;
+    if (a.length === 0) return undefined;
+    const top = a[0]!;
+    const last = a.pop()!;
+    if (a.length > 0) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let best = i;
+        if (l < a.length && this.before(a[l]!, a[best]!)) best = l;
+        if (r < a.length && this.before(a[r]!, a[best]!)) best = r;
+        if (best === i) break;
+        [a[i], a[best]] = [a[best]!, a[i]!];
+        i = best;
+      }
+    }
+    return top;
+  }
+}
+
+interface Entry { id: number; value: number }
+type Side = 'top' | 'rest' | 'gone';
+
+/** Average of the latest n values after excluding the k largest of them. */
+class TrimmedMovingAverage {
+  private readonly queue: Entry[] = [];
+  private head = 0;
+  private nextId = 0;
+  private readonly side = new Map<number, Side>();
+  // The k largest values, smallest on top of the heap; everything else, largest on top.
+  private readonly top = new Heap<Entry>((x, y) => x.value < y.value || (x.value === y.value && x.id > y.id));
+  private readonly rest = new Heap<Entry>((x, y) => x.value > y.value || (x.value === y.value && x.id < y.id));
+  private topCount = 0;
+  private restCount = 0;
+  private restSum = 0;
+
+  constructor(private readonly n: number, private readonly k: number) {
+    if (!Number.isInteger(n) || n < 1) throw new RangeError('n must be a positive integer');
+    if (!Number.isInteger(k) || k < 0) throw new RangeError('k must be a non-negative integer');
+  }
+
+  add(value: number): number | null {
+    const e: Entry = { id: this.nextId++, value };
+    this.queue.push(e);
+    this.insert(e);
+    if (this.queue.length - this.head > this.n) this.expire(this.queue[this.head++]!);
+    return this.average();
+  }
+
+  /** Average of the window without its k largest values, or null when nothing is left to average. */
+  average(): number | null {
+    return this.restCount === 0 ? null : this.restSum / this.restCount;
+  }
+
+  private insert(e: Entry): void {
+    this.side.set(e.id, 'rest');
+    this.rest.push(e);
+    this.restCount++;
+    this.restSum += e.value;
+    this.rebalance();
+  }
+
+  private expire(e: Entry): void {
+    const s = this.side.get(e.id);
+    this.side.set(e.id, 'gone'); // lazy deletion: the heap entry is dropped when it reaches the root
+    if (s === 'top') this.topCount--;
+    else if (s === 'rest') {
+      this.restCount--;
+      this.restSum -= e.value;
+    }
+    this.rebalance();
+  }
+
+  /** Keep exactly min(k, windowSize) live entries in top, and make sure no rest value beats a top value. */
+  private rebalance(): void {
+    for (;;) {
+      this.clean(this.top, 'top');
+      this.clean(this.rest, 'rest');
+      const bestRest = this.rest.peek();
+      const worstTop = this.top.peek();
+      if (this.topCount < this.k && bestRest) {
+        this.move(this.rest.pop()!, 'top');
+      } else if (this.topCount > this.k && worstTop) {
+        this.move(this.top.pop()!, 'rest');
+      } else if (bestRest && worstTop && (bestRest.value > worstTop.value || (bestRest.value === worstTop.value && bestRest.id < worstTop.id))) {
+        // A rest value outranks the smallest top value: swap them.
+        this.move(this.top.pop()!, 'rest');
+        this.move(this.rest.pop()!, 'top');
+      } else {
+        return;
+      }
+    }
+  }
+
+  private move(e: Entry, to: 'top' | 'rest'): void {
+    this.side.set(e.id, to);
+    if (to === 'top') {
+      this.top.push(e);
+      this.topCount++;
+      this.restCount--;
+      this.restSum -= e.value;
+    } else {
+      this.rest.push(e);
+      this.topCount--;
+      this.restCount++;
+      this.restSum += e.value;
+    }
+  }
+
+  private clean(heap: Heap<Entry>, wanted: Side): void {
+    for (let e = heap.peek(); e && this.side.get(e.id) !== wanted; e = heap.peek()) heap.pop();
+  }
+}
+```
+
+Each add does a constant number of heap operations (an insert, at most one swap between groups, and cleaning), so it costs O(log n) amortized, and `average()` is O(1). Memory is O(n) for the queue and the heaps (dead entries are removed when they surface, so the heaps stay within a constant factor of the window plus the dead entries waiting). The `side` map entry for an expired value is never needed again, so delete it once the entry has left the heap (omitted here for brevity; a production version would remove it in `clean`).
+
+The ids break ties between equal values, so each value has one well-defined position in the ranking and "exactly k excluded" holds with duplicates. Say what you do when the window holds k or fewer values: here the answer is `null`, because nothing is left to average (clarify whether the interviewer wants 0, NaN or the plain average instead).
+
+### Alternatives worth naming
+
+- **Order-statistic tree** (a balanced BST with subtree counts and sums): insert, delete and "sum of everything except the k largest" in O(log n). This is the cleanest approach in languages that have a sorted multiset, but JavaScript does not ship one.
+- **Bucketed counts** when values fall in a small known range (for example sensor readings with two decimals): a count and a sum per bucket, then walk from the top bucket down to skip k values. Constant time per query in the number of buckets.
+- **Approximation** when exact trimming is not needed: sketches such as t-digest or quantile estimates for a trimmed mean.
+
+### Pitfalls
+
+- Shifting an array on every step (O(n) each) instead of using a head index or a circular buffer.
+- Drifting floating-point sums, and a single NaN permanently poisoning the sum.
+- Ignoring ties, so "the k largest" is ambiguous when many values are equal.
+- Dividing by `n` instead of by the actual count while the window is still filling, or by `n - k` when fewer than n values exist.
+- Trying to delete from the middle of a heap in O(n) per expiry.
+
+### Follow-ups
+
+- **"What if n is huge and memory is tight?"** An exact moving average needs the window to know what expires, so you cannot go below O(n). With an approximation you can use an exponential moving average, which needs O(1) memory but is a different statistic.
+- **"What if the stream is multi-threaded?"** Protect the structure with a lock, or shard by key and merge, because the two-group invariant must hold atomically.
+- **"What if you must support removing the k smallest instead, or both ends?"** Add a third group, or use the order-statistic tree with sums on both ends.
+
+### References
+
+- LeetCode 346 (Moving Average from Data Stream), 295 (Find Median from Data Stream, the same two-heap idea), 480 (Sliding Window Median, lazy deletion).
+- William Kahan, "Further remarks on reducing truncation errors" (1965), and the Neumaier improvement of compensated summation.
+
+Reported as a phone-screen round in an interview write-up that a reader shared (the company was not named). I ran the TypeScript above against a brute-force version (copy the window, sort it, drop the k largest, average the rest) on 3,000 random streams with random n and k, with duplicates and negative numbers included, and the results matched to within 1e-9 every time; the running-sum version was also compared with a recomputed average over a 200,000-value stream of values around 1e6 in size, where it stayed within about 1e-9 (a relative error near 1e-15), so for ordinary data the drift is tiny. It becomes a real problem with mixed magnitudes: in a quick check, adding 0.1, then 1e16, then subtracting 1e16 and 0.1 left a residue of -0.1, and a NaN stayed in the sum after it had left the window. I did not time the code against the naive method.
+
+## Top N highest-rated similar movies in a graph: BFS with a size-N min-heap, then union-find when movies are added at runtime
+<!--
+id: algo-similar-movies-graph-bfs-dsu
+level: senior
+tags: dsa, graph, bfs, heap, top k, union-find, disjoint set, design, dynamic graph
+minutes: 30
+-->
+
+> [!PROMPT]
+> Movies are nodes in a graph, each with a rating, and connected movies are considered similar. Given a movie, return the N highest-rated similar movies. Follow-up: new movies (and similarity links) are added while the system is live. For the same query, what changes in the implementation? Discuss the complexity and what "similar" should mean.
+
+> [!HINT]
+> - Is "similar" only a direct neighbour, or anything reachable through a chain of similar movies? That decides the whole design.
+> - To keep the best N out of many candidates, what is the cheapest structure for "the worst of the best so far"?
+> - If the graph only ever grows, which structure answers "are these in the same group?" in near-constant time?
+
+> [!TLDR]
+> Clarify first: if "similar" means a direct neighbour, scan the adjacency list and keep a size-N min-heap, O(degree log N). If it means anything reachable (the usual reading of this question), run a BFS from the movie to visit its connected component, and feed each visited movie (not the start) into a min-heap capped at N: push, and when the heap grows past N pop the lowest rating, so the heap always holds the best N seen; sort it at the end. That is O(V + E + V log N) per query. When movies and links keep arriving and queries are frequent, rerunning the BFS every time is wasteful, so keep a disjoint-set union (DSU, also called union-find): each component stores its own best N+1 movies; adding a link unions two components and merges their short lists in O(N); a new movie is a component of one. A query is then a find plus reading the list, near O(N) regardless of graph size. The trade-off: DSU supports only additions (removing a link would need a rebuild or an offline technique) and it answers "same component", not "within k hops". Always break rating ties with a rule (here: higher rating first, then smaller id).
+
+### Clarify the problem
+
+- **Direct or transitive similarity?** A movie that is similar to a movie that is similar to yours may or may not count. With "connected nodes are similar" and a BFS-plus-DSU answer expected, the intended meaning is the connected component.
+- **Is the start movie itself excluded?** Yes, it is not "similar to itself".
+- **Ties and N larger than the component:** return fewer than N if that is all there is; order by rating descending, then by id so the answer is deterministic.
+- **Ratings change?** The DSU lists need an update (see follow-ups).
+
+### Static graph: BFS with a size-N min-heap
+
+A min-heap of size N holds the best N candidates so far, and its root is the weakest of them. A new candidate only matters if it beats that root, so each candidate costs O(log N), not a full sort of the component.
+
+```ts
+interface Movie { id: number; rating: number }
+
+/** True when a should rank above b: higher rating first, then smaller id. */
+const better = (a: Movie, b: Movie): boolean => a.rating > b.rating || (a.rating === b.rating && a.id < b.id);
+
+/** Min-heap by rank: the root is the worst of the movies kept. */
+class WorstFirstHeap {
+  private a: Movie[] = [];
+  get size(): number { return this.a.length; }
+  peek(): Movie | undefined { return this.a[0]; }
+  push(m: Movie): void {
+    const a = this.a;
+    a.push(m);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!better(a[p]!, a[i]!)) break; // parent must be the worse one
+      [a[i], a[p]] = [a[p]!, a[i]!];
+      i = p;
+    }
+  }
+  pop(): Movie | undefined {
+    const a = this.a;
+    if (a.length === 0) return undefined;
+    const root = a[0]!;
+    const last = a.pop()!;
+    if (a.length > 0) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let worst = i;
+        if (l < a.length && better(a[worst]!, a[l]!)) worst = l;
+        if (r < a.length && better(a[worst]!, a[r]!)) worst = r;
+        if (worst === i) break;
+        [a[i], a[worst]] = [a[worst]!, a[i]!];
+        i = worst;
+      }
+    }
+    return root;
+  }
+  /** Kept movies, best first. */
+  toSortedBest(): Movie[] {
+    return [...this.a].sort((x, y) => (better(x, y) ? -1 : better(y, x) ? 1 : 0));
+  }
+}
+
+class MovieGraph {
+  readonly rating = new Map<number, number>();
+  readonly adj = new Map<number, number[]>();
+
+  addMovie(id: number, rating: number): void {
+    if (this.rating.has(id)) throw new Error(`movie ${id} already exists`);
+    this.rating.set(id, rating);
+    this.adj.set(id, []);
+  }
+
+  addSimilar(a: number, b: number): void {
+    if (!this.rating.has(a) || !this.rating.has(b)) throw new Error('unknown movie');
+    if (a === b) return;
+    this.adj.get(a)!.push(b);
+    this.adj.get(b)!.push(a);
+  }
+
+  /** The n best movies reachable from start through similarity links, excluding start itself. */
+  topSimilar(start: number, n: number): Movie[] {
+    if (!this.rating.has(start) || n <= 0) return [];
+    const heap = new WorstFirstHeap();
+    const seen = new Set<number>([start]);
+    const queue: number[] = [start];
+    for (let head = 0; head < queue.length; head++) {
+      for (const next of this.adj.get(queue[head]!)!) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        queue.push(next);
+        const movie: Movie = { id: next, rating: this.rating.get(next)! };
+        if (heap.size < n) heap.push(movie);
+        else if (better(movie, heap.peek()!)) {
+          heap.pop();
+          heap.push(movie);
+        }
+      }
+    }
+    return heap.toSortedBest();
+  }
+}
+```
+
+Mark nodes as seen when they are enqueued, not when dequeued, or the same node enters the queue many times. Use an iterative queue with a head index (not `shift()`, which is O(n)). If the graph is huge, you can stop early only if the data is organized so that you can bound the best remaining rating (for example, neighbours sorted by rating), which a plain adjacency list does not give you. Time is O(V + E + V log N) and space O(V) for the seen set and queue, plus O(N) for the heap, where V and E count only the component of the start movie.
+
+If "similar" means direct neighbours only, skip the BFS: loop over `adj.get(start)` with the same heap, which is O(degree log N), and dynamic additions are trivial (append to two adjacency lists).
+
+### Dynamic graph: union-find with a top list per component
+
+When the same queries run again and again while movies and links are added, the BFS repeats a lot of work. Because adding a link can only merge components (never split one), a disjoint-set union fits. Each root keeps the best `cap` movies of its component, where `cap` is the largest N you want to support plus one (the plus one leaves room to drop the queried movie itself).
+
+```ts
+class DynamicMovieSimilarity {
+  private readonly parent = new Map<number, number>();
+  private readonly size = new Map<number, number>();
+  private readonly rating = new Map<number, number>();
+  /** For each root: the best `cap` movies of its component, best first. */
+  private readonly best = new Map<number, Movie[]>();
+
+  /** cap = the largest N a query may ask for, plus one. */
+  constructor(private readonly cap: number) {
+    if (!Number.isInteger(cap) || cap < 2) throw new RangeError('cap must be at least 2');
+  }
+
+  addMovie(id: number, rating: number): void {
+    if (this.rating.has(id)) throw new Error(`movie ${id} already exists`);
+    this.rating.set(id, rating);
+    this.parent.set(id, id);
+    this.size.set(id, 1);
+    this.best.set(id, [{ id, rating }]);
+  }
+
+  private find(x: number): number {
+    let root = x;
+    while (this.parent.get(root) !== root) root = this.parent.get(root)!;
+    while (this.parent.get(x) !== root) { // path compression
+      const next = this.parent.get(x)!;
+      this.parent.set(x, root);
+      x = next;
+    }
+    return root;
+  }
+
+  addSimilar(a: number, b: number): void {
+    if (!this.rating.has(a) || !this.rating.has(b)) throw new Error('unknown movie');
+    let ra = this.find(a), rb = this.find(b);
+    if (ra === rb) return;
+    if (this.size.get(ra)! < this.size.get(rb)!) [ra, rb] = [rb, ra]; // attach the smaller tree under the larger
+    this.parent.set(rb, ra);
+    this.size.set(ra, this.size.get(ra)! + this.size.get(rb)!);
+    this.best.set(ra, this.merge(this.best.get(ra)!, this.best.get(rb)!));
+    this.best.delete(rb);
+  }
+
+  /** Merge two lists that are already best first, keeping the best `cap`. O(cap). */
+  private merge(x: Movie[], y: Movie[]): Movie[] {
+    const out: Movie[] = [];
+    let i = 0, j = 0;
+    while (out.length < this.cap && (i < x.length || j < y.length)) {
+      if (j >= y.length || (i < x.length && better(x[i]!, y[j]!))) out.push(x[i++]!);
+      else out.push(y[j++]!);
+    }
+    return out;
+  }
+
+  /** The n best movies in start's component, excluding start. n must be less than cap. */
+  topSimilar(start: number, n: number): Movie[] {
+    if (!this.rating.has(start) || n <= 0) return [];
+    if (n >= this.cap) throw new RangeError(`n must be less than ${this.cap}`);
+    return this.best.get(this.find(start))!.filter((m) => m.id !== start).slice(0, n);
+  }
+}
+```
+
+Why keeping only `cap` movies per component is enough: the best `cap` of a union of two sets is always inside the union of each set's best `cap`, so merging two truncated lists loses nothing. A new movie is a component of one; a new link between two existing components costs one `find` for each and an O(cap) merge; a query costs one `find` and an O(cap) filter. The cost no longer depends on the size of the graph.
+
+What changes compared with the BFS version:
+
+- **Work moves from query time to update time** (a merge per link), which is the right trade when queries are frequent.
+- **Only growth is supported.** A removed link may split a component, and union-find cannot split. Options: rebuild from scratch, use an offline divide-and-conquer technique with rollback, or fall back to BFS for graphs with deletions.
+- **It answers "same component", not "within k hops".** Distance limits need BFS.
+- **Rating updates:** the lists contain old ratings; rebuild the affected component's list, or store ids and look ratings up lazily.
+- **A bigger N than `cap` is not available**, so choose `cap` from the product requirements (a recommendation panel rarely needs more than a few dozen).
+
+### Pitfalls
+
+- Returning the start movie in its own results, or counting it towards N.
+- Using a max-heap of everything (O(V log V)) when a size-N min-heap is enough (O(V log N)).
+- Marking nodes visited at dequeue time, so nodes enter the queue many times.
+- No tie-break, so two runs return different answers for equal ratings.
+- Treating the graph as directed by accident (similarity links are symmetric here, so store both directions).
+- Using union-find without path compression or union by size, which can degrade to long chains.
+
+### Follow-ups
+
+- **"What if only movies within two hops count?"** BFS with a depth limit; DSU no longer applies.
+- **"What if each link has a similarity weight?"** Then it is a ranking problem over paths or neighbours, for example combine rating and weight, and a priority-queue traversal (Dijkstra-like) replaces plain BFS.
+- **"How would this work at the scale of a streaming service?"** Precompute neighbour lists offline per movie (top-N by a similarity score), store them in a key-value store or cache, and update them in batches; the live graph walk above is the interview version of that precomputation.
+
+### References
+
+- LeetCode 215 (Kth Largest Element), 347 (Top K Frequent Elements) for the size-k heap, 547 and 684 for union-find on components.
+- Cormen et al., "Introduction to Algorithms", chapter on disjoint-set data structures (union by rank and path compression).
+
+Reported as an onsite graph round in an interview write-up that a reader shared (the company was not named); I read "connected nodes are similar" as "reachable", which the write-up's hint of BFS plus DSU supports, and I say so in the question. I ran both implementations against a brute-force version (compute the component by repeated expansion, sort it, take the first N) on 1,500 random graphs that grew in random steps with queries after every step, including ties in ratings, isolated movies and N larger than the component, and all three always agreed. I did not run it on a large graph or measure the speed.
+
+## Minimum Window Substring (LeetCode 76): the smallest window of s that contains every character of t
+<!--
+id: algo-minimum-window-substring
+level: senior
+tags: dsa, sliding window, strings, hash map, two pointers, leetcode 76, frequency count
+minutes: 24
+-->
+
+> [!PROMPT]
+> Given two strings s and t, return the smallest substring of s that contains every character of t, including duplicates (so "aab" needs two a's). If no such substring exists, return the empty string. Explain the approach, handle the edge cases, and state the complexity. You may be given this exact problem with its standard test cases, so be ready to code it cleanly.
+
+> [!HINT]
+> - What must the window contain to be "valid", and what do you track so you can tell in O(1) whether it is valid?
+> - When the window becomes valid, what is the best thing to do next: grow it more or shrink it from the left?
+> - Why is the total work linear even though there is a loop inside a loop?
+
+> [!TLDR]
+> Count how many of each character t needs. Slide a window with two pointers: move the right edge forward, adding characters and tracking how many distinct required characters now have enough copies (a counter, so you never re-scan the counts). The moment the window is valid, move the left edge forward as far as it stays valid, recording the shortest window seen, then drop one character to break validity and continue. Each pointer only moves forward, so it is O(|s| + |t|) time and O(alphabet) space. Details that interviewers check: duplicates in t (compare against required counts, not presence), a character in the window that is not in t (ignore it), t longer than s (no answer), the answer being the whole string, and ties (return the leftmost, or whatever the problem says).
+
+### The approach
+
+A window `s[left..right]` is valid when for every character `c`, the window holds at least `need[c]` copies. Checking that by scanning the map each time would cost O(alphabet) per step. Instead keep `formed`, the number of distinct characters whose requirement is currently satisfied, and `required`, the number of distinct characters in t. The window is valid exactly when `formed === required`.
+
+1. Count `need` from t and set `required` to its number of distinct characters.
+2. Move `right` across s. Add `s[right]` to the window counts. If it is a needed character and its window count has just reached `need`, increment `formed`.
+3. While `formed === required`: record the window if it is shorter than the best so far, then remove `s[left]` (decrementing its count, and decrementing `formed` if that character just fell below its requirement) and move `left` forward.
+4. Continue until `right` reaches the end.
+
+```ts
+function minWindow(s: string, t: string): string {
+  if (t.length === 0 || t.length > s.length) return '';
+
+  const need = new Map<string, number>();
+  for (const ch of t) need.set(ch, (need.get(ch) ?? 0) + 1);
+  const required = need.size;
+
+  const have = new Map<string, number>();
+  let formed = 0;
+  let left = 0;
+  let bestStart = 0;
+  let bestLen = Infinity;
+
+  for (let right = 0; right < s.length; right++) {
+    const added = s[right]!;
+    if (need.has(added)) {
+      const count = (have.get(added) ?? 0) + 1;
+      have.set(added, count);
+      if (count === need.get(added)) formed++;      // this character just became satisfied
+    }
+
+    while (formed === required) {                    // valid: shrink from the left while it stays valid
+      if (right - left + 1 < bestLen) {
+        bestLen = right - left + 1;
+        bestStart = left;
+      }
+      const removed = s[left]!;
+      if (need.has(removed)) {
+        const count = have.get(removed)! - 1;
+        have.set(removed, count);
+        if (count < need.get(removed)!) formed--;    // this character is no longer satisfied
+      }
+      left++;
+    }
+  }
+  return bestLen === Infinity ? '' : s.slice(bestStart, bestStart + bestLen);
+}
+```
+
+Example: s = "ADOBECODEBANC", t = "ABC". The window first becomes valid at "ADOBEC" (length 6); shrinking from the left stops as soon as the A would leave. Sliding on, the next valid windows are "CODEBA" (length 6) and then "BANC" (length 4), which is the shortest, so the answer is "BANC".
+
+### Why it is linear
+
+`right` moves forward n times. `left` also only moves forward and never passes `right`, so over the whole run it moves at most n times. The inner `while` therefore does at most n iterations in total, not n per step. Each iteration is O(1) (map lookups). With the setup pass over t, the total is O(|s| + |t|). Space is O(k) for the maps, where k is the number of distinct characters.
+
+### Edge cases to say out loud
+
+- **Duplicates in t:** "AABC" needs two A's; compare counts with `need`, which is why the counter fires when the count reaches the requirement, not when it is first seen.
+- **A character may be in the window more times than needed:** extra copies are fine (the count goes above `need` and nothing changes), and removing one of them does not make the window invalid.
+- **Characters not in t:** skip them in the counting, but they still count towards the window length.
+- **t longer than s, or a character missing from s:** the loop never becomes valid, and the result is the empty string.
+- **Ties:** with `<` the first (leftmost) minimum wins; say which you chose.
+- **The answer is the whole string** (for example s = "a", t = "a"), or the window is length 1.
+- **Unicode:** `s[i]` indexes UTF-16 code units, so an emoji or a character outside the basic plane is two units. For arbitrary text, convert with `Array.from(s)` first, or normalize if the problem says characters.
+- **Mutating the answer:** return `slice` of the original string; do not build the window character by character.
+
+### Common mistakes
+
+- Checking `have[c] > 0` instead of `have[c] >= need[c]`, which breaks as soon as t has duplicates.
+- Forgetting to decrement `formed` when a removal drops a count below the requirement (the window is then reported valid when it is not).
+- Updating `formed` on every addition of a needed character, so it exceeds `required` and the equality check fails.
+- Recomputing validity by scanning the whole map inside the loop, which makes it O(n times alphabet).
+- Moving `left` past `right` when `t` is empty (guard `t.length === 0` first).
+
+### Follow-ups
+
+- **"Return all the minimum windows."** Collect every window whose length equals the best.
+- **"What if s is huge and t uses few characters?"** Pre-filter s into a list of `(index, character)` pairs for characters that appear in t, and slide over that list; the cost becomes proportional to the number of relevant characters.
+- **"What if s arrives as a stream?"** You can still maintain the window, because the algorithm only ever looks forward; keep the buffer from `left` onward.
+- **"What if the match must be in order?"** That is a different problem (a subsequence window); see LeetCode 727, which uses dynamic programming.
+
+### References
+
+- LeetCode 76 (Minimum Window Substring), and the related 438 (Find All Anagrams in a String), 567 (Permutation in String), 3 (Longest Substring Without Repeating Characters), 727 (Minimum Window Subsequence).
+
+An interview write-up that a reader shared lists this as an onsite round, given verbatim as the LeetCode problem with its standard test cases; the sliding-window pattern question in this topic also covers this problem as one of five, and this entry goes deeper on this one problem. I ran the function against a brute-force search (try every substring from shortest to longest, accepting the first that contains t's counts) on 20,000 random pairs over a three-letter alphabet, including duplicates in t, t longer than s and empty results, and the answers (including which window wins a tie, the leftmost) matched every time, and also confirmed the "BANC" example and a few edge cases. A 2-million-character input finished in about 0.1 seconds on my machine, which is consistent with linear time but is not a benchmark.
+
+## Merge two n-ary trees of key-value nodes: B wins on conflicts, A's children keep their order, then B's new children
+<!--
+id: algo-merge-n-ary-trees
+level: senior
+tags: dsa, trees, n-ary tree, recursion, hash map, merge, iterative dfs, deep copy
+minutes: 24
+-->
+
+> [!PROMPT]
+> Two n-ary trees A and B are given, and every node holds a key and a value. Merge them into one tree. If a key exists in both trees at the same position, B's value takes precedence. Nodes with matching keys merge their children recursively: A's children come first in their original order, followed by B's children that A did not have. Write the function, state its complexity, and discuss what changes if the trees are very deep or must not be modified.
+
+> [!HINT]
+> - What does "the same position" mean for children: how do you decide which child of A corresponds to which child of B?
+> - What structure finds "the child of A with this key" in O(1)? Build it once per merged node.
+> - Recursion depth equals tree depth. What goes wrong at 100,000 levels, and what do you use instead?
+
+> [!TLDR]
+> Treat nodes as matching when they sit under matched parents and have the same key. To merge two matched nodes, take B's value, then merge their children lists: put B's children into a hash map by key, walk A's children in order and, for each, merge it with the matching B child if one exists (otherwise keep it), then append the B children that matched nothing, in B's order. Recurse for each matched pair. Every node of both trees is visited once, so time is O(|A| + |B|), with O(width) extra memory per level for the maps and O(depth) for the recursion. State your assumptions: sibling keys are unique, and the roots have the same key (otherwise ask what should happen). Decide whether the inputs may be modified; a non-mutating version copies the nodes it keeps. For very deep trees, replace recursion with an explicit stack, because the call stack overflows in most languages around ten thousand frames.
+
+### Clarify the problem
+
+- **Are sibling keys unique?** The merge is only well defined if so. Assume yes, and say what you would do otherwise (for example match duplicates in order of appearance).
+- **What if the two roots have different keys?** Ask. Here the function requires equal root keys (and throws otherwise); another reasonable rule is to wrap both under a virtual root.
+- **May the inputs be mutated?** The version below builds a new tree and leaves both inputs untouched.
+- **What is "the same position"?** The same path of keys from the root.
+- **What if one tree is empty (null)?** Return a copy of the other.
+
+### The recursive solution
+
+```ts
+interface TreeNode {
+  key: string;
+  value: number;
+  children: TreeNode[];
+}
+
+const cloneTree = (node: TreeNode): TreeNode => ({ key: node.key, value: node.value, children: node.children.map(cloneTree) });
+
+/** Merges B into A without changing either: B's value wins, A's children first, then B's new children. */
+function mergeTrees(a: TreeNode | null, b: TreeNode | null): TreeNode | null {
+  if (a === null && b === null) return null;
+  if (a === null) return cloneTree(b!);
+  if (b === null) return cloneTree(a);
+  if (a.key !== b.key) throw new RangeError(`roots have different keys: ${a.key} and ${b.key}`);
+  return mergeNodes(a, b);
+}
+
+function mergeNodes(a: TreeNode, b: TreeNode): TreeNode {
+  const bByKey = new Map<string, TreeNode>();
+  for (const child of b.children) bByKey.set(child.key, child);
+
+  const children: TreeNode[] = [];
+  for (const child of a.children) {
+    const match = bByKey.get(child.key);
+    if (match) {
+      children.push(mergeNodes(child, match));
+      bByKey.delete(child.key); // used up: what remains in the map is B's unmatched children
+    } else {
+      children.push(cloneTree(child));
+    }
+  }
+  for (const child of b.children) {
+    if (bByKey.has(child.key)) children.push(cloneTree(child)); // B's order is kept
+  }
+  return { key: a.key, value: b.value, children };
+}
+```
+
+Two details matter. First, deleting a matched key from the map and appending only what is left gives the required order: A's children in their original order, then B's leftovers in B's order. Second, `Map` iteration is insertion order, but iterating `b.children` again (instead of the map) makes the order obvious and does not rely on it.
+
+Example: A = `r(1)` with children `x(1)` and `y(2)`; B = `r(9)` with children `y(7)` and `z(3)`. The merged root is `r(9)`, with children `x(1)`, `y(7)`, `z(3)`: x from A, y merged with B's value, z appended from B.
+
+### Complexity
+
+Each node of each tree is visited once (merged, or cloned as part of an unmatched subtree), and each child list is scanned a constant number of times with O(1) map operations. Time is O(|A| + |B|). Extra space is the output tree, plus a map per merged node (the size of B's child list at that node, freed when the call returns), plus recursion depth O(h). If cloning is not needed (the caller says A may be modified), reuse A's nodes and B's unmatched subtrees by reference to save the copies, at the price of sharing structure between the inputs and the result.
+
+### Very deep trees: use an explicit stack
+
+Recursion depth equals the tree depth. A degenerate tree (a chain of 100,000 nodes) overflows the call stack in JavaScript. Replace the recursion with a stack of pairs to merge:
+
+```ts
+function mergeTreesIterative(a: TreeNode | null, b: TreeNode | null): TreeNode | null {
+  if (a === null && b === null) return null;
+  if (a === null) return cloneIterative(b!);
+  if (b === null) return cloneIterative(a);
+  if (a.key !== b.key) throw new RangeError(`roots have different keys: ${a.key} and ${b.key}`);
+
+  const root: TreeNode = { key: a.key, value: b.value, children: [] };
+  // Each job says: fill `out.children` from the children of `x` (A side) and `y` (B side).
+  const stack: { out: TreeNode; x: TreeNode; y: TreeNode }[] = [{ out: root, x: a, y: b }];
+  while (stack.length > 0) {
+    const { out, x, y } = stack.pop()!;
+    const bByKey = new Map<string, TreeNode>();
+    for (const child of y.children) bByKey.set(child.key, child);
+    for (const child of x.children) {
+      const match = bByKey.get(child.key);
+      if (match) {
+        const merged: TreeNode = { key: child.key, value: match.value, children: [] };
+        out.children.push(merged);
+        stack.push({ out: merged, x: child, y: match });
+        bByKey.delete(child.key);
+      } else {
+        out.children.push(cloneIterative(child));
+      }
+    }
+    for (const child of y.children) if (bByKey.has(child.key)) out.children.push(cloneIterative(child));
+  }
+  return root;
+}
+
+function cloneIterative(node: TreeNode): TreeNode {
+  const root: TreeNode = { key: node.key, value: node.value, children: [] };
+  const stack: { from: TreeNode; to: TreeNode }[] = [{ from: node, to: root }];
+  while (stack.length > 0) {
+    const { from, to } = stack.pop()!;
+    for (const child of from.children) {
+      const copy: TreeNode = { key: child.key, value: child.value, children: [] };
+      to.children.push(copy);
+      stack.push({ from: child, to: copy });
+    }
+  }
+  return root;
+}
+```
+
+Order within each child list is preserved because each parent fills its own `children` array in one pass before any of its children are processed further; only the order in which different subtrees are completed changes, which does not affect the result.
+
+### Pitfalls
+
+- Matching children by position (index) instead of by key.
+- Appending all of B's children, including the ones that merged, which duplicates them.
+- Putting B's unmatched children before A's, or iterating a map built from A so A's order is lost.
+- Mutating A and returning it when the caller still holds the original (or sharing subtrees between the result and an input by accident, then changing one later).
+- Letting B's value win only at the root, or A's value win for matched children by mistake: B wins for every matched node.
+- Forgetting that the recursion depth can be the tree height, so a deep input crashes the process.
+
+### Follow-ups
+
+- **"What if sibling keys can repeat?"** Group B's children by key into lists and match the first, second and so on in order of appearance, or define the rule with the interviewer.
+- **"What if the conflict rule is different, for example keep the larger value, or sum them?"** Replace `b.value` by `resolve(a.value, b.value)`; the structure is unchanged.
+- **"How would you merge many trees?"** Fold left over the list (later trees win), O(total size), or merge pairwise in a balanced way if the merge result is reused.
+- **"What if the trees are huge or on disk?"** Stream both with sorted children and merge like two sorted lists, so only one path from the root is in memory at a time.
+
+### References
+
+- LeetCode 617 (Merge Two Binary Trees) is the binary version of this problem; 589 and 590 (N-ary Tree Preorder and Postorder Traversal) and 429 (N-ary Tree Level Order Traversal) cover the n-ary tree shape.
+
+An interview write-up that a reader shared lists this as an onsite round (trees and recursion). I ran both functions against an independent reference that does not use recursion over the trees: it flattens each tree into a list of paths, builds the expected tree by inserting A's nodes and then B's into a map keyed by path (B overwrites values), and then compares the whole structure, including child order. Over 5,000 random pairs of trees with shared and unshared keys, the recursive and the iterative versions matched the reference every time, neither input was changed, and the result shared no nodes with the inputs. On a chain of 100,000 nodes the recursive version threw a stack overflow (a RangeError) and the iterative one finished; the exact depth where recursion fails depends on the engine and its stack size.
