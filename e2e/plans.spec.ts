@@ -103,9 +103,9 @@ test('several plans, each tracking only its own topics; a finished question coun
   await page.getByRole('button', { name: 'All plans' }).click();
 
   await expect(page.locator('.plan-card:not(.plan-card-new)')).toHaveCount(3);
-  await expect(card(page, 'Frontend + Design')).toContainText('0/296 done');
+  await expect(card(page, 'Frontend + Design')).toContainText('0/300 done');
   await expect(card(page, 'Go + Kubernetes')).toContainText('0/12 done');
-  await expect(card(page, 'Backend')).toContainText('0/120 done');
+  await expect(card(page, 'Backend')).toContainText('0/124 done');
 
   // Work in the Go plan: the sidebar follows it, and says what it leaves out.
   await card(page, 'Go + Kubernetes').getByRole('button', { name: /^Start/ }).click();
@@ -118,8 +118,8 @@ test('several plans, each tracking only its own topics; a finished question coun
   // One finished question moves the Go plan and the Backend plan, and leaves Frontend + Design alone.
   await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: 'My plans' }).click();
   await expect(card(page, 'Go + Kubernetes')).toContainText('1/12 done');
-  await expect(card(page, 'Backend')).toContainText('1/120 done');
-  await expect(card(page, 'Frontend + Design')).toContainText('0/296 done');
+  await expect(card(page, 'Backend')).toContainText('1/124 done');
+  await expect(card(page, 'Frontend + Design')).toContainText('0/300 done');
 
   // The plan page is scoped too.
   await card(page, 'Go + Kubernetes').getByRole('button', { name: /Go \+ Kubernetes progress|^Go \+ Kubernetes/ }).first().click();
@@ -161,9 +161,9 @@ test('edit a plan, delete it, and start again when none are left', async ({ page
 
   // A new plan over the same topics picks the finished question up again.
   await page.getByRole('button', { name: /Start with everything/ }).click();
-  await expect(page.locator('.loop-ring')).toContainText('1/397');
+  await expect(page.locator('.loop-ring')).toContainText('1/401');
   await page.reload();
-  await expect(page.locator('.loop-ring')).toContainText('1/397');
+  await expect(page.locator('.loop-ring')).toContainText('1/401');
 });
 
 test('people who used the app before plans keep their topic filter as their first plan', async ({ page }) => {
@@ -197,7 +197,7 @@ test('people with progress but no filter get an Everything plan, not a question'
     { key: PROGRESS_KEY },
   );
   await page.goto('/');
-  await expect(card(page, 'Everything')).toContainText('1/397 done');
+  await expect(card(page, 'Everything')).toContainText('1/401 done');
 });
 
 test('review follows the plan you are working in, with the rest one click away', async ({ page }) => {
