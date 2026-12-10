@@ -1,7 +1,7 @@
 ---
 id: algorithms
 title: Data Structures and Algorithms
-description: Interview algorithm problems explained from the reasoning up, each with the code that was run: two player game strategy, settling group debts, and the 50 coding patterns (two pointers, sliding window, binary search, stacks, trees, graphs, backtracking, dynamic programming, bits and design structures).
+description: Interview algorithm problems explained from the reasoning up, each with the code that was run: a two-player game strategy, settling group debts, and the 50 coding patterns from two pointers and sliding window to graphs, backtracking and dynamic programming.
 facets: frontend, backend, dsa
 ---
 

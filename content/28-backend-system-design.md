@@ -1,7 +1,7 @@
 ---
 id: backend-system-design
 title: High-Level Design: Backend Systems
-description: Backend system design: walkthroughs that start from requirements and the data model (Splitwise, URL shortener, news feed, chat, video streaming), plus the building blocks behind them: load balancing, capacity estimation, scaling, caching, queues, Kafka, CAP and consistency, microservices, sagas, resilience and CDNs.
+description: Backend system design from requirements and the data model: Splitwise, URL shortener, news feed, chat and video streaming, plus the building blocks: load balancing, capacity estimation, caching, queues, Kafka, CAP, microservices, sagas, resilience and CDNs.
 facets: backend, system-design
 ---
 

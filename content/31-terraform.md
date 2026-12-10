@@ -773,7 +773,7 @@ Commonly asked in DevOps, SRE and cloud interviews (compiled from the standard t
 <!--
 id: terraform-cicd-secrets-policy
 level: lead
-tags: terraform, ci/cd, pipeline, oidc, secrets, policy as code, opa, sentinel, checkov, tflint, atlantis, terraform test, security
+tags: terraform, ci/cd, oidc, secrets, policy as code, opa, sentinel, checkov, tflint, atlantis, terraform test, security
 minutes: 28
 -->
 
