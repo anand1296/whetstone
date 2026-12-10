@@ -45,6 +45,10 @@ type Config struct {
 	AIModel      string
 	AIBaseURL    string
 	AIDailyLimit int
+	// MockAIUserDailyLimit and MockAIDailyLimit cap written mock-interview feedback per person and for everyone
+	// (rolling 24 hours). Separate from AIDailyLimit so learners cannot use up the admin drafting budget.
+	MockAIUserDailyLimit int
+	MockAIDailyLimit     int
 }
 
 // ConfigFromEnv reads Config from environment variables.
@@ -59,27 +63,31 @@ func ConfigFromEnv() Config {
 	}
 	smtpPort, _ := strconv.Atoi(os.Getenv("SMTP_PORT"))
 	aiLimit, _ := strconv.Atoi(os.Getenv("AI_DAILY_LIMIT"))
+	mockUserLimit, _ := strconv.Atoi(os.Getenv("MOCK_AI_USER_DAILY_LIMIT"))
+	mockLimit, _ := strconv.Atoi(os.Getenv("MOCK_AI_DAILY_LIMIT"))
 	return Config{
-		DatabaseURL:        firstEnv("DATABASE_URL", "POSTGRES_URL"),
-		GitHubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
-		GitHubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
-		OwnerLogin:         strings.ToLower(strings.TrimSpace(os.Getenv("OWNER_GITHUB_LOGIN"))),
-		PublicURL:          strings.TrimRight(os.Getenv("APP_URL"), "/"),
-		DevLogin:           os.Getenv("DEV_LOGIN") == "1" && !production,
-		MaxDBConns:         maxConns,
-		Production:         production,
-		TrustProxy:         os.Getenv("VERCEL") != "" || os.Getenv("TRUST_PROXY") == "1",
-		SMTPHost:           os.Getenv("SMTP_HOST"),
-		SMTPPort:           smtpPort,
-		SMTPUsername:       os.Getenv("SMTP_USERNAME"),
-		SMTPPassword:       os.Getenv("SMTP_PASSWORD"),
-		EmailFrom:          os.Getenv("EMAIL_FROM"),
-		CronSecret:         os.Getenv("CRON_SECRET"),
-		MCPEnabled:         os.Getenv("MCP_ENABLED") == "true" || os.Getenv("MCP_ENABLED") == "1",
-		AIAPIKey:           os.Getenv("ANTHROPIC_API_KEY"),
-		AIModel:            os.Getenv("AI_MODEL"),
-		AIBaseURL:          os.Getenv("AI_BASE_URL"),
-		AIDailyLimit:       aiLimit,
+		DatabaseURL:          firstEnv("DATABASE_URL", "POSTGRES_URL"),
+		GitHubClientID:       os.Getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret:   os.Getenv("GITHUB_CLIENT_SECRET"),
+		OwnerLogin:           strings.ToLower(strings.TrimSpace(os.Getenv("OWNER_GITHUB_LOGIN"))),
+		PublicURL:            strings.TrimRight(os.Getenv("APP_URL"), "/"),
+		DevLogin:             os.Getenv("DEV_LOGIN") == "1" && !production,
+		MaxDBConns:           maxConns,
+		Production:           production,
+		TrustProxy:           os.Getenv("VERCEL") != "" || os.Getenv("TRUST_PROXY") == "1",
+		SMTPHost:             os.Getenv("SMTP_HOST"),
+		SMTPPort:             smtpPort,
+		SMTPUsername:         os.Getenv("SMTP_USERNAME"),
+		SMTPPassword:         os.Getenv("SMTP_PASSWORD"),
+		EmailFrom:            os.Getenv("EMAIL_FROM"),
+		CronSecret:           os.Getenv("CRON_SECRET"),
+		MCPEnabled:           os.Getenv("MCP_ENABLED") == "true" || os.Getenv("MCP_ENABLED") == "1",
+		AIAPIKey:             os.Getenv("ANTHROPIC_API_KEY"),
+		AIModel:              os.Getenv("AI_MODEL"),
+		AIBaseURL:            os.Getenv("AI_BASE_URL"),
+		AIDailyLimit:         aiLimit,
+		MockAIUserDailyLimit: mockUserLimit,
+		MockAIDailyLimit:     mockLimit,
 	}
 }
 

@@ -131,6 +131,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/me/progress", s.signedIn(s.getProgress))
 	mux.HandleFunc("PUT /api/me/progress", s.signedIn(s.putProgress))
 	mux.HandleFunc("DELETE /api/me", s.signedIn(s.deleteMe))
+	mux.HandleFunc("POST /api/me/mock/feedback", s.signedIn(s.mockFeedback))
 
 	// Email reminders
 	mux.HandleFunc("GET /api/me/reminders", s.signedIn(s.getReminders))

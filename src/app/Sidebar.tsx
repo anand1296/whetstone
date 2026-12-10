@@ -100,6 +100,19 @@ export function Sidebar({ onSearch, onSettings, onSignIn, onNavigate }: SidebarP
             </button>
           </li>
           ) : null}
+          {features.mockInterview ? (
+          <li>
+            <button
+              type="button"
+              className="nav-item"
+              aria-current={route.name === 'mock' ? 'page' : undefined}
+              onClick={() => go({ name: 'mock' })}
+            >
+              <Icon name="clock" size={18} />
+              <span>Mock interview</span>
+            </button>
+          </li>
+          ) : null}
           {isAdmin ? (
             <li>
               <button

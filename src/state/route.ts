@@ -19,6 +19,8 @@ export type Route =
   | { name: 'review' }
   | { name: 'admin' }
   | { name: 'contribute' }
+  /** A friendly practice interview with random questions for a role. */
+  | { name: 'mock' }
   /** "How it's built": the index (`walkthroughId: null`) or one walkthrough. */
   | { name: 'howItsBuilt'; walkthroughId: string | null }
   /** `focusAt` changes on every navigation, so re-selecting the same question re-scrolls. */
@@ -30,6 +32,7 @@ export function parseHash(hash: string): Route {
   if (token.startsWith('plan/') && token.length > 5) return { name: 'plan', planId: token.slice(5) };
   if (token === 'admin') return { name: 'admin' };
   if (token === 'contribute') return { name: 'contribute' };
+  if (token === 'mock') return { name: 'mock' };
   if (token === 'how-its-built') return { name: 'howItsBuilt', walkthroughId: null };
   if (token.startsWith('how-its-built/')) return { name: 'howItsBuilt', walkthroughId: token.slice('how-its-built/'.length) || null };
   const { sectionsById, questionsById } = getContent();
@@ -51,6 +54,8 @@ export function routeToHash(route: Route): string {
       return 'admin';
     case 'contribute':
       return 'contribute';
+    case 'mock':
+      return 'mock';
     case 'howItsBuilt':
       return route.walkthroughId ? `how-its-built/${route.walkthroughId}` : 'how-its-built';
     case 'section':
@@ -74,6 +79,7 @@ export type RouteTarget =
   | { name: 'review' }
   | { name: 'admin' }
   | { name: 'contribute' }
+  | { name: 'mock' }
   | { name: 'howItsBuilt'; walkthroughId: string | null }
   | { name: 'section'; sectionId: string; questionId?: string | null };
 

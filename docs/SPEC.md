@@ -199,6 +199,10 @@ IDs are stable; tests and ADRs refer to them.
 | FR-75 | Approved questions credit the contributor ("Contributed by @login") when they asked for it. |
 | FR-76 | Without a backend, "share a question" opens a GitHub issue form instead. |
 | FR-77 | Code contributions: the repository has a contributing guide, pull request and issue templates, a code of conduct and a security policy; `CODEOWNERS` plus branch protection on `main` make the owner's approval and green CI mandatory for every merge. |
+| FR-78 | A **Mock interview** page (`#mock`, sidebar) starts a practice round: the learner picks a role (only roles with questions are offered), how to answer, and an optional pace guide, and gets 8 random questions drawn in turn from shuffled topics of that role so one big topic cannot dominate. *(flag `mockInterview`)* |
+| FR-79 | The timer is a **pace guide, never a rule**: it counts up against a suggested pace per level (junior 2 min, senior 3, lead 4, principal 5) or one chosen pace, can be paused or hidden, and nothing is cut off, locked or auto-advanced when it passes (the copy only says "no rush"). Time spent reading the model answer is not counted. Skipping a question, or wrapping up early, is always allowed; only answered questions count. |
+| FR-80 | Two ways to answer: **say it out loud**, then see the model answer and choose "Worth another look", "Getting there" or "Nailed it"; or **write it down** (needs the server, a signed-in user and `ANTHROPIC_API_KEY`), which returns kind feedback (what worked, what to try next time, a suggested rating) grounded in the question's own model answer. If feedback is unavailable (limit reached, server error) the learner simply rates themselves. The hint is never offered in a mock. |
+| FR-81 | Results use encouraging wording and counts, never a grade. A finished round (at least one answered question) is saved into the progress document as `mocks`, synced like the rest, with the newest 30 kept; the setup screen lists recent rounds with a gentle trend line. An unfinished round is kept on this device only and resumes (clock paused) after a refresh. |
 
 ---
 
@@ -389,7 +393,7 @@ recover → security headers → access log → CSRF guard → session → Serve
 | `PORT`, `STATIC_DIR` | binary only | Listen port; directory of the built frontend |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM` | for reminders | Any SMTP provider (Gmail app password, Resend, Brevo…); port 587 STARTTLS or 465 TLS |
 | `CRON_SECRET` | for reminders | Bearer secret the scheduler must present to `GET /cron/reminders` |
-| `ANTHROPIC_API_KEY` | optional | Turns on the admin **Generate answer with AI** button (drafts the Markdown answer for a question; the admin reviews and saves). Set only in the deployment's environment variables. Optional tuning: `AI_MODEL` (default `claude-sonnet-5-5`), `AI_DAILY_LIMIT` (default 40 drafts per rolling 24 h, across all admins), `AI_BASE_URL` (tests) |
+| `ANTHROPIC_API_KEY` | optional | Turns on the admin **Generate answer with AI** button (drafts the Markdown answer for a question; the admin reviews and saves). Set only in the deployment's environment variables. Also powers written-answer feedback in the Mock interview. Optional tuning: `AI_MODEL` (default `claude-sonnet-5-5`), `AI_DAILY_LIMIT` (default 40 drafts per rolling 24 h, across all admins), `MOCK_AI_USER_DAILY_LIMIT` (default 25 feedback requests per person per rolling 24 h), `MOCK_AI_DAILY_LIMIT` (default 300 across everyone, separate from the drafting budget), `AI_BASE_URL` (tests) |
 | `MCP_ENABLED=true` | optional | Turns on the read-only MCP endpoint `POST /api/mcp` (docs/MCP.md). Off by default; refused while content is members-only |
 
 ### 7.4 Startup and serverless behavior

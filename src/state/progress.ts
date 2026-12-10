@@ -7,6 +7,7 @@
  * trivially testable.
  */
 import { nextDueAt, stageAfter, type ReviewGrade } from '../lib/srs.ts';
+import type { MockItem, MockResult } from '../lib/mock.ts';
 
 export interface QuestionProgress {
   done: boolean;
@@ -49,6 +50,8 @@ export interface ProgressState {
   version: 1;
   questions: Record<string, QuestionProgress>;
   plans: Record<string, Plan>;
+  /** Finished mock interviews, newest kept (see MAX_MOCKS). Results only; a round in progress is never synced. */
+  mocks: Record<string, MockResult>;
   lastVisit: LastVisit | null;
 }
 
@@ -60,7 +63,12 @@ export const PLAN_FACETS_LIMIT = 20;
 export const MAX_LIVE_PLANS = 12;
 export const MAX_PLAN_ENTRIES = 40;
 
-export const EMPTY_PROGRESS: ProgressState = { version: 1, questions: {}, plans: {}, lastVisit: null };
+/** Mock interview results kept per person, and items per result. */
+export const MAX_MOCKS = 30;
+export const MAX_MOCK_ITEMS = 20;
+export const MOCK_MAX_SECONDS = 6 * 3600;
+
+export const EMPTY_PROGRESS: ProgressState = { version: 1, questions: {}, plans: {}, mocks: {}, lastVisit: null };
 
 
 function blank(): QuestionProgress {
@@ -160,6 +168,78 @@ export function mergePlans(a: Record<string, Plan>, b: Record<string, Plan>): Re
   return plans;
 }
 
+/* ---------- Mock interviews ---------- */
+
+/** Newest first, ties broken by id so every replica keeps the same ones. */
+function newestMocks(mocks: Record<string, MockResult>): Record<string, MockResult> {
+  const entries = Object.values(mocks).sort((a, b) => b.finishedAt - a.finishedAt || a.id.localeCompare(b.id));
+  if (entries.length <= MAX_MOCKS) return mocks;
+  return Object.fromEntries(entries.slice(0, MAX_MOCKS).map((m) => [m.id, m]));
+}
+
+export function recordMock(state: ProgressState, result: MockResult): ProgressState {
+  if (!result.id || result.id.length > MAX_ID || result.items.length === 0 || state.mocks[result.id]) return state;
+  return { ...state, mocks: newestMocks({ ...state.mocks, [result.id]: result }) };
+}
+
+/** Results are written once, so a union is enough; the newer copy wins if two ever differ. */
+export function mergeMocks(a: Record<string, MockResult>, b: Record<string, MockResult>): Record<string, MockResult> {
+  const merged: Record<string, MockResult> = { ...a };
+  for (const [id, incoming] of Object.entries(b)) {
+    const existing = merged[id];
+    if (!existing || incoming.updatedAt > existing.updatedAt) merged[id] = incoming;
+  }
+  return newestMocks(merged);
+}
+
+export function mockList(state: Pick<ProgressState, 'mocks'>): MockResult[] {
+  return Object.values(state.mocks).sort((a, b) => b.finishedAt - a.finishedAt || a.id.localeCompare(b.id));
+}
+
+const MAX_ID = 120;
+
+function sameMock(a: MockResult, b: MockResult): boolean {
+  return (
+    a.id === b.id &&
+    a.role === b.role &&
+    a.mode === b.mode &&
+    a.startedAt === b.startedAt &&
+    a.finishedAt === b.finishedAt &&
+    a.updatedAt === b.updatedAt &&
+    a.items.length === b.items.length &&
+    a.items.every((item, i) => {
+      const other = b.items[i];
+      return Boolean(other) && item.questionId === other?.questionId && item.paceSeconds === other.paceSeconds && item.usedSeconds === other.usedSeconds && item.score === other.score;
+    })
+  );
+}
+
+function clampNumber(value: unknown, min: number, max: number): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : null;
+}
+
+function parseMockItem(value: unknown): MockItem | null {
+  if (!isRecord(value)) return null;
+  const { questionId, paceSeconds, usedSeconds, score } = value;
+  const pace = clampNumber(paceSeconds, 0, MOCK_MAX_SECONDS);
+  const used = clampNumber(usedSeconds, 0, MOCK_MAX_SECONDS);
+  const points = clampNumber(score, 0, 100);
+  if (typeof questionId !== 'string' || questionId === '' || questionId.length > MAX_ID || pace === null || used === null || points === null) return null;
+  return { questionId, paceSeconds: pace, usedSeconds: used, score: points };
+}
+
+function parseMock(id: string, value: unknown): MockResult | null {
+  if (!isRecord(value) || id === '' || id.length > MAX_ID) return null;
+  const { role, mode, startedAt, finishedAt, items, updatedAt } = value;
+  if (typeof role !== 'string' || role === '' || role.length > 40) return null;
+  if (mode !== 'self' && mode !== 'ai') return null;
+  if (typeof startedAt !== 'number' || !Number.isFinite(startedAt) || typeof finishedAt !== 'number' || !Number.isFinite(finishedAt)) return null;
+  if (!Array.isArray(items)) return null;
+  const parsed = items.slice(0, MAX_MOCK_ITEMS).map(parseMockItem).filter((item): item is MockItem => item !== null);
+  if (parsed.length === 0) return null;
+  return { id, role, mode, startedAt, finishedAt, items: parsed, updatedAt: typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : finishedAt };
+}
+
 export function isDue(progress: QuestionProgress | undefined, now: number): boolean {
   return Boolean(progress?.done && progress.dueAt !== null && progress.dueAt <= now);
 }
@@ -178,7 +258,7 @@ export function mergeProgress(a: ProgressState, b: ProgressState): ProgressState
   }
   let lastVisit = a.lastVisit;
   if (b.lastVisit && (!lastVisit || b.lastVisit.at > lastVisit.at)) lastVisit = b.lastVisit;
-  return { version: 1, questions, plans: mergePlans(a.plans, b.plans), lastVisit };
+  return { version: 1, questions, plans: mergePlans(a.plans, b.plans), mocks: mergeMocks(a.mocks, b.mocks), lastVisit };
 }
 
 function sameQuestion(a: QuestionProgress, b: QuestionProgress): boolean {
@@ -211,6 +291,13 @@ export function progressEquals(a: ProgressState, b: ProgressState): boolean {
     const left = a.plans[key];
     const right = b.plans[key];
     if (!left || !right || !samePlan(left, right)) return false;
+  }
+  const mockKeys = Object.keys(a.mocks);
+  if (mockKeys.length !== Object.keys(b.mocks).length) return false;
+  for (const key of mockKeys) {
+    const left = a.mocks[key];
+    const right = b.mocks[key];
+    if (!left || !right || !sameMock(left, right)) return false;
   }
   const aKeys = Object.keys(a.questions);
   if (aKeys.length !== Object.keys(b.questions).length) return false;
@@ -288,10 +375,17 @@ export function parseProgress(input: unknown): ProgressState | null {
       if (parsed && Object.keys(plans).length < MAX_PLAN_ENTRIES) plans[id] = parsed;
     }
   }
-  return { version: 1, questions, plans, lastVisit: parseLastVisit(input.lastVisit) };
+  const mocks: Record<string, MockResult> = {};
+  if (isRecord(input.mocks)) {
+    for (const [id, value] of Object.entries(input.mocks)) {
+      const parsed = parseMock(id, value);
+      if (parsed) mocks[id] = parsed;
+    }
+  }
+  return { version: 1, questions, plans, mocks: newestMocks(mocks), lastVisit: parseLastVisit(input.lastVisit) };
 }
 
 /** A plain object view for storage APIs that expect `Record<string, unknown>`. */
 export function toDocument(state: ProgressState): Record<string, unknown> {
-  return { version: state.version, questions: state.questions, plans: state.plans, lastVisit: state.lastVisit };
+  return { version: state.version, questions: state.questions, plans: state.plans, mocks: state.mocks, lastVisit: state.lastVisit };
 }

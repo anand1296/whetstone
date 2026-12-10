@@ -22,3 +22,12 @@ func (s *Store) CountAIGenerationsSince(ctx context.Context, since time.Time) (i
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ai_generations WHERE created_at >= $1`, since).Scan(&n)
 	return n, err
 }
+
+// CountAIGenerationsOf counts AI calls of one kind since the given time. A userID of 0 counts everyone's.
+func (s *Store) CountAIGenerationsOf(ctx context.Context, since time.Time, kind string, userID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ai_generations WHERE created_at >= $1 AND kind = $2 AND ($3 = 0 OR user_id = $3)`,
+		since, kind, userID).Scan(&n)
+	return n, err
+}

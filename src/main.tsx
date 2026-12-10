@@ -2,8 +2,10 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
 import { initPrefs } from './state/prefs.ts';
+import { initMockSession } from './state/mockSession.ts';
 import { initProgress } from './state/progressStore.ts';
 import { initRouter } from './state/route.ts';
+import { getContent } from './content/index.ts';
 import { initAnnouncement } from './features/announcement/announcement.ts';
 import { connectBackend, serverStore } from './platform/backend.ts';
 import { readLaunchParams } from './platform/launch.ts';
@@ -22,6 +24,7 @@ async function boot(): Promise<void> {
   const backend = await connectBackend();
   initProgress(backend === 'server' ? { serverUserId: serverStore.getState().user?.id ?? null } : {});
   initRouter();
+  initMockSession((id) => getContent().questionsById.has(id)); // an unfinished mock interview resumes where it was left
   void initAnnouncement(); // reads dismissals; subscribes to the Artifact store when hosted there
 
   const container = document.getElementById('root');

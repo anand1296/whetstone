@@ -32,7 +32,7 @@ export async function handleCopyClick(event: MouseEvent<HTMLDivElement>): Promis
   }, 1800);
 }
 
-function Html({ html, framework }: { html: string; framework?: FrameworkId | null }) {
+export function Html({ html, framework }: { html: string; framework?: FrameworkId | null }) {
   return (
     <div
       className={framework ? 'prose fw-scope' : 'prose'}
@@ -82,7 +82,7 @@ function FrameworkSwitch({
 }
 
 /** The answer itself. When the reader just asked for it, focus moves here so keyboard and screen-reader users land on it. */
-function RevealedAnswer({ html, focus }: { html: string; focus: boolean }) {
+export function RevealedAnswer({ html, focus }: { html: string; focus: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (focus) ref.current?.focus({ preventScroll: true });

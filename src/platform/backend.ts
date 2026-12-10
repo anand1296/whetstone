@@ -42,6 +42,7 @@ export const FEATURE_KEYS = [
   'emailReminders',
   'howItsBuilt',
   'contribute',
+  'mockInterview',
 ] as const;
 export type FeatureKey = (typeof FEATURE_KEYS)[number];
 export type Features = Record<FeatureKey, boolean>;
@@ -68,6 +69,8 @@ export interface ServerState {
   auth: { github: boolean; dev: boolean };
   /** The server can send email (SMTP configured). */
   email: boolean;
+  /** The server can give written feedback on mock interview answers (an AI key is configured). */
+  mockAI: boolean;
   /** Members-only site and nobody signed in: content is withheld. */
   locked: boolean;
   /** Admins only: community question submissions waiting for review. */
@@ -88,6 +91,7 @@ export const serverStore = createStore<ServerState>({
   features: ALL_ON,
   auth: { github: false, dev: false },
   email: false,
+  mockAI: false,
   locked: false,
   pendingSubmissions: 0,
   pendingIdeas: 0,
@@ -188,6 +192,7 @@ function apply(body: Record<string, unknown>): void {
     features: parseFeatures(body.features),
     auth: { github: auth.github === true, dev: auth.dev === true },
     email: body.email === true,
+    mockAI: body.mockAI === true,
     locked: body.locked === true,
     pendingSubmissions: typeof body.pendingSubmissions === 'number' ? body.pendingSubmissions : 0,
     pendingIdeas: typeof body.pendingIdeas === 'number' ? body.pendingIdeas : 0,
