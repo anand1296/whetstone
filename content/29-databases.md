@@ -92,7 +92,7 @@ Run `EXPLAIN` (`EXPLAIN ANALYZE` in Postgres) on the real query with realistic d
 - [PostgreSQL: Indexes](https://www.postgresql.org/docs/current/indexes.html)
 - [MongoDB: Indexes](https://www.mongodb.com/docs/manual/indexes/)
 
-Appears in an interview write-up shared online (second-hand; source unverified). The plans and timings above were run in SQLite on 200,000 rows (Node 22's built-in `node:sqlite`); other engines choose plans differently, so always check with your own `EXPLAIN`.
+Appears in an interview write-up shared online (second-hand; source unverified). The plans and timings above were run in SQLite on 200,000 rows (Node 22's built-in `node:sqlite`); other engines choose plans differently, so always check with your own `EXPLAIN`. The client and driver code is Node.js only, because it needs a live server and its driver; the SQL, shell and Lua parts are the same from any language.
 
 ## Database sharding: strategies, shard keys, consistent hashing and the trade-offs
 <!--
@@ -442,7 +442,7 @@ This gives the same answer (I checked it against the pipeline), but it transfers
 - [MongoDB: Aggregation pipeline optimization](https://www.mongodb.com/docs/manual/core/aggregation-pipeline-optimization/)
 - [mingo: MongoDB query language for in-memory objects](https://github.com/kofrasa/mingo)
 
-Appears in an interview write-up shared online (second-hand; source unverified). Run with the `mingo` emulator because a MongoDB server could not be installed in this environment; the pipelines use standard MongoDB syntax.
+Appears in an interview write-up shared online (second-hand; source unverified). Run with the `mingo` emulator because a MongoDB server could not be installed in this environment; the pipelines use standard MongoDB syntax. The client and driver code is Node.js only, because it needs a live server and its driver; the SQL, shell and Lua parts are the same from any language.
 
 ## Redis fundamentals: data types and their use cases, expiry, persistence (RDB and AOF), atomic operations and why it is fast
 <!--
@@ -572,7 +572,7 @@ It is not a replacement for a relational database: the data set must fit in memo
 - [Redis documentation: Persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
 - [Redis documentation: Transactions](https://redis.io/docs/latest/develop/interact/transactions/)
 
-From a shared Backend handbook (the Redis pages). I ran every command above against a real Redis 7.0.15 server, using `redis-cli` and the `ioredis` client: the cache key and its TTL, the atomic counter under 500 concurrent increments (exactly 500), the session hash with its TTL, the leaderboard order and rank, the lock (second `SET NX` returns null), the fixed-window limiter (the 101st call in a window is refused) and the Lua version, which set the TTL on first use and kept counting without resetting it. I also checked that `SET` removes a TTL while `KEEPTTL` keeps it, and that an AOF-enabled server restarted with `appendfsync always` recovered the keys written before a `kill -9`, while one with persistence disabled came back empty.
+From a shared Backend handbook (the Redis pages). I ran every command above against a real Redis 7.0.15 server, using `redis-cli` and the `ioredis` client: the cache key and its TTL, the atomic counter under 500 concurrent increments (exactly 500), the session hash with its TTL, the leaderboard order and rank, the lock (second `SET NX` returns null), the fixed-window limiter (the 101st call in a window is refused) and the Lua version, which set the TTL on first use and kept counting without resetting it. I also checked that `SET` removes a TTL while `KEEPTTL` keeps it, and that an AOF-enabled server restarted with `appendfsync always` recovered the keys written before a `kill -9`, while one with persistence disabled came back empty. The client and driver code is Node.js only, because it needs a live server and its driver; the SQL, shell and Lua parts are the same from any language.
 
 ## SQL joins, GROUP BY versus HAVING, NULL traps and the logical order in which a query runs
 <!--
@@ -963,7 +963,7 @@ Transaction 1 locks row A, then wants B; transaction 2 locks row B, then wants A
 - [PostgreSQL wiki: Serializable Snapshot Isolation](https://wiki.postgresql.org/wiki/SSI)
 - [Jepsen: Consistency models](https://jepsen.io/consistency)
 
-From a shared Backend handbook (the SQL and transaction pages). I ran every function above against a real PostgreSQL 16 server with two client connections: the non-repeatable read printed `100 then 50` under `READ COMMITTED` and `100 then 100` under `REPEATABLE READ`; the lost update ended at 90 with read-modify-write and at 80 with the atomic `UPDATE` and with `FOR UPDATE`; a repeatable-read lost update raised `40001` for the second writer; write skew left zero doctors on call under `REPEATABLE READ` (both commits succeeded) and one doctor under `SERIALIZABLE`, where exactly one commit failed with `40001`, and re-running the failed transaction then correctly refused; and a deliberately opposite-order lock sequence produced `40P01` for one of the two transactions while the other committed.
+From a shared Backend handbook (the SQL and transaction pages). I ran every function above against a real PostgreSQL 16 server with two client connections: the non-repeatable read printed `100 then 50` under `READ COMMITTED` and `100 then 100` under `REPEATABLE READ`; the lost update ended at 90 with read-modify-write and at 80 with the atomic `UPDATE` and with `FOR UPDATE`; a repeatable-read lost update raised `40001` for the second writer; write skew left zero doctors on call under `REPEATABLE READ` (both commits succeeded) and one doctor under `SERIALIZABLE`, where exactly one commit failed with `40001`, and re-running the failed transaction then correctly refused; and a deliberately opposite-order lock sequence produced `40P01` for one of the two transactions while the other committed. The client and driver code is Node.js only, because it needs a live server and its driver; the SQL, shell and Lua parts are the same from any language.
 
 ## A slow SQL query: how to diagnose it with EXPLAIN ANALYZE and fix the usual causes (missing index, function on a column, leading wildcard, deep OFFSET, N+1)
 <!--
@@ -1211,7 +1211,7 @@ I promoted the replica in a test and wrote to both nodes: both accepted writes, 
 - [PostgreSQL documentation: Streaming replication](https://www.postgresql.org/docs/current/warm-standby.html#STREAMING-REPLICATION)
 - [Martin Kleppmann, Designing Data-Intensive Applications, chapter 5: Replication](https://dataintensive.net/)
 
-From a shared Backend handbook and a System Design cheat sheet (the replication answers). I ran `lagDemo` against a real PostgreSQL 16 primary and a streaming physical standby created with `pg_basebackup -R` on the same machine: a write to the standby failed with code `25006`, while WAL replay was paused the standby returned 0 rows although the primary had 1, `pg_stat_replication` showed a positive replay lag, and `readAfterWrite` returned the primary's count (2) only after replay resumed. In a separate run I promoted the standby with `pg_promote()`, wrote to both nodes, and confirmed that both accepted writes and their contents differed (a split brain). Synchronous replication, failover tooling and multi-leader systems were not run; they are described from the documentation.
+From a shared Backend handbook and a System Design cheat sheet (the replication answers). I ran `lagDemo` against a real PostgreSQL 16 primary and a streaming physical standby created with `pg_basebackup -R` on the same machine: a write to the standby failed with code `25006`, while WAL replay was paused the standby returned 0 rows although the primary had 1, `pg_stat_replication` showed a positive replay lag, and `readAfterWrite` returned the primary's count (2) only after replay resumed. In a separate run I promoted the standby with `pg_promote()`, wrote to both nodes, and confirmed that both accepted writes and their contents differed (a split brain). Synchronous replication, failover tooling and multi-leader systems were not run; they are described from the documentation. The client and driver code is Node.js only, because it needs a live server and its driver; the SQL, shell and Lua parts are the same from any language.
 
 ## SQL versus NoSQL: how to choose a database (relational, document, key-value, wide-column, graph) from the access pattern
 <!--
