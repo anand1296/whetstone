@@ -8419,6 +8419,7 @@ minutes: 28
 
 ### A binary heap
 
+:::nodejs
 ```ts
 class Heap<T> {
   private a: T[] = [];
@@ -8461,11 +8462,73 @@ class Heap<T> {
 const minHeap = () => new Heap<number>((x, y) => x < y);
 const maxHeap = () => new Heap<number>((x, y) => x > y);
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+
+// PriorityQueue is a binary min-heap. A comparator decides what "closer to the root" means.
+final class Heaps {
+    static PriorityQueue<Integer> minHeap() { return new PriorityQueue<>(); }
+    static PriorityQueue<Integer> maxHeap() { return new PriorityQueue<>(Comparator.reverseOrder()); }
+}
+```
+:::
+
+:::go
+```go
+import "container/heap"
+
+// Heap is a generic binary heap on top of container/heap. before(x, y) says x belongs closer to the root.
+type Heap[T any] struct{ h impl[T] }
+
+type impl[T any] struct {
+	a      []T
+	before func(x, y T) bool
+}
+
+func (h *impl[T]) Len() int           { return len(h.a) }
+func (h *impl[T]) Less(i, j int) bool { return h.before(h.a[i], h.a[j]) }
+func (h *impl[T]) Swap(i, j int)      { h.a[i], h.a[j] = h.a[j], h.a[i] }
+func (h *impl[T]) Push(x any)         { h.a = append(h.a, x.(T)) }
+func (h *impl[T]) Pop() any {
+	last := h.a[len(h.a)-1]
+	h.a = h.a[:len(h.a)-1]
+	return last
+}
+
+func NewHeap[T any](before func(x, y T) bool) *Heap[T] { return &Heap[T]{h: impl[T]{before: before}} }
+func (h *Heap[T]) Size() int                           { return len(h.h.a) }
+func (h *Heap[T]) Peek() T                             { return h.h.a[0] }
+func (h *Heap[T]) Push(x T)                            { heap.Push(&h.h, x) }
+func (h *Heap[T]) Pop() T                              { return heap.Pop(&h.h).(T) }
+
+func minHeap() *Heap[int] { return NewHeap(func(x, y int) bool { return x < y }) }
+func maxHeap() *Heap[int] { return NewHeap(func(x, y int) bool { return x > y }) }
+```
+:::
+
+:::rust
+```rust
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+// BinaryHeap is a max-heap. Wrapping items in Reverse flips it into a min-heap.
+type MinHeap<T> = BinaryHeap<Reverse<T>>;
+type MaxHeap<T> = BinaryHeap<T>;
+```
+:::
 
 Languages differ here: Python has `heapq` (a min-heap on lists), Java has `PriorityQueue`, Go has `container/heap`, C++ has `priority_queue` (a max-heap), and JavaScript has none, so an interview in JavaScript often means writing this class. Passing a comparison function keeps one implementation for min and max heaps and for tuples.
 
 ### Top K
 
+:::nodejs
 ```ts
 function topKLargest(nums: number[], k: number): number[] {
   const heap = minHeap();                                     // holds the k largest seen so far; its root is the weakest of them
@@ -8492,11 +8555,127 @@ function topKFrequent(nums: number[], k: number): number[] {
   return out.reverse();
 }
 ```
+:::
+
+:::java
+```java
+final class TopK {
+    static List<Integer> topKLargest(int[] nums, int k) {
+        List<Integer> out = new ArrayList<>();
+        if (k <= 0) return out;
+        PriorityQueue<Integer> heap = Heaps.minHeap();            // holds the k largest seen so far; its root is the weakest of them
+        for (int x : nums) {
+            if (heap.size() < k) heap.add(x);
+            else if (x > heap.peek()) { heap.poll(); heap.add(x); }   // x beats the weakest member
+        }
+        while (!heap.isEmpty()) out.add(heap.poll());
+        Collections.reverse(out);                                 // largest first
+        return out;
+    }
+
+    static List<Integer> topKFrequent(int[] nums, int k) {
+        java.util.Map<Integer, Integer> count = new java.util.HashMap<>();
+        for (int x : nums) count.merge(x, 1, Integer::sum);
+        // order by count, then by value so ties are deterministic; the root is the weakest entry
+        PriorityQueue<int[]> heap = new PriorityQueue<>((p, q) -> p[0] != q[0] ? Integer.compare(p[0], q[0]) : Integer.compare(q[1], p[1]));
+        for (var e : count.entrySet()) {
+            heap.add(new int[]{e.getValue(), e.getKey()});
+            if (heap.size() > k) heap.poll();                     // evict the weakest as soon as there are k + 1
+        }
+        List<Integer> out = new ArrayList<>();
+        while (!heap.isEmpty()) out.add(heap.poll()[1]);
+        Collections.reverse(out);
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func topKLargest(nums []int, k int) []int {
+	out := []int{}
+	if k <= 0 {
+		return out
+	}
+	h := minHeap() // holds the k largest seen so far; its root is the weakest of them
+	for _, x := range nums {
+		if h.Size() < k {
+			h.Push(x)
+		} else if x > h.Peek() { // x beats the weakest member
+			h.Pop()
+			h.Push(x)
+		}
+	}
+	for h.Size() > 0 {
+		out = append(out, h.Pop())
+	}
+	slices.Reverse(out) // largest first
+	return out
+}
+
+func topKFrequent(nums []int, k int) []int {
+	count := map[int]int{}
+	for _, x := range nums {
+		count[x]++
+	}
+	// order by count, then by value so ties are deterministic; the root is the weakest entry
+	h := NewHeap(func(p, q [2]int) bool { return p[0] < q[0] || (p[0] == q[0] && p[1] > q[1]) })
+	for value, c := range count {
+		h.Push([2]int{c, value})
+		if h.Size() > k { // evict the weakest as soon as there are k + 1
+			h.Pop()
+		}
+	}
+	out := []int{}
+	for h.Size() > 0 {
+		out = append(out, h.Pop()[1])
+	}
+	slices.Reverse(out)
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+fn top_k_largest(nums: &[i32], k: usize) -> Vec<i32> {
+    let mut heap: MinHeap<i32> = BinaryHeap::new();           // holds the k largest seen so far; its root is the weakest of them
+    if k == 0 { return vec![]; }
+    for &x in nums {
+        if heap.len() < k { heap.push(Reverse(x)); }
+        else if heap.peek().is_some_and(|&Reverse(weakest)| x > weakest) { heap.pop(); heap.push(Reverse(x)); }   // x beats the weakest member
+    }
+    // into_sorted_vec sorts ascending by the Reverse key, which is largest value first
+    heap.into_sorted_vec().into_iter().map(|Reverse(x)| x).collect()
+}
+
+fn top_k_frequent(nums: &[i32], k: usize) -> Vec<i32> {
+    let mut count: HashMap<i32, usize> = HashMap::new();
+    for &x in nums { *count.entry(x).or_insert(0) += 1; }
+    // order by count, then by value so ties are deterministic; Reverse puts the weakest entry at the root
+    let mut heap: MinHeap<(usize, Reverse<i32>)> = BinaryHeap::new();
+    for (&value, &c) in &count {
+        heap.push(Reverse((c, Reverse(value))));
+        if heap.len() > k { heap.pop(); }                     // evict the weakest as soon as there are k + 1
+    }
+    let mut out = vec![];
+    while let Some(Reverse((_, Reverse(value)))) = heap.pop() { out.push(value); }
+    out.reverse();
+    out
+}
+```
+:::
 
 Why a min-heap for the largest? The thing you need to evict is the smallest of the k kept, and a min-heap gives that in O(1). Sorting would cost O(n log n); the heap costs O(n log k), which matters when `k` is small or the data is a stream you cannot hold. The alternative `quickselect` finds the k-th element in O(n) average but modifies the array and needs all of it in memory.
 
 ### Merge k sorted lists
 
+:::nodejs
 ```ts
 function mergeKSorted(lists: number[][]): number[] {
   const heap = new Heap<[number, number, number]>((p, q) => p[0] < q[0] || (p[0] === q[0] && p[1] < q[1]));   // [value, list, index]
@@ -8510,11 +8689,73 @@ function mergeKSorted(lists: number[][]): number[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class Merge {
+    static List<Integer> mergeKSorted(List<List<Integer>> lists) {
+        // entries are {value, list, index}
+        PriorityQueue<int[]> heap = new PriorityQueue<>((p, q) -> p[0] != q[0] ? Integer.compare(p[0], q[0]) : Integer.compare(p[1], q[1]));
+        for (int li = 0; li < lists.size(); li++) if (!lists.get(li).isEmpty()) heap.add(new int[]{lists.get(li).get(0), li, 0});
+        List<Integer> out = new ArrayList<>();
+        while (!heap.isEmpty()) {
+            int[] top = heap.poll();
+            out.add(top[0]);
+            int li = top[1], next = top[2] + 1;
+            if (next < lists.get(li).size()) heap.add(new int[]{lists.get(li).get(next), li, next});   // the next candidate from the same list
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+func mergeKSorted(lists [][]int) []int {
+	type entry struct{ value, list, index int }
+	h := NewHeap(func(p, q entry) bool { return p.value < q.value || (p.value == q.value && p.list < q.list) })
+	for li, list := range lists {
+		if len(list) > 0 {
+			h.Push(entry{list[0], li, 0})
+		}
+	}
+	out := []int{}
+	for h.Size() > 0 {
+		e := h.Pop()
+		out = append(out, e.value)
+		if e.index+1 < len(lists[e.list]) { // the next candidate from the same list
+			h.Push(entry{lists[e.list][e.index+1], e.list, e.index + 1})
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn merge_k_sorted(lists: &[Vec<i32>]) -> Vec<i32> {
+    let mut heap: MinHeap<(i32, usize, usize)> = BinaryHeap::new();   // (value, list, index)
+    for (li, list) in lists.iter().enumerate() {
+        if let Some(&first) = list.first() { heap.push(Reverse((first, li, 0))); }
+    }
+    let mut out = vec![];
+    while let Some(Reverse((value, li, idx))) = heap.pop() {
+        out.push(value);
+        if let Some(&next) = lists[li].get(idx + 1) { heap.push(Reverse((next, li, idx + 1))); }   // the next candidate from the same list
+    }
+    out
+}
+```
+:::
 
 The heap never holds more than k entries, so each of the N elements costs O(log k). The same shape merges linked lists (store the node), merges sorted files that do not fit in memory (external sort), and finds the k-th smallest in a sorted matrix.
 
 ### Running median with two heaps
 
+:::nodejs
 ```ts
 class MedianFinder {
   private low = maxHeap();      // the smaller half; its root is the largest of the small values
@@ -8533,6 +8774,88 @@ class MedianFinder {
   }
 }
 ```
+:::
+
+:::java
+```java
+final class MedianFinder {
+    private final PriorityQueue<Integer> low = Heaps.maxHeap();   // the smaller half; its root is the largest of the small values
+    private final PriorityQueue<Integer> high = Heaps.minHeap();  // the larger half; its root is the smallest of the large values
+
+    void add(int x) {
+        if (low.isEmpty() || x <= low.peek()) low.add(x);
+        else high.add(x);
+        if (low.size() > high.size() + 1) high.add(low.poll());   // rebalance: sizes differ by at most one
+        else if (high.size() > low.size()) low.add(high.poll());
+    }
+
+    double median() {
+        if (low.isEmpty()) throw new IllegalStateException("no data");
+        return low.size() > high.size() ? low.peek() : ((double) low.peek() + high.peek()) / 2;
+    }
+}
+```
+:::
+
+:::go
+```go
+type MedianFinder struct {
+	low  *Heap[int] // the smaller half; its root is the largest of the small values
+	high *Heap[int] // the larger half; its root is the smallest of the large values
+}
+
+func NewMedianFinder() *MedianFinder { return &MedianFinder{low: maxHeap(), high: minHeap()} }
+
+func (m *MedianFinder) Add(x int) {
+	if m.low.Size() == 0 || x <= m.low.Peek() {
+		m.low.Push(x)
+	} else {
+		m.high.Push(x)
+	}
+	if m.low.Size() > m.high.Size()+1 { // rebalance: sizes differ by at most one
+		m.high.Push(m.low.Pop())
+	} else if m.high.Size() > m.low.Size() {
+		m.low.Push(m.high.Pop())
+	}
+}
+
+// Median returns false when no data has been added.
+func (m *MedianFinder) Median() (float64, bool) {
+	if m.low.Size() == 0 {
+		return 0, false
+	}
+	if m.low.Size() > m.high.Size() {
+		return float64(m.low.Peek()), true
+	}
+	return (float64(m.low.Peek()) + float64(m.high.Peek())) / 2, true
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Default)]
+struct MedianFinder {
+    low: MaxHeap<i32>,        // the smaller half; its root is the largest of the small values
+    high: MinHeap<i32>,       // the larger half; its root is the smallest of the large values
+}
+
+impl MedianFinder {
+    fn add(&mut self, x: i32) {
+        if self.low.peek().map_or(true, |&top| x <= top) { self.low.push(x); }
+        else { self.high.push(Reverse(x)); }
+        if self.low.len() > self.high.len() + 1 { self.high.push(Reverse(self.low.pop().unwrap())); }   // rebalance: sizes differ by at most one
+        else if self.high.len() > self.low.len() { self.low.push(self.high.pop().unwrap().0); }
+    }
+
+    fn median(&self) -> Option<f64> {
+        let &low_top = self.low.peek()?;
+        if self.low.len() > self.high.len() { Some(f64::from(low_top)) }
+        else { Some((f64::from(low_top) + f64::from(self.high.peek().unwrap().0)) / 2.0) }
+    }
+}
+```
+:::
 
 The invariant is that every value in `low` is at most every value in `high`, and `low` has the same size as `high` or one more. Then the median sits at the boundary. Each add is O(log n) and `median()` is O(1), against O(n) or O(n log n) for re-sorting. For a sliding-window median you also need deletions, which a plain heap lacks; use lazy deletion with a hash map of pending removals, or a sorted structure.
 
@@ -8587,6 +8910,7 @@ minutes: 30
 
 ### The template
 
+:::nodejs
 ```ts
 // goal(path) decides when to record; options(start) lists what can be chosen next.
 function backtrack(path: number[], start: number /* , other state */): void {
@@ -8598,11 +8922,62 @@ function backtrack(path: number[], start: number /* , other state */): void {
   // }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+final class Template {
+    // goal(path) decides when to record; options(start) lists what can be chosen next.
+    static void backtrack(List<Integer> path, int start /* , other state */) {
+        // if (isSolution(path)) { results.add(new ArrayList<>(path)); return; }
+        // for (int choice : options(start)) {
+        //   path.add(choice);                         // choose
+        //   backtrack(path, nextStart);               // explore
+        //   path.remove(path.size() - 1);             // undo
+        // }
+    }
+}
+```
+:::
+
+:::go
+```go
+// backtrack is the template: goal(path) decides when to record; options(start) lists what can be chosen next.
+func backtrack(path []int, start int /* , other state */) {
+	// if isSolution(path) { results = append(results, slices.Clone(path)); return }
+	// for _, choice := range options(start) {
+	//   path = append(path, choice)               // choose
+	//   backtrack(path, nextStart)                // explore
+	//   path = path[:len(path)-1]                 // undo
+	// }
+}
+```
+:::
+
+:::rust
+```rust
+// goal(path) decides when to record; options(start) lists what can be chosen next.
+#[allow(unused_variables, dead_code)]
+fn backtrack(path: &mut Vec<i32>, start: usize /* , other state */) {
+    // if is_solution(path) { results.push(path.clone()); return; }
+    // for choice in options(start) {
+    //     path.push(choice);                 // choose
+    //     backtrack(path, next_start);       // explore
+    //     path.pop();                        // undo
+    // }
+}
+```
+:::
 
 Every problem below fills in that skeleton. The three decisions are: what counts as a solution, what the options are at each step, and how to prevent the same result in a different order or with repeated values.
 
 ### Subsets (with duplicates)
 
+:::nodejs
 ```ts
 function subsetsWithDup(nums: number[]): number[][] {
   const a = [...nums].sort((x, y) => x - y);          // sort so equal values are adjacent
@@ -8628,11 +9003,116 @@ function subsetsMask(a: number[]): number[][] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class Subsets {
+    static List<List<Integer>> subsetsWithDup(int[] nums) {
+        int[] a = nums.clone();
+        Arrays.sort(a);                                           // sort so equal values are adjacent
+        List<List<Integer>> result = new ArrayList<>();
+        dfs(a, 0, new ArrayList<>(), result);
+        return result;
+    }
+
+    private static void dfs(int[] a, int start, List<Integer> path, List<List<Integer>> result) {
+        result.add(new ArrayList<>(path));                        // every path is a valid subset
+        for (int i = start; i < a.length; i++) {
+            if (i > start && a[i] == a[i - 1]) continue;          // skip a repeat at the same level: it would rebuild the same subsets
+            path.add(a[i]);
+            dfs(a, i + 1, path, result);                          // i + 1: each element is used at most once
+            path.remove(path.size() - 1);
+        }
+    }
+
+    // For n <= 20 a bitmask enumerates all subsets without recursion.
+    static List<List<Integer>> subsetsMask(int[] a) {
+        List<List<Integer>> out = new ArrayList<>();
+        for (int mask = 0; mask < 1 << a.length; mask++) {
+            List<Integer> subset = new ArrayList<>();
+            for (int i = 0; i < a.length; i++) if (((mask >> i) & 1) == 1) subset.add(a[i]);
+            out.add(subset);
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func subsetsWithDup(nums []int) [][]int {
+	a := slices.Clone(nums)
+	slices.Sort(a) // sort so equal values are adjacent
+	var result [][]int
+	var path []int
+	var dfs func(start int)
+	dfs = func(start int) {
+		result = append(result, slices.Clone(path)) // every path is a valid subset
+		for i := start; i < len(a); i++ {
+			if i > start && a[i] == a[i-1] { // skip a repeat at the same level: it would rebuild the same subsets
+				continue
+			}
+			path = append(path, a[i])
+			dfs(i + 1) // i + 1: each element is used at most once
+			path = path[:len(path)-1]
+		}
+	}
+	dfs(0)
+	return result
+}
+
+// subsetsMask: for n <= 20 a bitmask enumerates all subsets without recursion.
+func subsetsMask(a []int) [][]int {
+	var out [][]int
+	for mask := 0; mask < 1<<len(a); mask++ {
+		subset := []int{}
+		for i, v := range a {
+			if mask>>i&1 == 1 {
+				subset = append(subset, v)
+			}
+		}
+		out = append(out, subset)
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn subsets_with_dup(nums: &[i32]) -> Vec<Vec<i32>> {
+    fn dfs(a: &[i32], start: usize, path: &mut Vec<i32>, result: &mut Vec<Vec<i32>>) {
+        result.push(path.clone());                                // every path is a valid subset
+        for i in start..a.len() {
+            if i > start && a[i] == a[i - 1] { continue; }        // skip a repeat at the same level: it would rebuild the same subsets
+            path.push(a[i]);
+            dfs(a, i + 1, path, result);                          // i + 1: each element is used at most once
+            path.pop();
+        }
+    }
+    let mut a = nums.to_vec();
+    a.sort();                                                     // sort so equal values are adjacent
+    let mut result = vec![];
+    dfs(&a, 0, &mut vec![], &mut result);
+    result
+}
+
+// For n <= 20 a bitmask enumerates all subsets without recursion.
+fn subsets_mask(a: &[i32]) -> Vec<Vec<i32>> {
+    (0..1u32 << a.len()).map(|mask| a.iter().enumerate().filter(|(i, _)| (mask >> i) & 1 == 1).map(|(_, &v)| v).collect()).collect()
+}
+```
+:::
 
 The skip rule is `i > start`, not `i > 0`: the repeat is only a duplicate when it is a sibling at the same level. Using a repeated value deeper in the same path (`[1, 1]`) is allowed because it is a different position in the recursion. Choosing `dfs(i + 1)` and the `start` index is what makes `[1, 2]` appear but not `[2, 1]`.
 
 ### Permutations (with duplicates)
 
+:::nodejs
 ```ts
 function permuteUnique(nums: number[]): number[][] {
   const a = [...nums].sort((x, y) => x - y);
@@ -8655,11 +9135,98 @@ function permuteUnique(nums: number[]): number[][] {
   return result;
 }
 ```
+:::
+
+:::java
+```java
+final class Permutations {
+    static List<List<Integer>> permuteUnique(int[] nums) {
+        int[] a = nums.clone();
+        Arrays.sort(a);
+        List<List<Integer>> result = new ArrayList<>();
+        dfs(a, new boolean[a.length], new ArrayList<>(), result);
+        return result;
+    }
+
+    private static void dfs(int[] a, boolean[] used, List<Integer> path, List<List<Integer>> result) {
+        if (path.size() == a.length) { result.add(new ArrayList<>(path)); return; }
+        for (int i = 0; i < a.length; i++) {
+            if (used[i]) continue;
+            if (i > 0 && a[i] == a[i - 1] && !used[i - 1]) continue;   // use equal values in left-to-right order only
+            used[i] = true;
+            path.add(a[i]);
+            dfs(a, used, path, result);
+            path.remove(path.size() - 1);
+            used[i] = false;
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+func permuteUnique(nums []int) [][]int {
+	a := slices.Clone(nums)
+	slices.Sort(a)
+	var result [][]int
+	var path []int
+	used := make([]bool, len(a))
+	var dfs func()
+	dfs = func() {
+		if len(path) == len(a) {
+			result = append(result, slices.Clone(path))
+			return
+		}
+		for i := range a {
+			if used[i] {
+				continue
+			}
+			if i > 0 && a[i] == a[i-1] && !used[i-1] { // use equal values in left-to-right order only
+				continue
+			}
+			used[i] = true
+			path = append(path, a[i])
+			dfs()
+			path = path[:len(path)-1]
+			used[i] = false
+		}
+	}
+	dfs()
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+fn permute_unique(nums: &[i32]) -> Vec<Vec<i32>> {
+    fn dfs(a: &[i32], used: &mut Vec<bool>, path: &mut Vec<i32>, result: &mut Vec<Vec<i32>>) {
+        if path.len() == a.len() { result.push(path.clone()); return; }
+        for i in 0..a.len() {
+            if used[i] { continue; }
+            if i > 0 && a[i] == a[i - 1] && !used[i - 1] { continue; }   // use equal values in left-to-right order only
+            used[i] = true;
+            path.push(a[i]);
+            dfs(a, used, path, result);
+            path.pop();
+            used[i] = false;
+        }
+    }
+    let mut a = nums.to_vec();
+    a.sort();
+    let mut result = vec![];
+    dfs(&a, &mut vec![false; a.len()], &mut vec![], &mut result);
+    result
+}
+```
+:::
 
 Here every unused element is an option at each level, so there is no `start` index. The duplicate rule says: a repeated value may be picked only if its left twin is already in the path, which fixes one order among identical values. Without duplicates, drop that line and the result has exactly `n!` permutations. A swap-based variant avoids the `used` array by swapping `a[i]` into position `pos` and swapping back.
 
 ### Combination sum
 
+:::nodejs
 ```ts
 // Candidates may be reused any number of times; distinct values.
 function combinationSum(cands: number[], target: number): number[][] {
@@ -8698,6 +9265,150 @@ function combinationSum2(cands: number[], target: number): number[][] {
   return result;
 }
 ```
+:::
+
+:::java
+```java
+final class Combinations {
+    // Candidates may be reused any number of times; distinct values.
+    static List<List<Integer>> combinationSum(int[] cands, int target) {
+        int[] a = cands.clone();
+        Arrays.sort(a);
+        List<List<Integer>> result = new ArrayList<>();
+        reuse(a, 0, target, new ArrayList<>(), result);
+        return result;
+    }
+
+    private static void reuse(int[] a, int start, int remaining, List<Integer> path, List<List<Integer>> result) {
+        if (remaining == 0) { result.add(new ArrayList<>(path)); return; }
+        for (int i = start; i < a.length; i++) {
+            if (a[i] > remaining) break;                          // sorted: nothing later fits either, so cut the whole loop
+            path.add(a[i]);
+            reuse(a, i, remaining - a[i], path, result);          // i, not i + 1: the same candidate may be used again
+            path.remove(path.size() - 1);
+        }
+    }
+
+    // Each candidate at most once; the input may contain duplicates.
+    static List<List<Integer>> combinationSum2(int[] cands, int target) {
+        int[] a = cands.clone();
+        Arrays.sort(a);
+        List<List<Integer>> result = new ArrayList<>();
+        once(a, 0, target, new ArrayList<>(), result);
+        return result;
+    }
+
+    private static void once(int[] a, int start, int remaining, List<Integer> path, List<List<Integer>> result) {
+        if (remaining == 0) { result.add(new ArrayList<>(path)); return; }
+        for (int i = start; i < a.length; i++) {
+            if (a[i] > remaining) break;
+            if (i > start && a[i] == a[i - 1]) continue;          // same duplicate rule as subsets
+            path.add(a[i]);
+            once(a, i + 1, remaining - a[i], path, result);       // i + 1: no reuse
+            path.remove(path.size() - 1);
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+// combinationSum: candidates may be reused any number of times; distinct values.
+func combinationSum(cands []int, target int) [][]int {
+	a := slices.Clone(cands)
+	slices.Sort(a)
+	var result [][]int
+	var path []int
+	var dfs func(start, remaining int)
+	dfs = func(start, remaining int) {
+		if remaining == 0 {
+			result = append(result, slices.Clone(path))
+			return
+		}
+		for i := start; i < len(a); i++ {
+			if a[i] > remaining { // sorted: nothing later fits either, so cut the whole loop
+				break
+			}
+			path = append(path, a[i])
+			dfs(i, remaining-a[i]) // i, not i + 1: the same candidate may be used again
+			path = path[:len(path)-1]
+		}
+	}
+	dfs(0, target)
+	return result
+}
+
+// combinationSum2: each candidate at most once; the input may contain duplicates.
+func combinationSum2(cands []int, target int) [][]int {
+	a := slices.Clone(cands)
+	slices.Sort(a)
+	var result [][]int
+	var path []int
+	var dfs func(start, remaining int)
+	dfs = func(start, remaining int) {
+		if remaining == 0 {
+			result = append(result, slices.Clone(path))
+			return
+		}
+		for i := start; i < len(a); i++ {
+			if a[i] > remaining {
+				break
+			}
+			if i > start && a[i] == a[i-1] { // same duplicate rule as subsets
+				continue
+			}
+			path = append(path, a[i])
+			dfs(i+1, remaining-a[i]) // i + 1: no reuse
+			path = path[:len(path)-1]
+		}
+	}
+	dfs(0, target)
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+// Candidates may be reused any number of times; distinct values.
+fn combination_sum(cands: &[i32], target: i32) -> Vec<Vec<i32>> {
+    fn dfs(a: &[i32], start: usize, remaining: i32, path: &mut Vec<i32>, result: &mut Vec<Vec<i32>>) {
+        if remaining == 0 { result.push(path.clone()); return; }
+        for i in start..a.len() {
+            if a[i] > remaining { break; }                        // sorted: nothing later fits either, so cut the whole loop
+            path.push(a[i]);
+            dfs(a, i, remaining - a[i], path, result);            // i, not i + 1: the same candidate may be used again
+            path.pop();
+        }
+    }
+    let mut a = cands.to_vec();
+    a.sort();
+    let mut result = vec![];
+    dfs(&a, 0, target, &mut vec![], &mut result);
+    result
+}
+
+// Each candidate at most once; the input may contain duplicates.
+fn combination_sum2(cands: &[i32], target: i32) -> Vec<Vec<i32>> {
+    fn dfs(a: &[i32], start: usize, remaining: i32, path: &mut Vec<i32>, result: &mut Vec<Vec<i32>>) {
+        if remaining == 0 { result.push(path.clone()); return; }
+        for i in start..a.len() {
+            if a[i] > remaining { break; }
+            if i > start && a[i] == a[i - 1] { continue; }        // same duplicate rule as subsets
+            path.push(a[i]);
+            dfs(a, i + 1, remaining - a[i], path, result);        // i + 1: no reuse
+            path.pop();
+        }
+    }
+    let mut a = cands.to_vec();
+    a.sort();
+    let mut result = vec![];
+    dfs(&a, 0, target, &mut vec![], &mut result);
+    result
+}
+```
+:::
 
 The single difference between the two is the recursive start index: `i` allows reuse, `i + 1` forbids it. Sorting is not only for duplicates; it enables the `break` that prunes whole branches. If counting solutions only (not listing them), prefer dynamic programming, which is polynomial where this is exponential.
 
@@ -8750,6 +9461,7 @@ minutes: 28
 
 ### N-Queens, all solutions
 
+:::nodejs
 ```ts
 function solveNQueens(n: number): string[][] {
   const cols = new Set<number>();
@@ -8774,11 +9486,115 @@ function solveNQueens(n: number): string[][] {
   return solutions;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+final class NQueens {
+    static List<List<String>> solveNQueens(int n) {
+        List<List<String>> solutions = new ArrayList<>();
+        dfs(0, n, new HashSet<>(), new HashSet<>(), new HashSet<>(), new ArrayList<>(), solutions);
+        return solutions;
+    }
+
+    // cols: used columns; diag1: row - col is constant along one diagonal; diag2: row + col along the other;
+    // placed.get(r) is the column of the queen in row r.
+    private static void dfs(int row, int n, Set<Integer> cols, Set<Integer> diag1, Set<Integer> diag2, List<Integer> placed, List<List<String>> solutions) {
+        if (row == n) {
+            List<String> board = new ArrayList<>();
+            for (int c : placed) board.add(".".repeat(c) + "Q" + ".".repeat(n - c - 1));
+            solutions.add(board);
+            return;
+        }
+        for (int c = 0; c < n; c++) {
+            if (cols.contains(c) || diag1.contains(row - c) || diag2.contains(row + c)) continue;   // attacked: prune here
+            cols.add(c); diag1.add(row - c); diag2.add(row + c); placed.add(c);                      // choose
+            dfs(row + 1, n, cols, diag1, diag2, placed, solutions);                                  // explore
+            cols.remove(c); diag1.remove(row - c); diag2.remove(row + c); placed.remove(placed.size() - 1);   // undo
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+import "strings"
+
+func solveNQueens(n int) [][]string {
+	cols := map[int]bool{}
+	diag1 := map[int]bool{} // row - col is constant along one diagonal
+	diag2 := map[int]bool{} // row + col is constant along the other
+	var placed []int        // placed[r] = column of the queen in row r
+	var solutions [][]string
+
+	var dfs func(row int)
+	dfs = func(row int) {
+		if row == n {
+			board := make([]string, 0, n)
+			for _, c := range placed {
+				board = append(board, strings.Repeat(".", c)+"Q"+strings.Repeat(".", n-c-1))
+			}
+			solutions = append(solutions, board)
+			return
+		}
+		for c := 0; c < n; c++ {
+			if cols[c] || diag1[row-c] || diag2[row+c] { // attacked: prune here
+				continue
+			}
+			cols[c], diag1[row-c], diag2[row+c] = true, true, true // choose
+			placed = append(placed, c)
+			dfs(row + 1) // explore
+			delete(cols, c)
+			delete(diag1, row-c)
+			delete(diag2, row+c)
+			placed = placed[:len(placed)-1] // undo
+		}
+	}
+	dfs(0)
+	return solutions
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+fn solve_n_queens(n: usize) -> Vec<Vec<String>> {
+    struct State { cols: HashSet<usize>, diag1: HashSet<isize>, diag2: HashSet<usize>, placed: Vec<usize>, solutions: Vec<Vec<String>> }
+    // diag1: row - col is constant along one diagonal; diag2: row + col along the other;
+    // placed[r] is the column of the queen in row r.
+    fn dfs(row: usize, n: usize, s: &mut State) {
+        if row == n {
+            s.solutions.push(s.placed.iter().map(|&c| format!("{}Q{}", ".".repeat(c), ".".repeat(n - c - 1))).collect());
+            return;
+        }
+        for c in 0..n {
+            let (d1, d2) = (row as isize - c as isize, row + c);
+            if s.cols.contains(&c) || s.diag1.contains(&d1) || s.diag2.contains(&d2) { continue; }   // attacked: prune here
+            s.cols.insert(c); s.diag1.insert(d1); s.diag2.insert(d2); s.placed.push(c);              // choose
+            dfs(row + 1, n, s);                                                                      // explore
+            s.cols.remove(&c); s.diag1.remove(&d1); s.diag2.remove(&d2); s.placed.pop();             // undo
+        }
+    }
+    let mut s = State { cols: HashSet::new(), diag1: HashSet::new(), diag2: HashSet::new(), placed: vec![], solutions: vec![] };
+    dfs(0, n, &mut s);
+    s.solutions
+}
+```
+:::
 
 One queen per row removes row conflicts by construction, so only columns and diagonals need tracking. The number of solutions is 1, 0, 0, 2, 10, 4, 40, 92, 352, 724 for n = 1 to 10. If the problem asks you to mirror or rotate solutions as the same, count only half by restricting the first row to the left half and doubling.
 
 ### Counting with bitmasks
 
+:::nodejs
 ```ts
 function countNQueens(n: number): number {
   const full = (1 << n) - 1;
@@ -8796,11 +9612,77 @@ function countNQueens(n: number): number {
   return dfs(0, 0, 0);
 }
 ```
+:::
+
+:::java
+```java
+final class NQueensCount {
+    static int countNQueens(int n) {
+        return dfs((1 << n) - 1, 0, 0, 0);
+    }
+
+    private static int dfs(int full, int cols, int d1, int d2) {
+        if (cols == full) return 1;                                // every column used means every row is placed
+        int count = 0;
+        int free = full & ~(cols | d1 | d2);                       // bits set where a queen can go in this row
+        while (free != 0) {
+            int bit = free & -free;                                // lowest free column
+            free -= bit;
+            count += dfs(full, cols | bit, ((d1 | bit) << 1) & full, (d2 | bit) >> 1);   // diagonals shift one column per row
+        }
+        return count;
+    }
+}
+```
+:::
+
+:::go
+```go
+func countNQueens(n int) int {
+	full := 1<<n - 1
+	var dfs func(cols, d1, d2 int) int
+	dfs = func(cols, d1, d2 int) int {
+		if cols == full { // every column used means every row is placed
+			return 1
+		}
+		count := 0
+		free := full &^ (cols | d1 | d2) // bits set where a queen can go in this row
+		for free != 0 {
+			bit := free & -free // lowest free column
+			free -= bit
+			count += dfs(cols|bit, ((d1|bit)<<1)&full, (d2|bit)>>1) // diagonals shift one column per row
+		}
+		return count
+	}
+	return dfs(0, 0, 0)
+}
+```
+:::
+
+:::rust
+```rust
+fn count_n_queens(n: u32) -> u32 {
+    fn dfs(full: u32, cols: u32, d1: u32, d2: u32) -> u32 {
+        if cols == full { return 1; }                          // every column used means every row is placed
+        let mut count = 0;
+        let mut free = full & !(cols | d1 | d2);               // bits set where a queen can go in this row
+        while free != 0 {
+            let bit = free & free.wrapping_neg();              // lowest free column
+            free -= bit;
+            count += dfs(full, cols | bit, ((d1 | bit) << 1) & full, (d2 | bit) >> 1);   // diagonals shift one column per row
+        }
+        count
+    }
+    dfs((1 << n) - 1, 0, 0, 0)
+}
+```
+:::
 
 Each integer holds one bit per column. The diagonals shift left or right by one for every row, which models "attacked squares move one column per row". Looping `free & -free` visits only legal columns, skipping the rejected ones entirely. This is the standard fast solver; `n` up to about 30 fits in 32-bit integers, though counting for large `n` is still exponential.
 
 ### Sudoku
 
+:::nodejs
 ```ts
 function solveSudoku(board: string[][]): boolean {            // '.' means empty; solves in place
   const rows = Array.from({ length: 9 }, () => new Set<string>());
@@ -8838,6 +9720,160 @@ function solveSudoku(board: string[][]): boolean {            // '.' means empty
   return solve(empties);
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+
+final class Sudoku {
+    // '.' means empty; solves in place. Digits are tracked in boolean tables indexed by digit 1..9.
+    static boolean solveSudoku(char[][] board) {
+        boolean[][] rows = new boolean[9][10], cols = new boolean[9][10], boxes = new boolean[9][10];
+        List<int[]> empties = new ArrayList<>();
+        for (int r = 0; r < 9; r++) {
+            for (int c = 0; c < 9; c++) {
+                char v = board[r][c];
+                if (v == '.') empties.add(new int[]{r, c});
+                else { int d = v - '0'; rows[r][d] = true; cols[c][d] = true; boxes[r / 3 * 3 + c / 3][d] = true; }
+            }
+        }
+        return solve(board, rows, cols, boxes, empties);
+    }
+
+    private static List<Integer> candidates(boolean[][] rows, boolean[][] cols, boolean[][] boxes, int r, int c) {
+        List<Integer> out = new ArrayList<>();
+        for (int d = 1; d <= 9; d++) if (!rows[r][d] && !cols[c][d] && !boxes[r / 3 * 3 + c / 3][d]) out.add(d);
+        return out;
+    }
+
+    private static boolean solve(char[][] board, boolean[][] rows, boolean[][] cols, boolean[][] boxes, List<int[]> remaining) {
+        if (remaining.isEmpty()) return true;
+        int pick = 0;                                              // most constrained cell first: fewest candidates
+        List<Integer> pickOptions = candidates(rows, cols, boxes, remaining.get(0)[0], remaining.get(0)[1]);
+        for (int i = 1; i < remaining.size() && pickOptions.size() > 1; i++) {
+            List<Integer> options = candidates(rows, cols, boxes, remaining.get(i)[0], remaining.get(i)[1]);
+            if (options.size() < pickOptions.size()) { pick = i; pickOptions = options; }
+        }
+        int r = remaining.get(pick)[0], c = remaining.get(pick)[1], b = r / 3 * 3 + c / 3;
+        List<int[]> rest = new ArrayList<>(remaining);
+        rest.remove(pick);
+        for (int d : pickOptions) {
+            board[r][c] = (char) ('0' + d); rows[r][d] = cols[c][d] = boxes[b][d] = true;           // choose
+            if (solve(board, rows, cols, boxes, rest)) return true;                                  // explore
+            board[r][c] = '.'; rows[r][d] = cols[c][d] = boxes[b][d] = false;                        // undo
+        }
+        return false;                                                                                // dead end: backtrack
+    }
+}
+```
+:::
+
+:::go
+```go
+// solveSudoku solves in place; '.' means empty. Digits are tracked in boolean tables indexed by digit 1..9.
+func solveSudoku(board [][]byte) bool {
+	var rows, cols, boxes [9][10]bool
+	var empties [][2]int
+	for r := 0; r < 9; r++ {
+		for c := 0; c < 9; c++ {
+			if board[r][c] == '.' {
+				empties = append(empties, [2]int{r, c})
+			} else {
+				d := int(board[r][c] - '0')
+				rows[r][d], cols[c][d], boxes[r/3*3+c/3][d] = true, true, true
+			}
+		}
+	}
+	candidates := func(r, c int) []int {
+		var out []int
+		for d := 1; d <= 9; d++ {
+			if !rows[r][d] && !cols[c][d] && !boxes[r/3*3+c/3][d] {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	var solve func(remaining [][2]int) bool
+	solve = func(remaining [][2]int) bool {
+		if len(remaining) == 0 {
+			return true
+		}
+		pick := 0 // most constrained cell first: fewest candidates
+		pickOptions := candidates(remaining[0][0], remaining[0][1])
+		for i := 1; i < len(remaining) && len(pickOptions) > 1; i++ {
+			if options := candidates(remaining[i][0], remaining[i][1]); len(options) < len(pickOptions) {
+				pick, pickOptions = i, options
+			}
+		}
+		r, c := remaining[pick][0], remaining[pick][1]
+		b := r/3*3 + c/3
+		rest := make([][2]int, 0, len(remaining)-1)
+		rest = append(rest, remaining[:pick]...)
+		rest = append(rest, remaining[pick+1:]...)
+		for _, d := range pickOptions {
+			board[r][c] = byte('0' + d)
+			rows[r][d], cols[c][d], boxes[b][d] = true, true, true // choose
+			if solve(rest) {                                       // explore
+				return true
+			}
+			board[r][c] = '.'
+			rows[r][d], cols[c][d], boxes[b][d] = false, false, false // undo
+		}
+		return false // dead end: backtrack
+	}
+	return solve(empties)
+}
+```
+:::
+
+:::rust
+```rust
+// Solves in place; '.' means empty. Digits are tracked in boolean tables indexed by digit 1..9.
+fn solve_sudoku(board: &mut Vec<Vec<char>>) -> bool {
+    struct Tables { rows: [[bool; 10]; 9], cols: [[bool; 10]; 9], boxes: [[bool; 10]; 9] }
+
+    fn candidates(t: &Tables, r: usize, c: usize) -> Vec<usize> {
+        (1..=9).filter(|&d| !t.rows[r][d] && !t.cols[c][d] && !t.boxes[r / 3 * 3 + c / 3][d]).collect()
+    }
+
+    fn solve(board: &mut Vec<Vec<char>>, t: &mut Tables, remaining: &[(usize, usize)]) -> bool {
+        if remaining.is_empty() { return true; }
+        let mut pick = 0;                                      // most constrained cell first: fewest candidates
+        let mut pick_options = candidates(t, remaining[0].0, remaining[0].1);
+        for i in 1..remaining.len() {
+            if pick_options.len() <= 1 { break; }
+            let options = candidates(t, remaining[i].0, remaining[i].1);
+            if options.len() < pick_options.len() { pick = i; pick_options = options; }
+        }
+        let (r, c) = remaining[pick];
+        let b = r / 3 * 3 + c / 3;
+        let rest: Vec<(usize, usize)> = remaining.iter().enumerate().filter(|&(i, _)| i != pick).map(|(_, &cell)| cell).collect();
+        for d in pick_options {
+            board[r][c] = char::from(b'0' + d as u8);
+            t.rows[r][d] = true; t.cols[c][d] = true; t.boxes[b][d] = true;               // choose
+            if solve(board, t, &rest) { return true; }                                    // explore
+            board[r][c] = '.';
+            t.rows[r][d] = false; t.cols[c][d] = false; t.boxes[b][d] = false;            // undo
+        }
+        false                                                                             // dead end: backtrack
+    }
+
+    let mut t = Tables { rows: [[false; 10]; 9], cols: [[false; 10]; 9], boxes: [[false; 10]; 9] };
+    let mut empties = vec![];
+    for r in 0..9 {
+        for c in 0..9 {
+            match board[r][c].to_digit(10) {
+                None => empties.push((r, c)),
+                Some(d) => { let d = d as usize; t.rows[r][d] = true; t.cols[c][d] = true; t.boxes[r / 3 * 3 + c / 3][d] = true; }
+            }
+        }
+    }
+    solve(board, &mut t, &empties)
+}
+```
+:::
 
 Sudoku returns a boolean ("is there a solution") instead of collecting all, so the first success propagates up through `return true`. The fewest-candidates heuristic turns many cells into forced moves and cuts the search by orders of magnitude on hard puzzles; a plain top-to-bottom order is correct but can be slow. An empty candidate list at some cell is an immediate dead end, which is the same pruning as an attacked square in N-Queens.
 
