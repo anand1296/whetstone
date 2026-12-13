@@ -86,6 +86,7 @@ minutes: 12
 
 ### Showing it in code
 
+:::nodejs
 ```ts
 class Order {                       // composition: Order creates and owns lines
   private lines: OrderLine[] = [];
@@ -98,6 +99,74 @@ class Library {                     // aggregation: books exist outside the libr
   constructor(private books: Map<string, Book>) {}
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+
+final class Order {                          // composition: Order creates and owns its lines
+    private final List<OrderLine> lines = new ArrayList<>();
+
+    void addLine(String sku, int qty, long price) { lines.add(new OrderLine(sku, qty, price)); }
+    int lineCount() { return lines.size(); }
+}
+
+final class Library {                        // aggregation: books exist outside the library
+    private final Map<String, Book> books;
+
+    Library(Map<String, Book> books) { this.books = books; }
+    int bookCount() { return books.size(); }
+}
+```
+:::
+
+:::go
+```go
+type Order struct { // composition: Order creates and owns its lines
+	lines []OrderLine
+}
+
+func (o *Order) AddLine(sku string, qty int, price int64) {
+	o.lines = append(o.lines, OrderLine{sku, qty, price})
+}
+
+func (o *Order) LineCount() int { return len(o.lines) }
+
+type Library struct { // aggregation: books exist outside the library
+	books map[string]*Book
+}
+
+func NewLibrary(books map[string]*Book) *Library { return &Library{books} }
+
+func (l *Library) BookCount() int { return len(l.books) }
+```
+:::
+
+:::rust
+```rust
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+struct Order {                              // composition: Order creates and owns its lines; they die with it
+    lines: Vec<OrderLine>,
+}
+
+impl Order {
+    fn add_line(&mut self, sku: &str, qty: u32, price: u64) { self.lines.push(OrderLine { sku: sku.into(), qty, price }); }
+    fn line_count(&self) -> usize { self.lines.len() }
+}
+
+struct Library {                            // aggregation: the books are shared (Rc), they exist outside the library
+    books: Rc<RefCell<HashMap<String, Book>>>,
+}
+
+impl Library {
+    fn book_count(&self) -> usize { self.books.borrow().len() }
+}
+```
+:::
 
 ### Inheritance or composition?
 
@@ -144,6 +213,7 @@ minutes: 15
 
 ### A small example: Strategy removing an `if` chain
 
+:::nodejs
 ```ts
 interface PricingStrategy { price(hours: number): number }
 class HourlyPricing implements PricingStrategy { price(h: number) { return h * 20; } }
@@ -154,6 +224,68 @@ class Ticket {
   fee(hours: number) { return this.pricing.price(hours); }
 }
 ```
+:::
+
+:::java
+```java
+interface PricingStrategy { long price(int hours); }
+
+final class HourlyPricing implements PricingStrategy { public long price(int h) { return h * 20L; } }
+
+final class FlatDayPricing implements PricingStrategy { public long price(int h) { return h > 6 ? 100 : h * 20L; } }
+
+final class Ticket {
+    private final PricingStrategy pricing;
+
+    Ticket(PricingStrategy pricing) { this.pricing = pricing; }
+    long fee(int hours) { return pricing.price(hours); }
+}
+```
+:::
+
+:::go
+```go
+type PricingStrategy interface{ Price(hours int) int }
+
+type HourlyPricing struct{}
+
+func (HourlyPricing) Price(h int) int { return h * 20 }
+
+type FlatDayPricing struct{}
+
+func (FlatDayPricing) Price(h int) int {
+	if h > 6 {
+		return 100
+	}
+	return h * 20
+}
+
+type Ticket struct{ pricing PricingStrategy }
+
+func NewTicket(p PricingStrategy) *Ticket { return &Ticket{p} }
+
+func (t *Ticket) Fee(hours int) int { return t.pricing.Price(hours) }
+```
+:::
+
+:::rust
+```rust
+trait PricingStrategy { fn price(&self, hours: u32) -> u32; }
+
+struct HourlyPricing;
+impl PricingStrategy for HourlyPricing { fn price(&self, h: u32) -> u32 { h * 20 } }
+
+struct FlatDayPricing;
+impl PricingStrategy for FlatDayPricing { fn price(&self, h: u32) -> u32 { if h > 6 { 100 } else { h * 20 } } }
+
+struct Ticket { pricing: Box<dyn PricingStrategy> }
+
+impl Ticket {
+    fn new(pricing: Box<dyn PricingStrategy>) -> Self { Self { pricing } }
+    fn fee(&self, hours: u32) -> u32 { self.pricing.price(hours) }
+}
+```
+:::
 
 Adding weekend pricing is a new class, not an edit to `Ticket`.
 
@@ -196,6 +328,7 @@ minutes: 14
 
 ### The extension demo
 
+:::nodejs
 ```ts
 interface Channel { readonly name: string; send(user: User, msg: Message): Promise<void> }
 
@@ -211,6 +344,90 @@ class NotificationService {
 // New requirement: register one more class, nothing else changes.
 channels.set('sms', new SmsChannel(smsClient));
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+
+interface Channel {
+    String name();
+    void send(User user, Message msg);
+}
+
+final class NotificationService {
+    private final Map<String, Channel> channels;
+    private final PreferenceStore prefs;
+
+    NotificationService(Map<String, Channel> channels, PreferenceStore prefs) { this.channels = channels; this.prefs = prefs; }
+
+    void notify(User user, Message msg) {
+        for (String name : prefs.channelsFor(user)) {
+            Channel channel = channels.get(name);
+            if (channel != null) channel.send(user, msg);
+        }
+    }
+}
+
+// New requirement: register one more class, nothing else changes.
+// channels.put("sms", new SmsChannel(smsClient));
+```
+:::
+
+:::go
+```go
+type Channel interface {
+	Name() string
+	Send(user User, msg Message) error
+}
+
+type NotificationService struct {
+	channels map[string]Channel
+	prefs    PreferenceStore
+}
+
+func NewNotificationService(channels map[string]Channel, prefs PreferenceStore) *NotificationService {
+	return &NotificationService{channels, prefs}
+}
+
+func (s *NotificationService) Notify(user User, msg Message) {
+	for _, name := range s.prefs.ChannelsFor(user) {
+		if ch, ok := s.channels[name]; ok {
+			ch.Send(user, msg)
+		}
+	}
+}
+
+// New requirement: register one more type, nothing else changes.
+// channels["sms"] = SmsChannel{smsClient}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+trait Channel {
+    fn name(&self) -> &str;
+    fn send(&self, user: &User, msg: &Message);
+}
+
+struct NotificationService { channels: HashMap<String, Box<dyn Channel>>, prefs: Box<dyn PreferenceStore> }
+
+impl NotificationService {
+    fn notify(&self, user: &User, msg: &Message) {
+        for name in self.prefs.channels_for(user) {
+            if let Some(channel) = self.channels.get(&name) {
+                channel.send(user, msg);
+            }
+        }
+    }
+}
+
+// New requirement: register one more type, nothing else changes.
+// service.channels.insert("sms".into(), Box::new(SmsChannel::new(sms_client)));
+```
+:::
 
 ### Where the first design usually breaks
 
@@ -245,11 +462,56 @@ minutes: 16
 
 Ask for every operation: what shared state does it read, what decision does it make, and what does it write? The classic bug:
 
+:::nodejs
 ```ts
 if (seat.status === 'AVAILABLE') {      // check
   seat.status = 'HELD';                  // act: another request can slip in between
 }
 ```
+:::
+
+:::java
+```java
+// Broken under concurrency: two threads can both pass the check before either one acts.
+final class RacyHold {
+    static boolean tryHold(Seat seat) {
+        if (seat.status == Status.AVAILABLE) {      // check
+            seat.status = Status.HELD;              // act: another thread can slip in between
+            return true;
+        }
+        return false;
+    }
+}
+```
+:::
+
+:::go
+```go
+// Broken under concurrency: two goroutines can both pass the check before either one acts.
+func (s *Seat) TryHoldRacy() bool {
+	if s.Status == Available { // check
+		s.Status = Held // act: another goroutine can slip in between
+		return true
+	}
+	return false
+}
+```
+:::
+
+:::rust
+```rust
+// Rust will not compile the broken version across threads: sharing `&mut Seat` between threads is rejected.
+// What it does allow is the same check-then-act written as two separate lock acquisitions, which is still a race:
+fn try_hold_racy(seat: &std::sync::Mutex<Status>) -> bool {
+    let available = *seat.lock().unwrap() == Status::Available;   // check (lock released here)
+    if available {
+        *seat.lock().unwrap() = Status::Held;                      // act: another thread can slip in between
+        return true;
+    }
+    false
+}
+```
+:::
 
 Fix by making the pair atomic.
 
@@ -283,6 +545,7 @@ They need circular waiting. Avoid them by:
 
 There are no data races on plain variables, but `await` yields control, so check-then-act across an await is a race. Guard with a per-key promise chain or queue, or push the invariant into the database (unique constraint, conditional update).
 
+:::nodejs
 ```ts
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -291,6 +554,69 @@ function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.locks.ReentrantLock;
+
+final class KeyedLock {
+    private final ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+
+    <T> T withLock(String key, Callable<T> fn) throws Exception {
+        ReentrantLock lock = locks.computeIfAbsent(key, k -> new ReentrantLock());
+        lock.lock();
+        try { return fn.call(); } finally { lock.unlock(); }
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sync"
+
+type KeyedLock struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func NewKeyedLock() *KeyedLock { return &KeyedLock{locks: map[string]*sync.Mutex{}} }
+
+func (k *KeyedLock) WithLock(key string, fn func()) {
+	k.mu.Lock()
+	l, ok := k.locks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		k.locks[key] = l
+	}
+	k.mu.Unlock()
+	l.Lock()
+	defer l.Unlock()
+	fn()
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct KeyedLock { locks: Mutex<HashMap<String, Arc<Mutex<()>>>> }
+
+impl KeyedLock {
+    fn with_lock<T>(&self, key: &str, f: impl FnOnce() -> T) -> T {
+        let lock = Arc::clone(self.locks.lock().unwrap().entry(key.to_string()).or_default());
+        let _guard = lock.lock().unwrap();
+        f()
+    }
+}
+```
+:::
 
 ## OOP in four ideas: encapsulation, abstraction, inheritance and polymorphism, with examples
 <!--
@@ -308,6 +634,7 @@ minutes: 10
 
 ### Example in TypeScript
 
+:::nodejs
 ```ts
 interface Shape { area(): number }                         // abstraction
 
@@ -322,7 +649,75 @@ class Rect implements Shape {
 
 const total = (shapes: Shape[]) => shapes.reduce((s, x) => s + x.area(), 0);  // polymorphism
 ```
+:::
 
+:::java
+```java
+import java.util.List;
+
+interface Shape { double area(); }                          // abstraction
+
+final class Circle implements Shape {
+    private final double r;                                 // encapsulation: r is private
+    Circle(double r) { this.r = r; }
+    public double area() { return Math.PI * r * r; }
+}
+
+final class Rect implements Shape {
+    private final double w, h;
+    Rect(double w, double h) { this.w = w; this.h = h; }
+    public double area() { return w * h; }
+}
+
+final class Shapes {
+    static double total(List<? extends Shape> shapes) { return shapes.stream().mapToDouble(Shape::area).sum(); }   // polymorphism
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type Shape interface{ Area() float64 } // abstraction
+
+type Circle struct{ r float64 } // encapsulation: r is unexported, so only this package can touch it
+
+func NewCircle(r float64) Circle   { return Circle{r} }
+func (c Circle) Area() float64      { return math.Pi * c.r * c.r }
+
+type Rect struct{ w, h float64 }
+
+func NewRect(w, h float64) Rect { return Rect{w, h} }
+func (r Rect) Area() float64     { return r.w * r.h }
+
+func Total(shapes []Shape) float64 { // polymorphism: any type with Area() works
+	sum := 0.0
+	for _, s := range shapes {
+		sum += s.Area()
+	}
+	return sum
+}
+```
+:::
+
+:::rust
+```rust
+trait Shape { fn area(&self) -> f64; }                      // abstraction
+
+struct Circle { r: f64 }                                    // encapsulation: r is private to the module
+impl Circle { fn new(r: f64) -> Self { Self { r } } }
+impl Shape for Circle { fn area(&self) -> f64 { std::f64::consts::PI * self.r * self.r } }
+
+struct Rect { w: f64, h: f64 }
+impl Rect { fn new(w: f64, h: f64) -> Self { Self { w, h } } }
+impl Shape for Rect { fn area(&self) -> f64 { self.w * self.h } }
+
+fn total(shapes: &[Box<dyn Shape>]) -> f64 { shapes.iter().map(|s| s.area()).sum() }   // polymorphism
+```
+:::
+
+:::nodejs
 ```ts
 class Account {                                            // encapsulation protecting an invariant
   private balance = 0;
@@ -331,6 +726,64 @@ class Account {                                            // encapsulation prot
 }
 class SavingsAccount extends Account {}                    // inheritance: a savings account is an account
 ```
+:::
+
+:::java
+```java
+class Account {                                             // encapsulation protecting an invariant
+    private long balance = 0;
+    void deposit(long n) { if (n <= 0) throw new IllegalArgumentException("invalid"); balance += n; }
+    long current() { return balance; }
+}
+
+class SavingsAccount extends Account {}                     // inheritance: a savings account is an account
+```
+:::
+
+:::go
+```go
+import "errors"
+
+type Account struct{ balance int64 } // encapsulation protecting an invariant
+
+func (a *Account) Deposit(n int64) error {
+	if n <= 0 {
+		return errors.New("invalid")
+	}
+	a.balance += n
+	return nil
+}
+
+func (a *Account) Current() int64 { return a.balance }
+
+// Go has no inheritance: embedding promotes Account's methods, which gives a savings account the "is an account" behaviour.
+type SavingsAccount struct{ Account }
+```
+:::
+
+:::rust
+```rust
+struct Account { balance: i64 }                              // encapsulation protecting an invariant
+
+impl Account {
+    fn deposit(&mut self, n: i64) -> Result<(), &'static str> {
+        if n <= 0 { return Err("invalid"); }
+        self.balance += n;
+        Ok(())
+    }
+    fn current(&self) -> i64 { self.balance }
+}
+
+// Rust has no inheritance: a savings account wraps an Account and delegates to it (composition), or implements a shared trait.
+struct SavingsAccount { account: Account }
+
+impl SavingsAccount {
+    fn new() -> Self { Self { account: Account { balance: 0 } } }
+    fn deposit(&mut self, n: i64) -> Result<(), &'static str> { self.account.deposit(n) }
+    fn current(&self) -> i64 { self.account.current() }
+}
+```
+:::
 
 ### When each goes wrong
 
@@ -359,6 +812,7 @@ minutes: 14
 
 ### The refactor
 
+:::nodejs
 ```ts
 interface Movement { move(): string }
 class Fly implements Movement { move() { return 'flies'; } }
@@ -373,6 +827,84 @@ class Bird {
 const duck = new Bird('Duck', [new Walk(), new Fly(), new Swim()]);
 const penguin = new Bird('Penguin', [new Walk(), new Swim()]);   // no FlyingBird tree, no "penguin can't fly" override
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.stream.Collectors;
+
+interface Movement { String move(); }
+
+final class Fly implements Movement { public String move() { return "flies"; } }
+final class Swim implements Movement { public String move() { return "swims"; } }
+final class Walk implements Movement { public String move() { return "walks"; } }
+
+final class Bird {
+    private final String name;
+    private final List<Movement> movements;
+
+    Bird(String name, List<Movement> movements) { this.name = name; this.movements = movements; }
+
+    String describe() { return name + " " + movements.stream().map(Movement::move).collect(Collectors.joining(" and ")); }
+}
+```
+:::
+
+:::go
+```go
+import "strings"
+
+type Movement interface{ Move() string }
+
+type Fly struct{}
+type Swim struct{}
+type Walk struct{}
+
+func (Fly) Move() string  { return "flies" }
+func (Swim) Move() string { return "swims" }
+func (Walk) Move() string { return "walks" }
+
+type Bird struct {
+	name      string
+	movements []Movement
+}
+
+func NewBird(name string, movements ...Movement) Bird { return Bird{name, movements} }
+
+func (b Bird) Describe() string {
+	parts := make([]string, len(b.movements))
+	for i, m := range b.movements {
+		parts[i] = m.Move()
+	}
+	return b.name + " " + strings.Join(parts, " and ")
+}
+```
+:::
+
+:::rust
+```rust
+trait Movement { fn movement(&self) -> &'static str; }
+
+struct Fly;
+struct Swim;
+struct Walk;
+
+impl Movement for Fly { fn movement(&self) -> &'static str { "flies" } }
+impl Movement for Swim { fn movement(&self) -> &'static str { "swims" } }
+impl Movement for Walk { fn movement(&self) -> &'static str { "walks" } }
+
+struct Bird { name: String, movements: Vec<Box<dyn Movement>> }
+
+impl Bird {
+    fn new(name: &str, movements: Vec<Box<dyn Movement>>) -> Self { Self { name: name.into(), movements } }
+
+    fn describe(&self) -> String {
+        format!("{} {}", self.name, self.movements.iter().map(|m| m.movement()).collect::<Vec<_>>().join(" and "))
+    }
+}
+```
+:::
 
 ### Why it is better
 
