@@ -50,7 +50,7 @@ test('ticking questions persists across reloads and drives "continue"', async ({
   const resume = page.locator('.action-card.is-primary');
   await expect(resume.locator('.action-label')).toHaveText('Pick up where you left off');
   await expect(resume.locator('.action-title')).toContainText(thirdTitle);
-  await expect(page.locator('.loop-ring')).toContainText('2/401');
+  await expect(page.locator('.loop-ring')).toContainText('2/412');
 
   await resume.click();
   const third = page.locator('.q').nth(2);
@@ -142,6 +142,30 @@ test('framework switch shows React, Angular or Vue code and remembers the choice
   await expect(neutral.getByRole('radiogroup', { name: 'Show code in' })).toHaveCount(0);
 });
 
+test('language switch shows Node.js, Java, Go or Rust code and remembers the choice', async ({ page }) => {
+  await page.goto('/#pat-two-pointers');
+  const question = page.locator('#q-pat-two-pointers');
+  if ((await question.locator('.q-trigger').getAttribute('aria-expanded')) !== 'true') await question.locator('.q-trigger').click();
+  await question.getByRole('button', { name: 'Reveal answer' }).click();
+
+  const switcher = question.getByRole('radiogroup', { name: 'Show code in' });
+  await expect(switcher.getByRole('radio', { name: 'Node.js' })).toHaveAttribute('aria-checked', 'true');
+  await expect(question.locator('.fw[data-fw="nodejs"]').first()).toBeVisible();
+  await expect(question.locator('.fw[data-fw="java"]').first()).toBeHidden();
+
+  await switcher.getByRole('radio', { name: 'Rust' }).click();
+  await expect(question.locator('.fw[data-fw="rust"]').first()).toBeVisible();
+  await expect(question.locator('.fw[data-fw="nodejs"]').first()).toBeHidden();
+
+  // The choice follows the reader to other backend questions and across reloads.
+  await page.goto('/#pat-sliding-window');
+  await page.reload();
+  const other = page.locator('#q-pat-sliding-window');
+  if ((await other.locator('.q-trigger').getAttribute('aria-expanded')) !== 'true') await other.locator('.q-trigger').click();
+  await other.getByRole('button', { name: 'Reveal answer' }).click();
+  await expect(other.locator('.fw[data-fw="rust"]').first()).toBeVisible();
+});
+
 test('practice mode adds the stopwatch to the reveal step', async ({ page }) => {
   await page.goto(EVERYTHING_URL);
   await page.getByRole('button', { name: 'Settings' }).first().click();
@@ -195,7 +219,7 @@ test('import, spaced review and reset', async ({ page }) => {
   await page.getByRole('button', { name: 'Yes, clear it' }).click();
   await page.getByRole('button', { name: 'Close settings' }).click();
   await page.goto(EVERYTHING_URL);
-  await expect(page.locator('.loop-ring')).toContainText('0/401');
+  await expect(page.locator('.loop-ring')).toContainText('0/412');
 });
 
 test('filters, theme and keyboard basics', async ({ page }) => {
