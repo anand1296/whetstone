@@ -2083,10 +2083,75 @@ minutes: 55
 
 ### Matching
 
+:::nodejs
 ```ts
 interface MatchingStrategy { pick(rider: Rider, candidates: Driver[]): Driver | null }
 class NearestDriver implements MatchingStrategy { /* min distance */ }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+interface MatchingStrategy { Driver pick(Rider rider, List<Driver> candidates); }       // null when nobody is available
+
+final class NearestDriver implements MatchingStrategy {                                 // min distance
+    public Driver pick(Rider rider, List<Driver> candidates) {
+        Driver best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (Driver d : candidates) {
+            double dist = Math.hypot(d.x() - rider.x(), d.y() - rider.y());
+            if (dist < bestDist) { best = d; bestDist = dist; }                         // ties keep the earlier driver
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type MatchingStrategy interface {
+	Pick(rider Rider, candidates []Driver) *Driver // nil when nobody is available
+}
+
+type NearestDriver struct{} // min distance
+
+func (NearestDriver) Pick(rider Rider, candidates []Driver) *Driver {
+	var best *Driver
+	bestDist := math.MaxFloat64
+	for i := range candidates {
+		d := candidates[i]
+		if dist := math.Hypot(d.X-rider.X, d.Y-rider.Y); dist < bestDist {
+			best, bestDist = &candidates[i], dist // ties keep the earlier driver
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+trait MatchingStrategy { fn pick<'a>(&self, rider: &Rider, candidates: &'a [Driver]) -> Option<&'a Driver>; }
+
+struct NearestDriver;                                                 // min distance
+
+impl MatchingStrategy for NearestDriver {
+    fn pick<'a>(&self, rider: &Rider, candidates: &'a [Driver]) -> Option<&'a Driver> {
+        let mut best: Option<(&Driver, f64)> = None;
+        for d in candidates {
+            let dist = (d.x - rider.x).hypot(d.y - rider.y);
+            if best.is_none_or(|(_, b)| dist < b) { best = Some((d, dist)); }   // ties keep the earlier driver
+        }
+        best.map(|(d, _)| d)
+    }
+}
+```
+:::
 
 - Candidates come from a spatial index: find drivers in the rider's cell and neighbors, filter by `AVAILABLE` and vehicle type.
 - Offer to the best candidate with a timeout; if declined or timed out, offer to the next.
@@ -2135,6 +2200,7 @@ minutes: 55
 
 ### Checkout workflow
 
+:::nodejs
 ```ts
 async checkout(userId: string, method: PaymentMethodId): Promise<Order> {
   const cart = this.carts.get(userId);
@@ -2149,6 +2215,99 @@ async checkout(userId: string, method: PaymentMethodId): Promise<Order> {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+
+final class CheckoutService {
+    private final Map<String, Cart> carts;
+    private final Inventory inventory;
+    private final Pricing pricing;
+    private final Coupons coupons;
+    private final Gateways gateways;
+    private final Orders orders;
+
+    CheckoutService(Map<String, Cart> carts, Inventory inventory, Pricing pricing, Coupons coupons, Gateways gateways, Orders orders) {
+        this.carts = carts; this.inventory = inventory; this.pricing = pricing; this.coupons = coupons; this.gateways = gateways; this.orders = orders;
+    }
+
+    Order checkout(String userId, String method) {
+        Cart cart = carts.get(userId);
+        Reservation reservation = inventory.reserveAll(cart.items());       // atomic, all or nothing
+        try {
+            long total = pricing.price(cart, coupons.forUser(userId));
+            Payment pay = gateways.forMethod(method).charge(userId, total, cart.id());   // the cart id is the idempotency key
+            return orders.create(cart, total, pay);
+        } catch (RuntimeException e) {
+            inventory.release(reservation);                                  // compensate
+            throw e;
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+type CheckoutService struct {
+	carts     map[string]Cart
+	inventory *Inventory
+	pricing   Pricing
+	coupons   Coupons
+	gateways  Gateways
+	orders    *Orders
+}
+
+func (s *CheckoutService) Checkout(userID, method string) (order Order, err error) {
+	cart := s.carts[userID]
+	reservation, err := s.inventory.ReserveAll(cart.Items) // atomic, all or nothing
+	if err != nil {
+		return Order{}, err
+	}
+	defer func() {
+		if err != nil {
+			s.inventory.Release(reservation) // compensate
+		}
+	}()
+	total := s.pricing.Price(cart, s.coupons.For(userID))
+	pay, err := s.gateways.For(method).Charge(userID, total, cart.ID) // the cart id is the idempotency key
+	if err != nil {
+		return Order{}, err
+	}
+	return s.orders.Create(cart, total, pay), nil
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+struct CheckoutService {
+    carts: HashMap<String, Cart>,
+    inventory: Inventory,
+    pricing: Box<dyn Pricing>,
+    coupons: Box<dyn Coupons>,
+    gateway: Gateway,
+}
+
+impl CheckoutService {
+    fn checkout(&self, user_id: &str, _method: &str) -> Result<Order, CheckoutError> {
+        let cart = &self.carts[user_id];
+        let reservation = self.inventory.reserve_all(&cart.items)?;          // atomic, all or nothing
+        let paid = (|| {
+            let total = self.pricing.price(cart, self.coupons.for_user(user_id));
+            let pay = self.gateway.charge(user_id, total, &cart.id)?;         // the cart id is the idempotency key
+            Ok(Order { cart_id: cart.id.clone(), total, payment: pay })
+        })();
+        if paid.is_err() { self.inventory.release(reservation); }            // compensate
+        paid
+    }
+}
+```
+:::
 
 ### Patterns
 
@@ -2190,6 +2349,7 @@ minutes: 30
 
 ### Core types
 
+:::nodejs
 ```ts
 enum Level { DEBUG, INFO, WARN, ERROR }
 interface Formatter { format(r: LogRecord): string }
@@ -2210,6 +2370,140 @@ class ConsoleAppender implements Appender {
   append(r: LogRecord) { console.log(this.f.format(r)); }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.Map;
+import java.util.function.LongSupplier;
+
+enum Level { DEBUG, INFO, WARN, ERROR }
+
+record LogRecord(Level level, String message, Map<String, Object> context, long time) {}
+
+interface Formatter { String format(LogRecord r); }
+interface Appender { void append(LogRecord r); }
+
+final class Logger {
+    private final Level level;
+    private final List<Appender> appenders;
+    private final LongSupplier clock;
+
+    Logger(Level level, List<Appender> appenders, LongSupplier clock) { this.level = level; this.appenders = appenders; this.clock = clock; }
+    Logger(Level level, List<Appender> appenders) { this(level, appenders, System::currentTimeMillis); }
+
+    void log(Level level, String message, Map<String, Object> context) {
+        if (level.compareTo(this.level) < 0) return;
+        LogRecord record = new LogRecord(level, message, context, clock.getAsLong());
+        for (Appender a : appenders) a.append(record);
+    }
+
+    void info(String m, Map<String, Object> c) { log(Level.INFO, m, c); }
+}
+
+final class ConsoleAppender implements Appender {
+    private final Formatter f;
+    ConsoleAppender(Formatter f) { this.f = f; }
+    public void append(LogRecord r) { System.out.println(f.format(r)); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"time"
+)
+
+type Level int
+
+const (
+	DEBUG Level = iota
+	INFO
+	WARN
+	ERROR
+)
+
+type LogRecord struct {
+	Level   Level
+	Message string
+	Context map[string]any
+	Time    int64
+}
+
+type Formatter interface{ Format(r LogRecord) string }
+type Appender interface{ Append(r LogRecord) }
+
+type Logger struct {
+	level     Level
+	appenders []Appender
+	clock     func() int64
+}
+
+func NewLogger(level Level, appenders []Appender, clock func() int64) *Logger {
+	if clock == nil {
+		clock = func() int64 { return time.Now().UnixMilli() }
+	}
+	return &Logger{level, appenders, clock}
+}
+
+func (l *Logger) Log(level Level, message string, context map[string]any) {
+	if level < l.level {
+		return
+	}
+	record := LogRecord{level, message, context, l.clock()}
+	for _, a := range l.appenders {
+		a.Append(record)
+	}
+}
+
+func (l *Logger) Info(m string, c map[string]any) { l.Log(INFO, m, c) }
+
+type ConsoleAppender struct{ F Formatter }
+
+func (a ConsoleAppender) Append(r LogRecord) { fmt.Println(a.F.Format(r)) }
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+enum Level { Debug, Info, Warn, Error }
+
+struct LogRecord { level: Level, message: String, context: Option<BTreeMap<String, String>>, time: u128 }
+
+trait Formatter { fn format(&self, r: &LogRecord) -> String; }
+trait Appender { fn append(&self, r: &LogRecord); }
+
+struct Logger { level: Level, appenders: Vec<Box<dyn Appender>>, clock: Box<dyn Fn() -> u128> }
+
+impl Logger {
+    fn new(level: Level, appenders: Vec<Box<dyn Appender>>) -> Self {
+        let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        Self { level, appenders, clock: Box::new(clock) }
+    }
+
+    fn log(&self, level: Level, message: &str, context: Option<BTreeMap<String, String>>) {
+        if level < self.level { return; }
+        let record = LogRecord { level, message: message.into(), context, time: (self.clock)() };
+        for a in &self.appenders { a.append(&record); }
+    }
+
+    fn info(&self, m: &str, c: Option<BTreeMap<String, String>>) { self.log(Level::Info, m, c); }
+}
+
+struct ConsoleAppender { f: Box<dyn Formatter> }
+
+impl Appender for ConsoleAppender {
+    fn append(&self, r: &LogRecord) { println!("{}", self.f.format(r)); }
+}
+```
+:::
 
 ### Design notes
 
@@ -2243,6 +2537,7 @@ minutes: 40
 
 ### Token bucket implementation
 
+:::nodejs
 ```ts
 class TokenBucket implements RateLimiter {
   private buckets = new Map<string, { tokens: number; last: number }>();
@@ -2260,6 +2555,138 @@ class TokenBucket implements RateLimiter {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.LongSupplier;
+
+record Decision(boolean allowed, long retryAfterMs) {}
+
+interface RateLimiter { Decision allow(String key); }
+
+final class TokenBucket implements RateLimiter {
+    private static final class Bucket { double tokens; long last; Bucket(double tokens, long last) { this.tokens = tokens; this.last = last; } }
+
+    private final Map<String, Bucket> buckets = new HashMap<>();
+    private final double capacity, refillPerSec;
+    private final LongSupplier now;
+
+    TokenBucket(double capacity, double refillPerSec, LongSupplier now) { this.capacity = capacity; this.refillPerSec = refillPerSec; this.now = now; }
+    TokenBucket(double capacity, double refillPerSec) { this(capacity, refillPerSec, System::currentTimeMillis); }
+
+    public synchronized Decision allow(String key) {
+        long t = now.getAsLong();
+        Bucket b = buckets.computeIfAbsent(key, k -> new Bucket(capacity, t));
+        b.tokens = Math.min(capacity, b.tokens + ((t - b.last) / 1000.0) * refillPerSec);
+        b.last = t;
+        boolean ok = b.tokens >= 1;
+        if (ok) b.tokens -= 1;
+        return new Decision(ok, ok ? 0 : (long) Math.ceil(((1 - b.tokens) / refillPerSec) * 1000));
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"math"
+	"sync"
+	"time"
+)
+
+type Decision struct {
+	Allowed      bool
+	RetryAfterMs int64
+}
+
+type RateLimiter interface{ Allow(key string) Decision }
+
+type bucket struct {
+	tokens float64
+	last   int64
+}
+
+type TokenBucket struct {
+	mu           sync.Mutex
+	buckets      map[string]*bucket
+	capacity     float64
+	refillPerSec float64
+	now          func() int64
+}
+
+func NewTokenBucket(capacity, refillPerSec float64, now func() int64) *TokenBucket {
+	if now == nil {
+		now = func() int64 { return time.Now().UnixMilli() }
+	}
+	return &TokenBucket{buckets: map[string]*bucket{}, capacity: capacity, refillPerSec: refillPerSec, now: now}
+}
+
+func (tb *TokenBucket) Allow(key string) Decision {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	t := tb.now()
+	b, ok := tb.buckets[key]
+	if !ok {
+		b = &bucket{tb.capacity, t}
+		tb.buckets[key] = b
+	}
+	b.tokens = math.Min(tb.capacity, b.tokens+float64(t-b.last)/1000*tb.refillPerSec)
+	b.last = t
+	allowed := b.tokens >= 1
+	if allowed {
+		b.tokens--
+		return Decision{true, 0}
+	}
+	return Decision{false, int64(math.Ceil((1 - b.tokens) / tb.refillPerSec * 1000))}
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, PartialEq)]
+struct Decision { allowed: bool, retry_after_ms: u64 }
+
+trait RateLimiter { fn allow(&self, key: &str) -> Decision; }
+
+struct Bucket { tokens: f64, last: u64 }
+
+struct TokenBucket {
+    buckets: Mutex<HashMap<String, Bucket>>,
+    capacity: f64,
+    refill_per_sec: f64,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        Self { buckets: Mutex::default(), capacity, refill_per_sec, now: Box::new(now) }
+    }
+}
+
+impl RateLimiter for TokenBucket {
+    fn allow(&self, key: &str) -> Decision {
+        let t = (self.now)();
+        let mut buckets = self.buckets.lock().unwrap();
+        let b = buckets.entry(key.to_string()).or_insert(Bucket { tokens: self.capacity, last: t });
+        b.tokens = self.capacity.min(b.tokens + ((t - b.last) as f64 / 1000.0) * self.refill_per_sec);
+        b.last = t;
+        let ok = b.tokens >= 1.0;
+        if ok { b.tokens -= 1.0; }
+        Decision { allowed: ok, retry_after_ms: if ok { 0 } else { (((1.0 - b.tokens) / self.refill_per_sec) * 1000.0).ceil() as u64 } }
+    }
+}
+```
+:::
 
 ### Comparing algorithms
 
@@ -2301,6 +2728,7 @@ minutes: 50
 
 ### Core structure
 
+:::nodejs
 ```ts
 interface DispatchStrategy { pick(elevators: Elevator[], req: Request): Elevator }
 
@@ -2317,6 +2745,202 @@ class Controller {
   request(r: Request) { this.strategy.pick(this.elevators.filter(e => e.state !== 'OUT_OF_SERVICE'), r).addStop(r.floor); }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.TreeSet;
+
+enum State { IDLE, UP, DOWN, DOORS_OPEN, OUT_OF_SERVICE }
+
+record Request(int floor) {}
+
+interface DispatchStrategy { Elevator pick(List<Elevator> elevators, Request req); }
+
+final class Elevator {
+    final int id;
+    int floor;
+    State state = State.IDLE;
+    private final TreeSet<Integer> stops = new TreeSet<>();
+
+    Elevator(int id, int floor) { this.id = id; this.floor = floor; }
+
+    void addStop(int f) { stops.add(f); }
+
+    // move one floor toward the next stop in the current direction; open doors on arrival
+    void step() {
+        if (state == State.OUT_OF_SERVICE) return;
+        if (state == State.DOORS_OPEN) { state = State.IDLE; return; }          // closing the doors takes a tick
+        if (stops.isEmpty()) return;
+        if (stops.remove(floor)) { state = State.DOORS_OPEN; return; }          // asked for the floor we are on
+        boolean above = stops.higher(floor) != null, below = stops.lower(floor) != null;
+        boolean up;
+        if (state == State.UP && above) up = true;                              // keep going while there is work ahead
+        else if (state == State.DOWN && below) up = false;
+        else if (above && below) up = stops.higher(floor) - floor <= floor - stops.lower(floor);
+        else up = above;
+        floor += up ? 1 : -1;
+        state = up ? State.UP : State.DOWN;
+        if (stops.remove(floor)) state = State.DOORS_OPEN;
+    }
+}
+
+final class Controller {
+    private final List<Elevator> elevators;
+    private final DispatchStrategy strategy;
+
+    Controller(List<Elevator> elevators, DispatchStrategy strategy) { this.elevators = elevators; this.strategy = strategy; }
+
+    void request(Request r) {
+        strategy.pick(elevators.stream().filter(e -> e.state != State.OUT_OF_SERVICE).toList(), r).addStop(r.floor());
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+type State string
+
+const (
+	Idle         State = "IDLE"
+	Up           State = "UP"
+	Down         State = "DOWN"
+	DoorsOpen    State = "DOORS_OPEN"
+	OutOfService State = "OUT_OF_SERVICE"
+)
+
+type Request struct{ Floor int }
+
+type DispatchStrategy interface {
+	Pick(elevators []*Elevator, req Request) *Elevator
+}
+
+type Elevator struct {
+	ID    int
+	Floor int
+	State State
+	stops map[int]bool
+}
+
+func NewElevator(id, floor int) *Elevator { return &Elevator{id, floor, Idle, map[int]bool{}} }
+
+func (e *Elevator) AddStop(f int) { e.stops[f] = true }
+
+// Step moves one floor toward the next stop in the current direction; opens doors on arrival.
+func (e *Elevator) Step() {
+	switch {
+	case e.State == OutOfService:
+		return
+	case e.State == DoorsOpen:
+		e.State = Idle // closing the doors takes a tick
+		return
+	case len(e.stops) == 0:
+		return
+	case e.stops[e.Floor]:
+		delete(e.stops, e.Floor) // asked for the floor we are on
+		e.State = DoorsOpen
+		return
+	}
+	above, below := false, false
+	nearestAbove, nearestBelow := 0, 0
+	for s := range e.stops {
+		if s > e.Floor && (!above || s < nearestAbove) {
+			above, nearestAbove = true, s
+		}
+		if s < e.Floor && (!below || s > nearestBelow) {
+			below, nearestBelow = true, s
+		}
+	}
+	var up bool
+	switch {
+	case e.State == Up && above: // keep going while there is work ahead
+		up = true
+	case e.State == Down && below:
+		up = false
+	case above && below:
+		up = nearestAbove-e.Floor <= e.Floor-nearestBelow
+	default:
+		up = above
+	}
+	if up {
+		e.Floor++
+		e.State = Up
+	} else {
+		e.Floor--
+		e.State = Down
+	}
+	if e.stops[e.Floor] {
+		delete(e.stops, e.Floor)
+		e.State = DoorsOpen
+	}
+}
+
+type Controller struct {
+	elevators []*Elevator
+	strategy  DispatchStrategy
+}
+
+func (c *Controller) Request(r Request) {
+	working := slices.DeleteFunc(slices.Clone(c.elevators), func(e *Elevator) bool { return e.State == OutOfService })
+	c.strategy.Pick(working, r).AddStop(r.Floor)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State { Idle, Up, Down, DoorsOpen, OutOfService }
+
+struct Request { floor: i32 }
+
+trait DispatchStrategy { fn pick(&self, elevators: &[&Elevator], req: &Request) -> usize; }   // index into the slice
+
+struct Elevator { id: u32, floor: i32, state: State, stops: BTreeSet<i32> }
+
+impl Elevator {
+    fn new(id: u32, floor: i32) -> Self { Self { id, floor, state: State::Idle, stops: BTreeSet::new() } }
+
+    fn add_stop(&mut self, f: i32) { self.stops.insert(f); }
+
+    // move one floor toward the next stop in the current direction; open doors on arrival
+    fn step(&mut self) {
+        if self.state == State::OutOfService { return; }
+        if self.state == State::DoorsOpen { self.state = State::Idle; return; }      // closing the doors takes a tick
+        if self.stops.is_empty() { return; }
+        if self.stops.remove(&self.floor) { self.state = State::DoorsOpen; return; }  // asked for the floor we are on
+        let above = self.stops.range(self.floor + 1..).next().copied();
+        let below = self.stops.range(..self.floor).next_back().copied();
+        let up = match (self.state, above, below) {
+            (State::Up, Some(_), _) => true,                                          // keep going while there is work ahead
+            (State::Down, _, Some(_)) => false,
+            (_, Some(a), Some(b)) => a - self.floor <= self.floor - b,
+            (_, a, _) => a.is_some(),
+        };
+        self.floor += if up { 1 } else { -1 };
+        self.state = if up { State::Up } else { State::Down };
+        if self.stops.remove(&self.floor) { self.state = State::DoorsOpen; }
+    }
+}
+
+struct Controller { elevators: Vec<Elevator>, strategy: Box<dyn DispatchStrategy> }
+
+impl Controller {
+    fn request(&mut self, r: &Request) {
+        let working: Vec<usize> = (0..self.elevators.len()).filter(|&i| self.elevators[i].state != State::OutOfService).collect();
+        let refs: Vec<&Elevator> = working.iter().map(|&i| &self.elevators[i]).collect();
+        let chosen = working[self.strategy.pick(&refs, r)];
+        self.elevators[chosen].add_stop(r.floor);
+    }
+}
+```
+:::
 
 ### Scheduling details
 
@@ -2363,6 +2987,7 @@ minutes: 45
 
 ### Classes
 
+:::nodejs
 ```ts
 class FsError extends Error {
   constructor(readonly code: 'ENOENT' | 'EEXIST' | 'ENOTDIR' | 'EINVAL', message: string) {
@@ -2389,11 +3014,156 @@ class Directory extends Node {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+enum Code { ENOENT, EEXIST, ENOTDIR, EINVAL }
+
+class FsException extends Exception {
+    final Code code;
+    FsException(Code code, String message) { super(message); this.code = code; }
+}
+
+abstract class Node {
+    final String name;
+    Directory parent;
+    Node(String name, Directory parent) { this.name = name; this.parent = parent; }
+}
+
+final class FileNode extends Node {
+    String content = "";
+    FileNode(String name, Directory parent) { super(name, parent); }
+}
+
+final class Directory extends Node {
+    final Map<String, Node> children = new HashMap<>();      // name -> node: O(1) lookup, insert and delete
+
+    Directory(String name, Directory parent) { super(name, parent); }
+
+    String path() {                                           // walk up to the root, then reverse
+        java.util.LinkedList<String> parts = new java.util.LinkedList<>();
+        for (Directory d = this; d != null && d.parent != null; d = d.parent) parts.addFirst(d.name);
+        return "/" + String.join("/", parts);
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"strings"
+)
+
+type Code string
+
+const (
+	ENOENT  Code = "ENOENT"
+	EEXIST  Code = "EEXIST"
+	ENOTDIR Code = "ENOTDIR"
+	EINVAL  Code = "EINVAL"
+)
+
+type FsError struct {
+	Code    Code
+	Message string
+}
+
+func (e *FsError) Error() string { return fmt.Sprintf("%s: %s", e.Code, e.Message) }
+
+func fsErr(code Code, format string, args ...any) error { return &FsError{code, fmt.Sprintf(format, args...)} }
+
+type Node interface{ Name() string }
+
+type base struct {
+	name   string
+	parent *Directory
+}
+
+func (b *base) Name() string { return b.name }
+
+type FileNode struct {
+	base
+	Content string
+}
+
+type Directory struct {
+	base
+	children map[string]Node // name -> node: O(1) lookup, insert and delete
+}
+
+func newDir(name string, parent *Directory) *Directory {
+	return &Directory{base{name, parent}, map[string]Node{}}
+}
+
+func (d *Directory) Path() string { // walk up to the root, then reverse
+	var parts []string
+	for cur := d; cur != nil && cur.parent != nil; cur = cur.parent {
+		parts = append([]string{cur.name}, parts...)
+	}
+	return "/" + strings.Join(parts, "/")
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Code { Enoent, Eexist, Enotdir, Einval }
+
+#[derive(Debug)]
+struct FsError { code: Code, message: String }
+
+fn err(code: Code, message: String) -> FsError { FsError { code, message } }
+
+type NodeId = usize;                        // nodes live in one arena: parent links are indices, not references
+
+enum Kind {
+    File { content: String },
+    Dir { children: HashMap<String, NodeId> },   // name -> node: O(1) lookup, insert and delete
+}
+
+struct Node { name: String, parent: Option<NodeId>, kind: Kind }
+
+struct Tree { nodes: Vec<Node> }
+
+impl Tree {
+    fn new() -> Self { Tree { nodes: vec![Node { name: String::new(), parent: None, kind: Kind::Dir { children: HashMap::new() } }] } }
+
+    fn add_dir(&mut self, parent: NodeId, name: &str) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(Node { name: name.into(), parent: Some(parent), kind: Kind::Dir { children: HashMap::new() } });
+        if let Kind::Dir { children } = &mut self.nodes[parent].kind { children.insert(name.into(), id); }
+        id
+    }
+
+    fn child(&self, dir: NodeId, name: &str) -> Option<NodeId> {
+        match &self.nodes[dir].kind { Kind::Dir { children } => children.get(name).copied(), Kind::File { .. } => None }
+    }
+
+    fn path(&self, dir: NodeId) -> String {         // walk up to the root, then reverse
+        let mut parts = vec![];
+        let mut cur = dir;
+        while let Some(p) = self.nodes[cur].parent { parts.push(self.nodes[cur].name.as_str()); cur = p; }
+        parts.reverse();
+        format!("/{}", parts.join("/"))
+    }
+}
+```
+:::
 
 Why a `Map` and not an array or a trie? Names within one directory are unique and looked up by exact name, so a hash map is the right structure; the tree itself gives you the path prefixes a trie would. `ls` sorts the keys when printing, which costs O(m log m) for a directory with `m` entries and is only paid when listing.
 
 ### The file system and the single path resolver
 
+:::nodejs
 ```ts
 class FileSystem {
   private readonly root = new Directory('', null);
@@ -2464,9 +3234,318 @@ class FileSystem {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+final class FileSystem {
+    private final Directory root = new Directory("", null);
+    private Directory cwd = root;
+
+    String pwd() { return cwd.path(); }
+
+    void cd(String path) throws FsException { cwd = resolveDir(path, "cd"); }          // assign only after success
+
+    List<String> ls(String path) throws FsException {
+        Node target = resolve(path);
+        if (target instanceof FileNode) return List.of(target.name);                     // ls on a file prints the file
+        List<String> names = new ArrayList<>();
+        for (Node n : ((Directory) target).children.values()) names.add(n instanceof Directory ? n.name + "/" : n.name);
+        names.sort(null);
+        return names;
+    }
+
+    List<String> ls() throws FsException { return ls("."); }
+
+    void mkdir(String path) throws FsException { mkdir(path, false); }
+
+    void mkdir(String path, boolean parents) throws FsException {
+        Split sp = split(path);
+        if (sp.parts().isEmpty()) throw new FsException(Code.EEXIST, "mkdir: '" + path + "' already exists");
+        Directory dir = sp.start();
+        for (int i = 0; i < sp.parts().size(); i++) {
+            String part = sp.parts().get(i);
+            boolean last = i == sp.parts().size() - 1;
+            if (part.equals(".")) continue;
+            if (part.equals("..")) { if (dir.parent != null) dir = dir.parent; continue; }
+            Node next = dir.children.get(part);
+            if (next == null) {
+                if (!last && !parents) throw new FsException(Code.ENOENT, "mkdir: no such directory '" + part + "'");
+                Directory created = new Directory(part, dir);
+                dir.children.put(part, created);
+                dir = created;
+            } else if (next instanceof Directory d) {
+                if (last && !parents) throw new FsException(Code.EEXIST, "mkdir: '" + part + "' already exists");
+                dir = d;
+            } else {
+                throw new FsException(Code.ENOTDIR, "mkdir: '" + part + "' is a file");
+            }
+        }
+    }
+
+    // ---- path resolution: the one place that understands paths
+    private record Split(Directory start, List<String> parts) {}
+
+    private Split split(String path) throws FsException {
+        if (path.isEmpty()) throw new FsException(Code.EINVAL, "empty path");
+        List<String> parts = new ArrayList<>(Arrays.asList(path.split("/")));
+        parts.removeIf(String::isEmpty);                                                 // '//' and trailing '/' vanish
+        return new Split(path.startsWith("/") ? root : cwd, parts);
+    }
+
+    private Node resolve(String path) throws FsException {
+        Split sp = split(path);
+        Node node = sp.start();
+        for (String part : sp.parts()) {
+            if (!(node instanceof Directory dir)) throw new FsException(Code.ENOTDIR, "'" + part + "': parent is a file");
+            if (part.equals(".")) continue;
+            if (part.equals("..")) { node = dir.parent != null ? dir.parent : dir; continue; }   // the root's parent is the root
+            Node next = dir.children.get(part);
+            if (next == null) throw new FsException(Code.ENOENT, "no such file or directory: '" + path + "'");
+            node = next;
+        }
+        return node;
+    }
+
+    private Directory resolveDir(String path, String cmd) throws FsException {
+        Node node = resolve(path);
+        if (!(node instanceof Directory d)) throw new FsException(Code.ENOTDIR, cmd + ": '" + path + "' is not a directory");
+        return d;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+type FileSystem struct {
+	root *Directory
+	cwd  *Directory
+}
+
+func NewFileSystem() *FileSystem {
+	root := newDir("", nil)
+	return &FileSystem{root, root}
+}
+
+func (fs *FileSystem) Pwd() string { return fs.cwd.Path() }
+
+func (fs *FileSystem) Cd(path string) error { // assign only after success
+	dir, err := fs.resolveDir(path, "cd")
+	if err != nil {
+		return err
+	}
+	fs.cwd = dir
+	return nil
+}
+
+func (fs *FileSystem) Ls(path string) ([]string, error) {
+	target, err := fs.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	if f, ok := target.(*FileNode); ok {
+		return []string{f.name}, nil // ls on a file prints the file
+	}
+	var names []string
+	for _, n := range target.(*Directory).children {
+		if _, isDir := n.(*Directory); isDir {
+			names = append(names, n.Name()+"/")
+		} else {
+			names = append(names, n.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (fs *FileSystem) Mkdir(path string, parents bool) error {
+	start, parts, err := fs.split(path)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fsErr(EEXIST, "mkdir: '%s' already exists", path)
+	}
+	dir := start
+	for i, part := range parts {
+		last := i == len(parts)-1
+		if part == "." {
+			continue
+		}
+		if part == ".." {
+			if dir.parent != nil {
+				dir = dir.parent
+			}
+			continue
+		}
+		switch next := dir.children[part].(type) {
+		case nil:
+			if !last && !parents {
+				return fsErr(ENOENT, "mkdir: no such directory '%s'", part)
+			}
+			created := newDir(part, dir)
+			dir.children[part] = created
+			dir = created
+		case *Directory:
+			if last && !parents {
+				return fsErr(EEXIST, "mkdir: '%s' already exists", part)
+			}
+			dir = next
+		default:
+			return fsErr(ENOTDIR, "mkdir: '%s' is a file", part)
+		}
+	}
+	return nil
+}
+
+// ---- path resolution: the one place that understands paths
+func (fs *FileSystem) split(path string) (*Directory, []string, error) {
+	if path == "" {
+		return nil, nil, fsErr(EINVAL, "empty path")
+	}
+	start := fs.cwd
+	if strings.HasPrefix(path, "/") {
+		start = fs.root
+	}
+	var parts []string
+	for _, p := range strings.Split(path, "/") {
+		if p != "" { // '//' and trailing '/' vanish
+			parts = append(parts, p)
+		}
+	}
+	return start, parts, nil
+}
+
+func (fs *FileSystem) resolve(path string) (Node, error) {
+	start, parts, err := fs.split(path)
+	if err != nil {
+		return nil, err
+	}
+	var node Node = start
+	for _, part := range parts {
+		dir, ok := node.(*Directory)
+		if !ok {
+			return nil, fsErr(ENOTDIR, "'%s': parent is a file", part)
+		}
+		if part == "." {
+			continue
+		}
+		if part == ".." {
+			if dir.parent != nil { // the root's parent is the root
+				node = dir.parent
+			}
+			continue
+		}
+		next, found := dir.children[part]
+		if !found {
+			return nil, fsErr(ENOENT, "no such file or directory: '%s'", path)
+		}
+		node = next
+	}
+	return node, nil
+}
+
+func (fs *FileSystem) resolveDir(path, cmd string) (*Directory, error) {
+	node, err := fs.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := node.(*Directory)
+	if !ok {
+		return nil, fsErr(ENOTDIR, "%s: '%s' is not a directory", cmd, path)
+	}
+	return d, nil
+}
+```
+:::
+
+:::rust
+```rust
+struct FileSystem { tree: Tree, root: NodeId, cwd: NodeId }
+
+impl FileSystem {
+    fn new() -> Self { FileSystem { tree: Tree::new(), root: 0, cwd: 0 } }
+
+    fn pwd(&self) -> String { self.tree.path(self.cwd) }
+
+    fn cd(&mut self, path: &str) -> Result<(), FsError> { self.cwd = self.resolve_dir(path, "cd")?; Ok(()) }   // assign only after success
+
+    fn ls(&self, path: &str) -> Result<Vec<String>, FsError> {
+        let target = self.resolve(path)?;
+        let mut names: Vec<String> = match &self.tree.nodes[target].kind {
+            Kind::File { .. } => return Ok(vec![self.tree.nodes[target].name.clone()]),     // ls on a file prints the file
+            Kind::Dir { children } => children.values().map(|&id| {
+                let n = &self.tree.nodes[id];
+                if matches!(n.kind, Kind::Dir { .. }) { format!("{}/", n.name) } else { n.name.clone() }
+            }).collect(),
+        };
+        names.sort();
+        Ok(names)
+    }
+
+    fn mkdir(&mut self, path: &str, parents: bool) -> Result<(), FsError> {
+        let (start, parts) = self.split(path)?;
+        if parts.is_empty() { return Err(err(Code::Eexist, format!("mkdir: '{path}' already exists"))); }
+        let mut dir = start;
+        for (i, part) in parts.iter().enumerate() {
+            let last = i == parts.len() - 1;
+            if part == "." { continue; }
+            if part == ".." { dir = self.tree.nodes[dir].parent.unwrap_or(dir); continue; }
+            match self.tree.child(dir, part) {
+                None => {
+                    if !last && !parents { return Err(err(Code::Enoent, format!("mkdir: no such directory '{part}'"))); }
+                    dir = self.tree.add_dir(dir, part);
+                }
+                Some(next) if matches!(self.tree.nodes[next].kind, Kind::Dir { .. }) => {
+                    if last && !parents { return Err(err(Code::Eexist, format!("mkdir: '{part}' already exists"))); }
+                    dir = next;
+                }
+                Some(_) => return Err(err(Code::Enotdir, format!("mkdir: '{part}' is a file"))),
+            }
+        }
+        Ok(())
+    }
+
+    // ---- path resolution: the one place that understands paths
+    fn split(&self, path: &str) -> Result<(NodeId, Vec<String>), FsError> {
+        if path.is_empty() { return Err(err(Code::Einval, "empty path".into())); }
+        let start = if path.starts_with('/') { self.root } else { self.cwd };
+        Ok((start, path.split('/').filter(|p| !p.is_empty()).map(String::from).collect()))   // '//' and trailing '/' vanish
+    }
+
+    fn resolve(&self, path: &str) -> Result<NodeId, FsError> {
+        let (start, parts) = self.split(path)?;
+        let mut node = start;
+        for part in &parts {
+            if matches!(self.tree.nodes[node].kind, Kind::File { .. }) { return Err(err(Code::Enotdir, format!("'{part}': parent is a file"))); }
+            if part == "." { continue; }
+            if part == ".." { node = self.tree.nodes[node].parent.unwrap_or(node); continue; }   // the root's parent is the root
+            node = self.tree.child(node, part).ok_or_else(|| err(Code::Enoent, format!("no such file or directory: '{path}'")))?;
+        }
+        Ok(node)
+    }
+
+    fn resolve_dir(&self, path: &str, cmd: &str) -> Result<NodeId, FsError> {
+        let node = self.resolve(path)?;
+        match self.tree.nodes[node].kind {
+            Kind::Dir { .. } => Ok(node),
+            Kind::File { .. } => Err(err(Code::Enotdir, format!("{cmd}: '{path}' is not a directory"))),
+        }
+    }
+}
+```
+:::
 
 ### What I ran
 
+:::nodejs
 ```ts
 const fs = new FileSystem();
 fs.mkdir('/a'); fs.mkdir('a/b'); fs.mkdir('/a/b/c');
@@ -2482,6 +3561,77 @@ fs.mkdir('/a');                                 // FsError EEXIST
 fs.mkdir('/a', { parents: true });              // fine, -p is idempotent
 fs.cd('/nope');                                 // FsError ENOENT, and the cwd did not change
 ```
+:::
+
+:::java
+```java
+class Usage {
+    static void run() throws FsException {
+        FileSystem fs = new FileSystem();
+        fs.mkdir("/a"); fs.mkdir("a/b"); fs.mkdir("/a/b/c");
+        fs.cd("/a/b");            fs.pwd();            // "/a/b"
+        fs.ls();                                         // ["c/"]
+        fs.cd("..");              fs.pwd();            // "/a"
+        fs.cd("../..");           fs.pwd();            // "/"      (.. at the root stays at the root)
+        fs.cd("a/./b/../b//c");   fs.pwd();            // "/a/b/c" (., .. and // are normalized)
+        fs.cd("/");
+        fs.mkdir("x/y/z", true);                         // creates x, x/y and x/y/z
+        // fs.mkdir("/p/q");                             // FsException ENOENT: /p does not exist
+        // fs.mkdir("/a");                               // FsException EEXIST
+        fs.mkdir("/a", true);                            // fine, -p is idempotent
+        // fs.cd("/nope");                               // FsException ENOENT, and the cwd did not change
+    }
+}
+```
+:::
+
+:::go
+```go
+func usage() error {
+	fs := NewFileSystem()
+	fs.Mkdir("/a", false)
+	fs.Mkdir("a/b", false)
+	fs.Mkdir("/a/b/c", false)
+	fs.Cd("/a/b")
+	fs.Pwd() // "/a/b"
+	fs.Ls(".") // ["c/"]
+	fs.Cd("..")
+	fs.Pwd() // "/a"
+	fs.Cd("../..")
+	fs.Pwd() // "/"      (.. at the root stays at the root)
+	fs.Cd("a/./b/../b//c")
+	fs.Pwd() // "/a/b/c" (., .. and // are normalized)
+	fs.Cd("/")
+	fs.Mkdir("x/y/z", true) // creates x, x/y and x/y/z
+	// fs.Mkdir("/p/q", false)  // FsError ENOENT: /p does not exist
+	// fs.Mkdir("/a", false)    // FsError EEXIST
+	fs.Mkdir("/a", true) // fine, -p is idempotent
+	// fs.Cd("/nope")           // FsError ENOENT, and the cwd did not change
+	return nil
+}
+```
+:::
+
+:::rust
+```rust
+fn usage() -> Result<(), FsError> {
+    let mut fs = FileSystem::new();
+    fs.mkdir("/a", false)?; fs.mkdir("a/b", false)?; fs.mkdir("/a/b/c", false)?;
+    fs.cd("/a/b")?;           fs.pwd();            // "/a/b"
+    fs.ls(".")?;                                     // ["c/"]
+    fs.cd("..")?;             fs.pwd();            // "/a"
+    fs.cd("../..")?;          fs.pwd();            // "/"      (.. at the root stays at the root)
+    fs.cd("a/./b/../b//c")?;  fs.pwd();            // "/a/b/c" (., .. and // are normalized)
+    fs.cd("/")?;
+    fs.mkdir("x/y/z", true)?;                        // creates x, x/y and x/y/z
+    // fs.mkdir("/p/q", false)                       // Err ENOENT: /p does not exist
+    // fs.mkdir("/a", false)                         // Err EEXIST
+    fs.mkdir("/a", true)?;                           // fine, -p is idempotent
+    // fs.cd("/nope")                                // Err ENOENT, and the cwd did not change
+    Ok(())
+}
+```
+:::
 
 Also checked: `cd` into a file gives `ENOTDIR`, `mkdir -p` through a file gives `ENOTDIR`, an empty path gives `EINVAL`, a failed `cd` leaves `pwd` unchanged, and a 5,000-level deep path works because resolution is iterative (a recursive resolver would risk a stack overflow).
 
