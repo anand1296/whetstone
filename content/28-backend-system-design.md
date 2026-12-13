@@ -2192,3 +2192,4013 @@ A typical client wrapper applies, from outermost to innermost: a fallback, a cir
 - [Google SRE book: Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/)
 
 From a shared System Design questions cheat sheet and a Backend handbook (the resilience pages). I ran the code on Node 22 with fake clocks and fake dependencies: the breaker went closed to open after the configured number of consecutive failures, rejected calls without invoking the dependency while open, moved to half-open after the cool-down, closed after a successful probe and reopened after a failed one, allowing at most the configured number of concurrent probes; the retry helper retried only retryable errors, stopped at the attempt limit and its backoff values stayed below the exponential ceiling and the cap; the bulkhead never exceeded its concurrency limit over 3,000 random task mixes, rejected when the queue was full and ran every admitted task exactly once; and a simulated dependency outage showed the breaker cutting the calls reaching a failing service from thousands to a handful. `fetchWithTimeout` was checked against a local server that never answered. I did not run `opossum`, Resilience4j or a service mesh.
+
+## Design Airbnb search: geo candidates, live availability and ranking under 300 ms without scanning every calendar
+<!--
+id: design-airbnb-search
+level: lead
+tags: system design, search, geo index, availability, bitset, ranking, elasticsearch, caching, marketplace
+minutes: 35
+-->
+
+> [!PROMPT]
+> A guest searches "Lisbon, 3 nights, 4 guests" and expects results in under 300 ms across millions of listings, each with a live availability calendar. How do you combine geo search, date availability and ranking without checking every calendar on every query? Walk through the data model, the query path, how availability stays fresh, and what you would measure.
+
+> [!HINT]
+> - Which filter removes the most listings first, and which one is cheapest to evaluate?
+> - Can the availability of one listing for one night be a single bit? What does a date range check cost then?
+> - Which parts of the result may be slightly stale, and which must be exact before money moves?
+
+> [!TLDR]
+> Search is a funnel. First a geo index narrows millions of listings to thousands (a map viewport or a city boundary turned into cells such as geohash, S2 or H3, or a geo query in a search engine). Then cheap filters (guests, room type, price band) shrink it again. Availability is checked next, from a compact per-listing bitmap (one bit per night) that sits in memory next to the index, so a three-night check is a few bit operations instead of a database query. Only the surviving few hundred candidates are ranked (a learned or hand-tuned score from quality, price, reviews and personalisation) and the top page is returned. The availability in search is allowed to be a little stale because the booking flow re-checks it with a transaction before taking payment, so you can update the index asynchronously from booking events. Measure p99 latency per stage, the fraction of results that fail the final check ("ghost availability"), and cache hit rate.
+
+### Clarify first
+
+- **Scale:** how many listings (millions), searches per second (thousands to tens of thousands), bookings per second (far fewer, tens to hundreds). Reads dominate by orders of magnitude, so the design optimises reads and accepts more work on writes.
+- **Freshness:** how stale may availability be? A few seconds is fine if checkout re-validates; zero staleness is impossible at this scale and not needed.
+- **Dates are optional:** "flexible dates" and "anywhere" searches skip the availability stage and rank by geo and quality only.
+- **What the result page needs:** price for these exact dates (nightly price, cleaning fee, taxes), photos, rating, a map pin. Price depends on dates, so it is computed (or looked up) per candidate, not stored on the listing document alone.
+
+### The funnel
+
+```text
+query (Lisbon, 3 nights, 4 guests)
+  │
+  ▼
+1. Geo: city polygon / map viewport → set of cells     ~ millions → ~20k listings
+  │
+  ▼
+2. Static filters: guests >= 4, room type, amenities    ~ 20k → ~8k      (inverted index / doc values)
+  │
+  ▼
+3. Availability: bitmap check for the 3 nights          ~ 8k → ~1.5k     (in memory, a few ns each)
+  │
+  ▼
+4. Ranking: score, personalisation, diversity           ~ 1.5k → top 20-50
+  │
+  ▼
+5. Hydrate: price for the dates, photos, rating         (cache + price service, only for the page shown)
+```
+
+Each stage is chosen so that the cheapest, most selective filters come first and the expensive work (ranking models, price lookups) only ever sees a small set.
+
+### Data model
+
+- **Listing document** in a search engine (Elasticsearch, OpenSearch or a purpose-built index): location (geo point), capacity, room type, amenities, static quality score, review aggregates. Sharded by geography so that a city query touches a few shards, not all of them.
+- **Availability bitmap** per listing: one bit per night for the next 12 to 24 months (365 bits is under 50 bytes; ten million listings fit in about half a gigabyte). Bit set means the night is booked or blocked. It lives in memory on the search nodes (or as a doc-values field in the engine) and is updated by a stream of booking and calendar events.
+- **Source of truth** is the booking database (see the booking flow question). The bitmap is a derived, rebuildable projection of it.
+
+### The core of the query path
+
+A small, runnable model: a grid of geo cells, one availability bitmap per listing, and a top-k selection over the survivors.
+
+:::nodejs
+```ts
+interface Listing {
+  id: number;
+  lat: number;
+  lng: number;
+  maxGuests: number;
+  score: number; // precomputed quality score, higher is better
+}
+
+const CELL_DEGREES = 0.05; // about 5 km; production systems use geohash, S2 or H3 cells
+const cellOf = (v: number): number => Math.floor(v / CELL_DEGREES);
+
+/** One bit per night: bit set = booked or blocked. Night 0 is `originDay`. */
+class AvailabilityIndex {
+  private readonly bits = new Map<number, Uint32Array>();
+  constructor(private readonly horizon = 365) {}
+
+  private row(listingId: number): Uint32Array {
+    let row = this.bits.get(listingId);
+    if (!row) this.bits.set(listingId, (row = new Uint32Array(Math.ceil(this.horizon / 32))));
+    return row;
+  }
+
+  block(listingId: number, startNight: number, nights: number): void {
+    const row = this.row(listingId);
+    for (let n = startNight; n < startNight + nights && n < this.horizon; n++) row[n >> 5]! |= 1 << (n & 31);
+  }
+
+  isFree(listingId: number, startNight: number, nights: number): boolean {
+    if (startNight < 0 || startNight + nights > this.horizon) return false; // outside the window we hold: treat as unknown, so not bookable
+    const row = this.bits.get(listingId);
+    if (!row) return true; // never blocked
+    for (let n = startNight; n < startNight + nights; n++) if ((row[n >> 5]! >>> (n & 31)) & 1) return false;
+    return true;
+  }
+}
+
+class ListingSearch {
+  private readonly byCell = new Map<string, Listing[]>();
+  constructor(listings: Listing[], private readonly availability: AvailabilityIndex) {
+    for (const l of listings) {
+      const key = `${cellOf(l.lat)}:${cellOf(l.lng)}`;
+      (this.byCell.get(key) ?? this.byCell.set(key, []).get(key)!).push(l);
+    }
+  }
+
+  /** The 3x3 block of cells around the point, filtered by capacity and dates, best score first. */
+  search(lat: number, lng: number, startNight: number, nights: number, guests: number, limit: number): Listing[] {
+    const cx = cellOf(lat);
+    const cy = cellOf(lng);
+    const found: Listing[] = [];
+    for (let x = cx - 1; x <= cx + 1; x++) {
+      for (let y = cy - 1; y <= cy + 1; y++) {
+        for (const l of this.byCell.get(`${x}:${y}`) ?? []) {
+          if (l.maxGuests >= guests && this.availability.isFree(l.id, startNight, nights)) found.push(l);
+        }
+      }
+    }
+    found.sort((a, b) => b.score - a.score || a.id - b.id); // production: a bounded heap of size `limit`
+    return found.slice(0, limit);
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+
+record Listing(int id, double lat, double lng, int maxGuests, double score) {}
+
+final class AvailabilityIndex {
+    private final Map<Integer, long[]> bits = new HashMap<>();
+    private final int horizon;
+
+    AvailabilityIndex(int horizon) { this.horizon = horizon; }
+
+    /** One bit per night: bit set = booked or blocked. */
+    void block(int listingId, int startNight, int nights) {
+        long[] row = bits.computeIfAbsent(listingId, id -> new long[(horizon + 63) / 64]);
+        for (int n = startNight; n < startNight + nights && n < horizon; n++) row[n >> 6] |= 1L << (n & 63);
+    }
+
+    boolean isFree(int listingId, int startNight, int nights) {
+        if (startNight < 0 || startNight + nights > horizon) return false; // outside the window we hold: not bookable
+        long[] row = bits.get(listingId);
+        if (row == null) return true; // never blocked
+        for (int n = startNight; n < startNight + nights; n++) if ((row[n >> 6] >>> (n & 63) & 1L) != 0) return false;
+        return true;
+    }
+}
+
+final class ListingSearch {
+    private static final double CELL_DEGREES = 0.05;
+    private final Map<Long, List<Listing>> byCell = new HashMap<>();
+    private final AvailabilityIndex availability;
+
+    ListingSearch(List<Listing> listings, AvailabilityIndex availability) {
+        this.availability = availability;
+        for (Listing l : listings) byCell.computeIfAbsent(key(cellOf(l.lat()), cellOf(l.lng())), k -> new ArrayList<>()).add(l);
+    }
+
+    static int cellOf(double v) { return (int) Math.floor(v / CELL_DEGREES); }
+    private static long key(int x, int y) { return ((long) x << 32) ^ (y & 0xffffffffL); }
+
+    /** The 3x3 block of cells around the point, filtered by capacity and dates, best score first. */
+    List<Listing> search(double lat, double lng, int startNight, int nights, int guests, int limit) {
+        int cx = cellOf(lat), cy = cellOf(lng);
+        List<Listing> found = new ArrayList<>();
+        for (int x = cx - 1; x <= cx + 1; x++)
+            for (int y = cy - 1; y <= cy + 1; y++)
+                for (Listing l : byCell.getOrDefault(key(x, y), List.of()))
+                    if (l.maxGuests() >= guests && availability.isFree(l.id(), startNight, nights)) found.add(l);
+        found.sort(Comparator.comparingDouble(Listing::score).reversed().thenComparingInt(Listing::id)); // production: bounded heap of size limit
+        return found.subList(0, Math.min(limit, found.size()));
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"math"
+	"sort"
+)
+
+type Listing struct {
+	ID        int
+	Lat, Lng  float64
+	MaxGuests int
+	Score     float64 // precomputed quality score, higher is better
+}
+
+const cellDegrees = 0.05 // about 5 km; production systems use geohash, S2 or H3 cells
+
+func cellOf(v float64) int { return int(math.Floor(v / cellDegrees)) }
+
+// AvailabilityIndex keeps one bit per night: bit set = booked or blocked.
+type AvailabilityIndex struct {
+	horizon int
+	bits    map[int][]uint64
+}
+
+func NewAvailabilityIndex(horizon int) *AvailabilityIndex {
+	return &AvailabilityIndex{horizon: horizon, bits: map[int][]uint64{}}
+}
+
+func (a *AvailabilityIndex) Block(listingID, startNight, nights int) {
+	row, ok := a.bits[listingID]
+	if !ok {
+		row = make([]uint64, (a.horizon+63)/64)
+		a.bits[listingID] = row
+	}
+	for n := startNight; n < startNight+nights && n < a.horizon; n++ {
+		row[n>>6] |= 1 << (n & 63)
+	}
+}
+
+func (a *AvailabilityIndex) IsFree(listingID, startNight, nights int) bool {
+	if startNight < 0 || startNight+nights > a.horizon {
+		return false // outside the window we hold: not bookable
+	}
+	row, ok := a.bits[listingID]
+	if !ok {
+		return true // never blocked
+	}
+	for n := startNight; n < startNight+nights; n++ {
+		if row[n>>6]>>(n&63)&1 == 1 {
+			return false
+		}
+	}
+	return true
+}
+
+type cellKey struct{ x, y int }
+
+type ListingSearch struct {
+	byCell       map[cellKey][]Listing
+	availability *AvailabilityIndex
+}
+
+func NewListingSearch(listings []Listing, availability *AvailabilityIndex) *ListingSearch {
+	s := &ListingSearch{byCell: map[cellKey][]Listing{}, availability: availability}
+	for _, l := range listings {
+		k := cellKey{cellOf(l.Lat), cellOf(l.Lng)}
+		s.byCell[k] = append(s.byCell[k], l)
+	}
+	return s
+}
+
+// Search looks at the 3x3 block of cells around the point, filters by capacity and dates, best score first.
+func (s *ListingSearch) Search(lat, lng float64, startNight, nights, guests, limit int) []Listing {
+	cx, cy := cellOf(lat), cellOf(lng)
+	var found []Listing
+	for x := cx - 1; x <= cx+1; x++ {
+		for y := cy - 1; y <= cy+1; y++ {
+			for _, l := range s.byCell[cellKey{x, y}] {
+				if l.MaxGuests >= guests && s.availability.IsFree(l.ID, startNight, nights) {
+					found = append(found, l)
+				}
+			}
+		}
+	}
+	sort.Slice(found, func(i, j int) bool { // production: a bounded heap of size limit
+		if found[i].Score != found[j].Score {
+			return found[i].Score > found[j].Score
+		}
+		return found[i].ID < found[j].ID
+	})
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	return found
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+struct Listing {
+    id: u32,
+    lat: f64,
+    lng: f64,
+    max_guests: u32,
+    score: f64, // precomputed quality score, higher is better
+}
+
+const CELL_DEGREES: f64 = 0.05; // about 5 km; production systems use geohash, S2 or H3 cells
+
+fn cell_of(v: f64) -> i32 {
+    (v / CELL_DEGREES).floor() as i32
+}
+
+/// One bit per night: bit set = booked or blocked.
+struct AvailabilityIndex {
+    horizon: usize,
+    bits: HashMap<u32, Vec<u64>>,
+}
+
+impl AvailabilityIndex {
+    fn new(horizon: usize) -> Self {
+        Self { horizon, bits: HashMap::new() }
+    }
+
+    fn block(&mut self, listing_id: u32, start_night: usize, nights: usize) {
+        let words = (self.horizon + 63) / 64;
+        let row = self.bits.entry(listing_id).or_insert_with(|| vec![0; words]);
+        for n in start_night..(start_night + nights).min(self.horizon) {
+            row[n >> 6] |= 1 << (n & 63);
+        }
+    }
+
+    fn is_free(&self, listing_id: u32, start_night: usize, nights: usize) -> bool {
+        if start_night + nights > self.horizon {
+            return false; // outside the window we hold: not bookable
+        }
+        match self.bits.get(&listing_id) {
+            None => true, // never blocked
+            Some(row) => (start_night..start_night + nights).all(|n| (row[n >> 6] >> (n & 63)) & 1 == 0),
+        }
+    }
+}
+
+struct ListingSearch<'a> {
+    by_cell: HashMap<(i32, i32), Vec<Listing>>,
+    availability: &'a AvailabilityIndex,
+}
+
+impl<'a> ListingSearch<'a> {
+    fn new(listings: &[Listing], availability: &'a AvailabilityIndex) -> Self {
+        let mut by_cell: HashMap<(i32, i32), Vec<Listing>> = HashMap::new();
+        for l in listings {
+            by_cell.entry((cell_of(l.lat), cell_of(l.lng))).or_default().push(l.clone());
+        }
+        Self { by_cell, availability }
+    }
+
+    /// The 3x3 block of cells around the point, filtered by capacity and dates, best score first.
+    fn search(&self, lat: f64, lng: f64, start_night: usize, nights: usize, guests: u32, limit: usize) -> Vec<&Listing> {
+        let (cx, cy) = (cell_of(lat), cell_of(lng));
+        let mut found: Vec<&Listing> = Vec::new();
+        for x in cx - 1..=cx + 1 {
+            for y in cy - 1..=cy + 1 {
+                if let Some(list) = self.by_cell.get(&(x, y)) {
+                    found.extend(list.iter().filter(|l| l.max_guests >= guests && self.availability.is_free(l.id, start_night, nights)));
+                }
+            }
+        }
+        // production: a bounded heap of size `limit`
+        found.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id)));
+        found.truncate(limit);
+        found
+    }
+}
+```
+:::
+
+Order of the filters matters: the capacity check is a field comparison and the bitmap check touches a small array, so both run before any ranking. In production the geo stage is the engine's geo query, the static filters are an inverted index, and ranking is a model scored on the survivors only.
+
+### Keeping availability fresh without scanning calendars
+
+- **Event stream, not polling:** every booking, cancellation, host block and calendar sync emits an event (through a log such as Kafka). Search nodes consume it and flip bits; the update touches one row.
+- **Staleness is bounded and harmless:** a result may show a listing that was just booked. The booking flow re-checks inside a transaction, so the worst case is a "no longer available" message. Track the rate of those failures; if it grows, tighten the event pipeline.
+- **Rebuild path:** a bitmap can always be recomputed from bookings, so a node that restarts loads a snapshot and replays the stream from its last offset.
+
+### Ranking
+
+Ranking is a separate service called with a few hundred candidates and a feature vector (price for these dates, review score, distance to the map centre, host quality, the guest's history). Keep it off the critical path of the cheap stages and give it its own latency budget, for example 50 ms. Always have a fallback (the static score) if the model service is slow, and add diversity rules so the first page is not fifty near-identical flats.
+
+### Latency budget
+
+| Stage | Target (p99) |
+|---|---|
+| Edge, auth, request parsing | 20 ms |
+| Geo and static filters (engine, sharded) | 60 ms |
+| Availability bitmap check on survivors | 10 ms |
+| Ranking model | 50 ms |
+| Price lookup and hydration for one page | 60 ms |
+| Merge, serialise, network | 40 ms |
+
+A scatter-gather over shards is as slow as its slowest shard, so use per-shard timeouts and return a partial but well-ranked page rather than waiting for stragglers. Cache whole result pages for popular (city, dates, guests) combinations for a short time, and cache the geo-and-filter stage separately because it does not depend on dates.
+
+### Trade-offs and alternatives
+
+- **Availability inside the search engine vs a separate store:** in-engine is simplest and fastest to filter but makes every calendar change a document update; a side bitmap keeps updates cheap. The usual answer is a side structure (or doc values) updated from the stream.
+- **Cells vs R-trees/quadtrees:** fixed cells are trivial to shard and cache; hierarchical cells (S2, H3) handle density differences between a city centre and the countryside.
+- **Exactness:** the funnel is exact on geo and capacity, eventually consistent on availability and price. Be explicit about which stage guarantees what.
+
+### Follow-ups
+
+- **"Flexible dates (a weekend any time next month)?"** Precompute, per listing, the longest free run per week, or test several date windows with the same bitmap using shifts and masks.
+- **"A map search while the user pans?"** The viewport is converted to cells; reuse cached candidate sets per cell and only recompute availability.
+- **"How do you shard?"** By geography so that one city is a few shards. Very hot regions are split further and replicated for reads.
+- **"How do you roll out a new ranking model safely?"** Shadow-score, then A/B test with guardrail metrics (booking conversion, latency, "no longer available" rate).
+
+### References
+
+- Elasticsearch and OpenSearch documentation: geo queries and doc values.
+- S2 Geometry and H3 (Uber) documentation: hierarchical spatial cells.
+- Airbnb Engineering blog: posts on search ranking and the evolution of its search architecture.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The cell sizes, latency budget and stage selectivities are illustrative, not Airbnb's real numbers. The bitmap and search code was run in all four languages against a brute-force check that uses a plain set of booked nights: 600 random searches over 4,000 listings returned identical results.
+
+## Design the booking flow so two guests can never book overlapping dates, even when both click Reserve in the same second
+<!--
+id: design-booking-no-double-booking
+level: lead
+tags: system design, booking, concurrency, double booking, exclusion constraint, idempotency, postgres, locking, marketplace
+minutes: 30
+-->
+
+> [!PROMPT]
+> Two guests click "Reserve" for the same listing and overlapping dates in the same second. Design the booking flow so the listing can never be double booked, without locking the entire calendar. Cover the data model, what the database enforces, how you handle the payment step, retries, and what the losing guest sees.
+
+> [!HINT]
+> - Where exactly is the race: between the availability check and the insert, or somewhere else?
+> - Can the database itself refuse an overlapping row, so that no application code has to get it right?
+> - The payment takes seconds. Do you hold anything while it runs?
+
+> [!TLDR]
+> The bug is check-then-act: both requests read "free" and both insert. Never rely on the read. Make the write itself the arbiter, in one atomic step per listing. In PostgreSQL that is an exclusion constraint on (listing, date range) that rejects any overlapping row, so exactly one insert wins and the other fails with a constraint error you turn into "these dates were just booked". Lock granularity is one listing's date range, never the whole calendar: different listings never contend, and non-overlapping ranges of the same listing do not conflict. Because payment is slow, do not hold a database lock across it: insert a short-lived hold (status `held` with an expiry) first, take payment, then confirm the hold, and let an expiry job release abandoned holds. Make every step idempotent with a client-supplied key so retries and double clicks create one booking.
+
+### Where the race is
+
+```text
+Request A                       Request B
+read overlapping bookings  →    read overlapping bookings    both see none
+(none, so it is free)           (none, so it is free)
+insert booking             →    insert booking               both succeed: double booking
+```
+
+Any design that reads availability in application code and then writes in a separate step has this window, however small. Caches make it worse (a cached "free" is stale by definition), and more servers or threads make it more likely. The fix is not "check twice"; it is to make the check and the write one atomic operation that the database decides.
+
+### Let the database enforce it
+
+PostgreSQL can reject overlapping ranges for the same listing directly:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE bookings (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  listing_id  bigint      NOT NULL,
+  stay        daterange   NOT NULL,                 -- [check_in, check_out): the checkout day is free for the next guest
+  guest_id    bigint      NOT NULL,
+  status      text        NOT NULL CHECK (status IN ('held', 'confirmed', 'cancelled', 'expired')),
+  hold_until  timestamptz,
+  request_key text        NOT NULL UNIQUE,          -- idempotency key from the client
+  EXCLUDE USING gist (listing_id WITH =, stay WITH &&) WHERE (status IN ('held', 'confirmed'))
+);
+
+-- Reserve: one statement, atomic. A second overlapping insert fails with SQLSTATE 23P01 (exclusion_violation).
+INSERT INTO bookings (listing_id, stay, guest_id, status, hold_until, request_key)
+VALUES ($1, daterange($2, $3, '[)'), $4, 'held', now() + interval '10 minutes', $5)
+ON CONFLICT (request_key) DO NOTHING;
+```
+
+The constraint is backed by a GiST index, so it checks only rows of the same listing that overlap the new range. Rows with other statuses (cancelled, expired) are excluded by the `WHERE` clause, so cancelling frees the dates. Half-open ranges (`[)`) make back-to-back stays legal.
+
+If the database cannot do this (a key-value store, for example), model the calendar as one row per listing per night with a unique key on (listing, night) and insert all nights of the stay in one transaction: a conflict on any night aborts the whole booking. The idea is the same: a uniqueness rule that the storage engine enforces.
+
+### The same idea in application code
+
+The runnable model below shows the bug and the fix without a database. `NaiveCalendar` reads, waits (the database round trip) and writes. `Calendar` makes the check and the insert one critical section **per listing**, which is what the constraint gives you for free.
+
+:::nodejs
+```ts
+interface Booking {
+  listingId: number;
+  start: number; // night index, inclusive
+  end: number; // night index, exclusive
+  guest: string;
+}
+
+const overlaps = (a: Booking, b: Booking): boolean => a.start < b.end && b.start < a.end;
+const roundTrip = (): Promise<void> => new Promise((resolve) => setImmediate(resolve)); // stands in for a network call
+
+/** The bug: the check and the write are separate steps, so two requests can both pass the check. */
+class NaiveCalendar {
+  readonly bookings: Booking[] = [];
+  async reserve(b: Booking): Promise<boolean> {
+    const taken = this.bookings.some((x) => x.listingId === b.listingId && overlaps(x, b));
+    await roundTrip();
+    if (taken) return false;
+    this.bookings.push(b);
+    return true;
+  }
+}
+
+/** The fix: check and insert happen inside one critical section per listing. Other listings never wait. */
+class Calendar {
+  private readonly byListing = new Map<number, Booking[]>();
+  private readonly tails = new Map<number, Promise<unknown>>();
+
+  reserve(b: Booking): Promise<boolean> {
+    const previous = this.tails.get(b.listingId) ?? Promise.resolve();
+    const result = previous.then(async () => {
+      const list = this.byListing.get(b.listingId) ?? [];
+      if (list.some((x) => overlaps(x, b))) return false;
+      await roundTrip(); // the insert itself; nobody else can slip in because they are queued behind us
+      list.push(b);
+      this.byListing.set(b.listingId, list);
+      return true;
+    });
+    this.tails.set(b.listingId, result.catch(() => undefined));
+    return result;
+  }
+
+  all(): Booking[] {
+    return [...this.byListing.values()].flat();
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+record Booking(int listingId, int start, int end, String guest) { // nights [start, end)
+    boolean overlaps(Booking o) { return start < o.end && o.start < end; }
+}
+
+final class Pause {
+    static void roundTrip() { try { Thread.sleep(1); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } } // stands in for a network call
+}
+
+/** The bug: the check and the write are separate steps, so two requests can both pass the check. */
+final class NaiveCalendar {
+    final List<Booking> bookings = new CopyOnWriteArrayList<>();
+
+    boolean reserve(Booking b) {
+        boolean taken = bookings.stream().anyMatch(x -> x.listingId() == b.listingId() && x.overlaps(b));
+        Pause.roundTrip();
+        if (taken) return false;
+        bookings.add(b);
+        return true;
+    }
+}
+
+/** The fix: check and insert are one atomic step per listing. compute() runs the function atomically for one key. */
+final class Calendar {
+    private final ConcurrentHashMap<Integer, List<Booking>> byListing = new ConcurrentHashMap<>();
+
+    boolean reserve(Booking b) {
+        boolean[] accepted = {false};
+        byListing.compute(b.listingId(), (id, list) -> {
+            List<Booking> next = list == null ? new ArrayList<>() : list;
+            if (next.stream().noneMatch(b::overlaps)) {
+                Pause.roundTrip(); // the insert itself; other writers of this listing wait, other listings do not
+                next.add(b);
+                accepted[0] = true;
+            }
+            return next;
+        });
+        return accepted[0];
+    }
+
+    List<Booking> all() { return byListing.values().stream().flatMap(List::stream).toList(); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"sync"
+	"time"
+)
+
+type Booking struct {
+	ListingID  int
+	Start, End int // nights [Start, End)
+	Guest      string
+}
+
+func (b Booking) Overlaps(o Booking) bool { return b.Start < o.End && o.Start < b.End }
+
+func roundTrip() { time.Sleep(time.Millisecond) } // stands in for a network call
+
+// NaiveCalendar is the bug: the check and the write are separate steps, so two requests can both pass the check.
+// (The mutex only protects the slice's memory, not the business rule.)
+type NaiveCalendar struct {
+	mu       sync.Mutex
+	Bookings []Booking
+}
+
+func (c *NaiveCalendar) Reserve(b Booking) bool {
+	c.mu.Lock()
+	taken := false
+	for _, x := range c.Bookings {
+		if x.ListingID == b.ListingID && x.Overlaps(b) {
+			taken = true
+		}
+	}
+	c.mu.Unlock()
+	roundTrip()
+	if taken {
+		return false
+	}
+	c.mu.Lock()
+	c.Bookings = append(c.Bookings, b)
+	c.mu.Unlock()
+	return true
+}
+
+type listingCalendar struct {
+	mu       sync.Mutex
+	bookings []Booking
+}
+
+// Calendar is the fix: check and insert are one critical section per listing. Other listings never wait.
+type Calendar struct {
+	mu       sync.Mutex
+	listings map[int]*listingCalendar
+}
+
+func NewCalendar() *Calendar { return &Calendar{listings: map[int]*listingCalendar{}} }
+
+func (c *Calendar) forListing(id int) *listingCalendar {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, ok := c.listings[id]
+	if !ok {
+		l = &listingCalendar{}
+		c.listings[id] = l
+	}
+	return l
+}
+
+func (c *Calendar) Reserve(b Booking) bool {
+	l := c.forListing(b.ListingID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, x := range l.bookings {
+		if x.Overlaps(b) {
+			return false
+		}
+	}
+	roundTrip() // the insert itself; other writers of this listing wait on the mutex
+	l.bookings = append(l.bookings, b)
+	return true
+}
+
+func (c *Calendar) All() []Booking {
+	var out []Booking
+	for _, l := range c.listings {
+		out = append(out, l.bookings...)
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+struct Booking {
+    listing_id: u32,
+    start: u32, // nights [start, end)
+    end: u32,
+    #[allow(dead_code)] // kept for the audit trail; the rule only needs the dates
+    guest: String,
+}
+
+impl Booking {
+    fn overlaps(&self, o: &Booking) -> bool {
+        self.start < o.end && o.start < self.end
+    }
+}
+
+fn round_trip() {
+    thread::sleep(Duration::from_millis(1)); // stands in for a network call
+}
+
+/// The bug: the check and the write are separate steps, so two requests can both pass the check.
+/// (The mutex only protects the vector's memory, not the business rule.)
+struct NaiveCalendar {
+    bookings: Mutex<Vec<Booking>>,
+}
+
+impl NaiveCalendar {
+    fn reserve(&self, b: Booking) -> bool {
+        let taken = self.bookings.lock().unwrap().iter().any(|x| x.listing_id == b.listing_id && x.overlaps(&b));
+        round_trip();
+        if taken {
+            return false;
+        }
+        self.bookings.lock().unwrap().push(b);
+        true
+    }
+}
+
+/// The fix: check and insert happen under one lock per stripe of listings, so the rule is decided in one step.
+struct Calendar {
+    stripes: Vec<Mutex<HashMap<u32, Vec<Booking>>>>,
+}
+
+impl Calendar {
+    fn new(stripes: usize) -> Self {
+        Self { stripes: (0..stripes).map(|_| Mutex::new(HashMap::new())).collect() }
+    }
+
+    fn reserve(&self, b: Booking) -> bool {
+        let stripe = &self.stripes[b.listing_id as usize % self.stripes.len()];
+        let mut listings = stripe.lock().unwrap(); // listings that share a stripe wait for each other; the rest do not
+        let list = listings.entry(b.listing_id).or_default();
+        if list.iter().any(|x| x.overlaps(&b)) {
+            return false;
+        }
+        round_trip(); // the insert itself
+        list.push(b);
+        true
+    }
+
+    fn all(&self) -> Vec<Booking> {
+        self.stripes.iter().flat_map(|s| s.lock().unwrap().values().flatten().cloned().collect::<Vec<_>>()).collect()
+    }
+}
+```
+:::
+
+In a real service the per-listing queue is replaced by the database constraint (or a row lock with `SELECT ... FOR UPDATE` on the listing, or a distributed lock keyed by listing). The shape does not change: **one writer at a time per listing, decided by something that cannot be skipped.**
+
+### The booking flow end to end
+
+1. **Create a hold:** `INSERT` a `held` row with a 10-minute expiry and the client's idempotency key. If it fails with an exclusion violation, return "just booked, pick other dates". The hold is what reserves the dates while the guest pays.
+2. **Take payment** (authorise, not capture, where the provider supports it) outside any database transaction, with an idempotency key so a retry does not charge twice.
+3. **Confirm:** in one transaction, set status `confirmed` where status is still `held` and `hold_until` has not passed, and write an outbox event. If zero rows were updated (the hold expired), void the payment authorisation.
+4. **Expire:** a job marks holds past `hold_until` as `expired`, which frees the dates through the constraint's `WHERE` clause.
+5. **Notify** the host and guest from the outbox, after commit.
+
+### Locking and its cost
+
+| Approach | Behaviour | Problem |
+|---|---|---|
+| Lock the whole calendar table | Correct | Every booking waits for every other one |
+| Row lock on the listing (`SELECT ... FOR UPDATE`) | Correct, serialises per listing | Fine, but the check logic lives in your code and must always be used |
+| Exclusion constraint | Correct, no application code needed | PostgreSQL-specific; needs `btree_gist` |
+| Optimistic check at the application layer | Fast | Wrong: the race stays open |
+| Distributed lock (Redis) per listing | Reduces contention | Locks expire and fail over; still keep the database constraint as the last line of defence |
+
+### Edge cases
+
+- **Double click and retries:** the unique `request_key` makes the second insert a no-op that returns the first booking.
+- **Time zones and check-out day:** store dates, not timestamps, and use half-open ranges so a stay ending on the 5th does not clash with one starting on the 5th.
+- **Instant book vs request to book:** requests do not hold the dates until the host accepts; a hold is only taken for instant book (or for the host's accept window).
+- **Overbooking across channels:** a booking can arrive from another platform at the same moment; that is a separate problem solved by calendar sync, with the constraint still protecting your own table.
+- **Hot listings:** contention is per listing, and the hot case (a viral listing on one weekend) is many writers racing for one range. Only one wins; return the failure fast rather than queueing everyone.
+
+### Follow-ups
+
+- **"What if the database is sharded?"** Shard by listing id so all bookings of one listing live on one shard and the constraint still works; cross-listing operations (a multi-listing trip) are sagas.
+- **"Do you need serializable isolation?"** Not if a constraint or a row lock does the arbitration; serializable would also work but retries more and hides the rule in the isolation level.
+- **"What does the loser see?"** A fast, specific message and alternatives for similar dates, not a generic error.
+- **"How do you test it?"** A concurrency test that fires many overlapping requests at once and asserts that the accepted bookings never overlap and every rejected request overlaps an accepted one.
+
+### References
+
+- PostgreSQL documentation: exclusion constraints (`EXCLUDE USING gist`), range types and the `btree_gist` extension.
+- PostgreSQL documentation: explicit locking (`SELECT ... FOR UPDATE`) and transaction isolation.
+- Stripe API documentation: idempotent requests.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The SQL is written for PostgreSQL but I did not run it here, so treat it as a sketch to check against your version. The calendar code was run against a concurrency test in all four languages.
+
+## Design calendar sync between Airbnb and the other platforms a host lists on: detecting a conflict and deciding who is told what
+<!--
+id: design-calendar-sync
+level: lead
+tags: system design, calendar sync, icalendar, webhooks, double booking, conflict resolution, channel manager, eventual consistency
+minutes: 30
+-->
+
+> [!PROMPT]
+> Hosts list the same home on several platforms. A booking lands on another site minutes before an Airbnb guest reserves the same dates. Design calendar sync between Airbnb and the other platforms. How do you detect the conflict, who wins, and who gets told what? Include how you ingest the other platforms' calendars and how you keep your own calendar fresh for them.
+
+> [!HINT]
+> - What are the two ways to learn about another platform's bookings, and what is each one's delay?
+> - If the delay can never be zero, what do you do about the overlap window?
+> - Who is the real owner of the problem, the host or the two guests?
+
+> [!TLDR]
+> Treat other platforms as untrusted, slow sources of "blocked" date ranges. Ingest them two ways: push (webhooks or a channel manager API, seconds) where a partner supports it, and pull (an iCalendar feed polled with conditional requests every few minutes) everywhere else. Normalise every source into the same shape (listing, source, date range, status), merge ranges, and apply them to your calendar and search index the moment they arrive. Because the delay is never zero, a conflict can still happen; detect it by checking every incoming external block against your confirmed bookings, and resolve it with a clear rule (the booking that was confirmed first keeps the dates) plus a human step for the host, since only the host can cancel on the other platform. Tell the host immediately and specifically (what overlaps, which side, what to do, what it costs), tell an affected guest only once the outcome is decided, and shrink the window with prep-time buffers, instant outbound updates and shorter poll intervals.
+
+### Clarify
+
+- **Which integrations?** Two-way API partners (fast, structured) and iCalendar (`.ics`) feeds (slow, read-only, shared by a secret URL). Most hosts start with iCal.
+- **What is the source of truth?** For each platform, its own bookings. Your system never edits another platform's data except through its API; it publishes your bookings out so others can block those dates.
+- **What counts as a conflict?** A confirmed Airbnb booking and an external block that overlap by at least one night (half-open ranges: a checkout on the 5th and a check-in on the 5th do not overlap).
+
+### Architecture
+
+```text
+Other platform ──webhook──▶ ┐
+Other platform ──iCal feed──▶ poller (ETag, If-Modified-Since, backoff) ─▶ normalise ─▶ external_blocks
+                                                                             │
+                                                                             ▼
+                                              merge ranges, diff against the last snapshot per (listing, source)
+                                                                             │
+                                  ┌──────────────────────────────────────────┤
+                                  ▼                                          ▼
+              apply to listing calendar + search index        conflict check vs confirmed bookings
+                                                                             │
+                                                                   notify host (and guest if needed)
+
+Airbnb booking confirmed ──outbox──▶ publish our own iCal feed / push to partner APIs so others block the dates
+```
+
+### Ingesting an iCal feed
+
+An `.ics` file lists events. For availability you need only `DTSTART`, `DTEND` (exclusive for all-day events) and `STATUS`. The model below parses a feed into date ranges, merges overlapping and touching ranges, diffs two snapshots, and finds conflicts with confirmed bookings. Dates are day numbers (days since 1970-01-01) so there are no time zone bugs for all-day stays.
+
+:::nodejs
+```ts
+interface Range {
+  start: number; // day number, inclusive
+  end: number; // day number, exclusive
+}
+
+const dayNumber = (yyyymmdd: string): number =>
+  Date.UTC(+yyyymmdd.slice(0, 4), +yyyymmdd.slice(4, 6) - 1, +yyyymmdd.slice(6, 8)) / 86_400_000;
+
+/** Parses VEVENTs into blocked ranges. Handles folded lines, a missing DTEND (one night) and cancelled events. */
+function parseIcs(ics: string): Range[] {
+  const unfolded = ics.replace(/\r?\n[ \t]/g, ''); // RFC 5545: a line starting with space or tab continues the previous one
+  const ranges: Range[] = [];
+  for (const match of unfolded.matchAll(/BEGIN:VEVENT\r?\n([\s\S]*?)END:VEVENT/g)) {
+    const props = new Map<string, string>();
+    for (const line of match[1]!.split(/\r?\n/)) {
+      const colon = line.indexOf(':');
+      if (colon > 0) props.set(line.slice(0, colon).split(';')[0]!.toUpperCase(), line.slice(colon + 1).trim());
+    }
+    if (props.get('STATUS')?.toUpperCase() === 'CANCELLED') continue;
+    const dtstart = props.get('DTSTART');
+    if (!dtstart || !/^\d{8}/.test(dtstart)) continue;
+    const start = dayNumber(dtstart);
+    const dtend = props.get('DTEND');
+    const end = dtend && /^\d{8}/.test(dtend) ? dayNumber(dtend) : start + 1;
+    if (end > start) ranges.push({ start, end });
+  }
+  return ranges;
+}
+
+/** Sorts and merges ranges that overlap or touch, so back-to-back blocks become one. */
+function mergeRanges(ranges: Range[]): Range[] {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Range[] = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+    else merged.push({ ...r });
+  }
+  return merged;
+}
+
+/** Nights blocked now but not before (added) and before but not now (removed), as merged ranges. */
+function diffBlocks(before: Range[], after: Range[]): { added: Range[]; removed: Range[] } {
+  const nights = (rs: Range[]): Set<number> => new Set(rs.flatMap((r) => Array.from({ length: r.end - r.start }, (_, i) => r.start + i)));
+  const b = nights(before);
+  const a = nights(after);
+  const toRanges = (days: number[]): Range[] => mergeRanges(days.map((d) => ({ start: d, end: d + 1 })));
+  return { added: toRanges([...a].filter((d) => !b.has(d))), removed: toRanges([...b].filter((d) => !a.has(d))) };
+}
+
+interface ConfirmedBooking {
+  id: string;
+  stay: Range;
+}
+
+/** Confirmed Airbnb bookings that overlap an external block: each one is a conflict someone must resolve. */
+function findConflicts(external: Range[], confirmed: ConfirmedBooking[]): { booking: ConfirmedBooking; block: Range }[] {
+  const out: { booking: ConfirmedBooking; block: Range }[] = [];
+  for (const booking of confirmed) {
+    for (const block of external) {
+      if (booking.stay.start < block.end && block.start < booking.stay.end) out.push({ booking, block });
+    }
+  }
+  return out;
+}
+```
+:::
+
+:::java
+```java
+import java.time.LocalDate;
+import java.util.*;
+import java.util.regex.*;
+
+record Range(int start, int end) {} // day numbers; start inclusive, end exclusive
+record ConfirmedBooking(String id, Range stay) {}
+record Conflict(ConfirmedBooking booking, Range block) {}
+record Diff(List<Range> added, List<Range> removed) {}
+
+final class CalendarSync {
+    static int dayNumber(String yyyymmdd) {
+        return (int) LocalDate.of(Integer.parseInt(yyyymmdd.substring(0, 4)), Integer.parseInt(yyyymmdd.substring(4, 6)), Integer.parseInt(yyyymmdd.substring(6, 8))).toEpochDay();
+    }
+
+    private static final Pattern EVENT = Pattern.compile("BEGIN:VEVENT\\r?\\n([\\s\\S]*?)END:VEVENT");
+
+    /** Parses VEVENTs into blocked ranges. Handles folded lines, a missing DTEND (one night) and cancelled events. */
+    static List<Range> parseIcs(String ics) {
+        String unfolded = ics.replaceAll("\\r?\\n[ \\t]", ""); // RFC 5545: a line starting with space or tab continues the previous one
+        List<Range> ranges = new ArrayList<>();
+        Matcher m = EVENT.matcher(unfolded);
+        while (m.find()) {
+            Map<String, String> props = new HashMap<>();
+            for (String line : m.group(1).split("\\r?\\n")) {
+                int colon = line.indexOf(':');
+                if (colon > 0) props.put(line.substring(0, colon).split(";")[0].toUpperCase(), line.substring(colon + 1).trim());
+            }
+            if ("CANCELLED".equalsIgnoreCase(props.get("STATUS"))) continue;
+            String dtstart = props.get("DTSTART");
+            if (dtstart == null || !dtstart.matches("^\\d{8}.*")) continue;
+            int start = dayNumber(dtstart);
+            String dtend = props.get("DTEND");
+            int end = dtend != null && dtend.matches("^\\d{8}.*") ? dayNumber(dtend) : start + 1;
+            if (end > start) ranges.add(new Range(start, end));
+        }
+        return ranges;
+    }
+
+    /** Sorts and merges ranges that overlap or touch, so back-to-back blocks become one. */
+    static List<Range> mergeRanges(List<Range> ranges) {
+        List<Range> sorted = new ArrayList<>(ranges);
+        sorted.sort(Comparator.comparingInt(Range::start).thenComparingInt(Range::end));
+        List<Range> merged = new ArrayList<>();
+        for (Range r : sorted) {
+            Range last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
+            if (last != null && r.start() <= last.end()) merged.set(merged.size() - 1, new Range(last.start(), Math.max(last.end(), r.end())));
+            else merged.add(r);
+        }
+        return merged;
+    }
+
+    private static Set<Integer> nights(List<Range> ranges) {
+        Set<Integer> out = new TreeSet<>();
+        for (Range r : ranges) for (int d = r.start(); d < r.end(); d++) out.add(d);
+        return out;
+    }
+
+    private static List<Range> toRanges(Collection<Integer> days) {
+        return mergeRanges(days.stream().map(d -> new Range(d, d + 1)).toList());
+    }
+
+    /** Nights blocked now but not before (added) and before but not now (removed), as merged ranges. */
+    static Diff diffBlocks(List<Range> before, List<Range> after) {
+        Set<Integer> b = nights(before), a = nights(after);
+        return new Diff(toRanges(a.stream().filter(d -> !b.contains(d)).toList()), toRanges(b.stream().filter(d -> !a.contains(d)).toList()));
+    }
+
+    /** Confirmed Airbnb bookings that overlap an external block: each one is a conflict someone must resolve. */
+    static List<Conflict> findConflicts(List<Range> external, List<ConfirmedBooking> confirmed) {
+        List<Conflict> out = new ArrayList<>();
+        for (ConfirmedBooking booking : confirmed)
+            for (Range block : external)
+                if (booking.stay().start() < block.end() && block.start() < booking.stay().end()) out.add(new Conflict(booking, block));
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+type Range struct{ Start, End int } // day numbers; Start inclusive, End exclusive
+
+type ConfirmedBooking struct {
+	ID   string
+	Stay Range
+}
+
+type Conflict struct {
+	Booking ConfirmedBooking
+	Block   Range
+}
+
+func dayNumber(yyyymmdd string) int {
+	t, _ := time.Parse("20060102", yyyymmdd[:8])
+	return int(t.Unix() / 86400)
+}
+
+var (
+	eventRe  = regexp.MustCompile(`(?s)BEGIN:VEVENT\r?\n(.*?)END:VEVENT`)
+	foldRe   = regexp.MustCompile(`\r?\n[ \t]`)
+	dateLike = regexp.MustCompile(`^\d{8}`)
+)
+
+// ParseIcs turns VEVENTs into blocked ranges. It handles folded lines, a missing DTEND (one night) and cancelled events.
+func ParseIcs(ics string) []Range {
+	unfolded := foldRe.ReplaceAllString(ics, "") // RFC 5545: a line starting with space or tab continues the previous one
+	var ranges []Range
+	for _, m := range eventRe.FindAllStringSubmatch(unfolded, -1) {
+		props := map[string]string{}
+		for _, line := range regexp.MustCompile(`\r?\n`).Split(m[1], -1) {
+			if colon := strings.Index(line, ":"); colon > 0 {
+				props[strings.ToUpper(strings.Split(line[:colon], ";")[0])] = strings.TrimSpace(line[colon+1:])
+			}
+		}
+		if strings.EqualFold(props["STATUS"], "CANCELLED") {
+			continue
+		}
+		dtstart := props["DTSTART"]
+		if !dateLike.MatchString(dtstart) {
+			continue
+		}
+		start := dayNumber(dtstart)
+		end := start + 1
+		if dtend := props["DTEND"]; dateLike.MatchString(dtend) {
+			end = dayNumber(dtend)
+		}
+		if end > start {
+			ranges = append(ranges, Range{start, end})
+		}
+	}
+	return ranges
+}
+
+// MergeRanges sorts and merges ranges that overlap or touch, so back-to-back blocks become one.
+func MergeRanges(ranges []Range) []Range {
+	sorted := append([]Range(nil), ranges...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Start != sorted[j].Start {
+			return sorted[i].Start < sorted[j].Start
+		}
+		return sorted[i].End < sorted[j].End
+	})
+	var merged []Range
+	for _, r := range sorted {
+		if n := len(merged); n > 0 && r.Start <= merged[n-1].End {
+			merged[n-1].End = max(merged[n-1].End, r.End)
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+func nights(ranges []Range) map[int]bool {
+	out := map[int]bool{}
+	for _, r := range ranges {
+		for d := r.Start; d < r.End; d++ {
+			out[d] = true
+		}
+	}
+	return out
+}
+
+func toRanges(days []int) []Range {
+	rs := make([]Range, 0, len(days))
+	for _, d := range days {
+		rs = append(rs, Range{d, d + 1})
+	}
+	return MergeRanges(rs)
+}
+
+// DiffBlocks returns the nights blocked now but not before (added) and before but not now (removed), as merged ranges.
+func DiffBlocks(before, after []Range) (added, removed []Range) {
+	b, a := nights(before), nights(after)
+	var add, rem []int
+	for d := range a {
+		if !b[d] {
+			add = append(add, d)
+		}
+	}
+	for d := range b {
+		if !a[d] {
+			rem = append(rem, d)
+		}
+	}
+	return toRanges(add), toRanges(rem)
+}
+
+// FindConflicts returns the confirmed Airbnb bookings that overlap an external block: each one is a conflict someone must resolve.
+func FindConflicts(external []Range, confirmed []ConfirmedBooking) []Conflict {
+	var out []Conflict
+	for _, booking := range confirmed {
+		for _, block := range external {
+			if booking.Stay.Start < block.End && block.Start < booking.Stay.End {
+				out = append(out, Conflict{booking, block})
+			}
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DateRange {
+    start: i64, // day number, inclusive
+    end: i64,   // day number, exclusive
+}
+
+struct ConfirmedBooking {
+    id: String,
+    stay: DateRange,
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm), so there are no time zone bugs for all-day stays.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Reads the leading YYYYMMDD of a date or date-time value.
+fn day_number(value: &str) -> Option<i64> {
+    let head = value.get(..8)?;
+    if !head.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(days_from_civil(head[..4].parse().ok()?, head[4..6].parse().ok()?, head[6..8].parse().ok()?))
+}
+
+/// Parses VEVENTs into blocked ranges. Handles folded lines, a missing DTEND (one night) and cancelled events.
+fn parse_ics(ics: &str) -> Vec<DateRange> {
+    // RFC 5545: a line starting with space or tab continues the previous one
+    let mut lines: Vec<String> = Vec::new();
+    for raw in ics.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        match (raw.strip_prefix(' ').or_else(|| raw.strip_prefix('\t')), lines.last_mut()) {
+            (Some(rest), Some(prev)) => prev.push_str(rest),
+            _ => lines.push(raw.to_string()),
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut props: Option<HashMap<String, String>> = None;
+    for line in &lines {
+        match line.as_str() {
+            "BEGIN:VEVENT" => props = Some(HashMap::new()),
+            "END:VEVENT" => {
+                if let Some(p) = props.take() {
+                    if p.get("STATUS").map(|s| s.eq_ignore_ascii_case("CANCELLED")) == Some(true) {
+                        continue;
+                    }
+                    let Some(start) = p.get("DTSTART").and_then(|v| day_number(v)) else { continue };
+                    let end = p.get("DTEND").and_then(|v| day_number(v)).unwrap_or(start + 1);
+                    if end > start {
+                        ranges.push(DateRange { start, end });
+                    }
+                }
+            }
+            _ => {
+                if let (Some(p), Some(colon)) = (props.as_mut(), line.find(':')) {
+                    if colon > 0 {
+                        let name = line[..colon].split(';').next().unwrap_or("").to_uppercase();
+                        p.insert(name, line[colon + 1..].trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// Sorts and merges ranges that overlap or touch, so back-to-back blocks become one.
+fn merge_ranges(ranges: &[DateRange]) -> Vec<DateRange> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<DateRange> = Vec::new();
+    for r in sorted {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+fn nights(ranges: &[DateRange]) -> BTreeSet<i64> {
+    ranges.iter().flat_map(|r| r.start..r.end).collect()
+}
+
+fn to_ranges(days: impl Iterator<Item = i64>) -> Vec<DateRange> {
+    merge_ranges(&days.map(|d| DateRange { start: d, end: d + 1 }).collect::<Vec<_>>())
+}
+
+/// Nights blocked now but not before (added) and before but not now (removed), as merged ranges.
+fn diff_blocks(before: &[DateRange], after: &[DateRange]) -> (Vec<DateRange>, Vec<DateRange>) {
+    let (b, a) = (nights(before), nights(after));
+    (to_ranges(a.difference(&b).copied()), to_ranges(b.difference(&a).copied()))
+}
+
+/// Confirmed Airbnb bookings that overlap an external block: each one is a conflict someone must resolve.
+fn find_conflicts<'a>(external: &[DateRange], confirmed: &'a [ConfirmedBooking]) -> Vec<(&'a ConfirmedBooking, DateRange)> {
+    let mut out = Vec::new();
+    for booking in confirmed {
+        for block in external {
+            if booking.stay.start < block.end && block.start < booking.stay.end {
+                out.push((booking, *block));
+            }
+        }
+    }
+    out
+}
+```
+:::
+
+Poll with conditional requests (`If-None-Match` with the feed's `ETag`, or `If-Modified-Since`) so an unchanged calendar costs almost nothing, and back off exponentially on errors so one broken feed does not hammer a host's server. Always apply the **diff**, not the whole feed: only the new blocks can create conflicts, and only the removed blocks may free dates (and only if no Airbnb booking or host block still covers them).
+
+### Detecting and resolving the conflict
+
+- **At ingest:** every added block is checked against confirmed bookings (and against active holds). A held-but-unpaid reservation simply loses: release the hold and tell the guest the dates are gone before they pay.
+- **At booking time:** the booking flow re-checks the external blocks for the listing. For listings synced only by iCal, be honest that this information can be up to a poll interval old.
+- **Rule for a confirmed-vs-confirmed conflict:** the booking that was confirmed first at its own platform keeps the dates, using the source timestamp when the partner gives one and arrival time otherwise. The host cancels the later one on the platform where it lives. A rule is needed because otherwise nobody acts.
+- **Idempotency:** the same block arrives many times (every poll, every webhook retry). Key it by (listing, source, external event id or range) and make processing idempotent so a conflict creates one case and one notification.
+
+### Who gets told what
+
+| Who | When | What |
+|---|---|---|
+| Host | Immediately, on every channel they use (push, SMS, email) | The two stays, which platform each came from, which one keeps the dates by the rule, and what they must do (cancel the other) with the deadline |
+| Guest with a held, unpaid reservation | At ingest, before payment | The dates are no longer available, with similar dates and listings |
+| Guest with a confirmed booking that must be cancelled | After the host decides (or after the deadline), not on suspicion | A clear cancellation notice, a full refund, rebooking help, and support contact |
+| Support | Automatically when a case is opened | Case with both bookings, timestamps and recommended action |
+| The other platform | Through its API if it has one, never by scraping | The block or cancellation |
+
+Costs follow fault: a host cancelling a confirmed booking because of their own double listing usually carries a penalty on the platform; make the policy explicit on the notification so that the host understands the stakes.
+
+### Shrinking the window
+
+- **Publish out quickly:** when an Airbnb booking is confirmed, update your outbound feed and push to partner APIs in the same outbox step.
+- **Shorter polling for the dates that matter:** poll the next few weeks more often than far-future dates; poll listings with a recent booking or search spike more often.
+- **Buffers:** let hosts set same-day and next-day buffers and minimum advance notice, so a late sync is less damaging.
+- **Move hosts to two-way connections:** show hosts the sync health (last successful sync, how stale) and nudge those on a slow iCal feed.
+- **Defence in depth:** the exclusion constraint on your own bookings still protects your table; sync only protects against the other platforms.
+
+### Edge cases
+
+- **Time zones:** all-day events are dates, not instants. If a feed uses timestamps, convert to the listing's local date and use the property's check-in and check-out times.
+- **Recurring events** (`RRULE`) and exceptions: expand within the window you care about (the next 12 to 24 months) or reject feeds that use them for availability.
+- **Foreign blocks that are not bookings:** many hosts block dates for personal use; the feed does not say which, so do not treat a block as a guest.
+- **A feed that becomes empty or errors:** do not mass-unblock the listing because of one bad poll; require a successful poll and treat a sudden empty calendar as suspicious.
+- **Security:** iCal URLs are secrets; store them encrypted, fetch them through a restricted egress proxy (SSRF), and cap size and parse time.
+
+### Follow-ups
+
+- **"Could you make the conflict impossible?"** Only if every platform shares one booking authority or a distributed lock, which they do not. The realistic goals are to detect fast, resolve by a clear rule and limit the overlap window.
+- **"How do you scale polling?"** Schedule by priority with a job queue, spread polls to avoid thundering herds, and pause feeds with repeated failures.
+- **"How do you test it?"** Replay recorded feeds, property-test the merge and diff against a day-by-day set, and run a fault-injection test that delivers the same block twice, late and out of order.
+
+### References
+
+- RFC 5545: Internet Calendaring and Scheduling Core Object Specification (iCalendar), including line folding and `VEVENT`.
+- HTTP conditional requests (RFC 9110): `ETag`, `If-None-Match`, `If-Modified-Since`.
+- OWASP: Server-Side Request Forgery Prevention Cheat Sheet.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The notification table and the "first confirmed wins" rule are one reasonable policy, not Airbnb's actual policy. The parsing, merging, diff and conflict code was run in all four languages against a day-by-day reference on random data and a hand-written feed with folded lines and a cancelled event.
+
+## Design host payouts across 190+ countries, currencies and payout methods: paid exactly once, on time, even when a bank transfer fails halfway
+<!--
+id: design-host-payouts
+level: lead
+tags: system design, payments, payouts, idempotency, ledger, state machine, reconciliation, retries, outbox
+minutes: 35
+-->
+
+> [!PROMPT]
+> Design host payouts across more than 190 countries, many currencies and many payout methods (bank transfer, local rails, wallets). How do you guarantee that a host is paid exactly once, on time, even when a bank transfer fails halfway? Cover the data model, the payout lifecycle, retries, currency conversion, reconciliation and what you tell the host.
+
+> [!HINT]
+> - "Exactly once" over an unreliable network is really two things. Which two?
+> - What does a timeout tell you about whether the money moved?
+> - Where is the ledger in all this, and who is the source of truth when your records and the bank's disagree?
+
+> [!TLDR]
+> Exactly-once delivery does not exist over a network; you build exactly-once effect from at-least-once attempts plus idempotency. Keep a double-entry ledger as the source of truth for what you owe each host, create one payout record per scheduled payment with a stable id, and drive it through an explicit state machine (`scheduled`, `sending`, `paid`, `failed`, plus a review state). Every attempt to the bank or payment provider carries the payout id as its idempotency key, so a retry after a timeout returns the original result instead of paying twice. A timeout is "unknown", not "failed": stay in `sending`, retry with the same key, and reconcile against the provider's statements to resolve anything still unknown. Fix the amount and exchange rate when the payout is created and never recompute them on retry. Separate payout methods behind one adapter interface, schedule per country calendar and cut-off, alert on payouts stuck in `sending`, and tell the host the truth about each state (on its way, delayed, needs action).
+
+### Requirements and numbers
+
+- **Correctness over speed:** a duplicate or lost payout is a financial and trust incident. Latency of minutes to days is acceptable (rails differ), so prefer durable, auditable steps.
+- **Scale:** millions of payouts a month, bursts after check-in (payouts typically release about 24 hours after arrival), many rails with different cut-offs, formats and failure modes.
+- **Compliance:** know-your-customer checks, sanctions screening, tax forms, per-country limits. A payout can be legitimately held, which is a normal state and not an error.
+
+### Data model
+
+- **Ledger (double entry):** every movement is a pair of entries that sum to zero (guest payment received, platform fee, amount owed to host, payout sent). The host's balance is the sum of their ledger entries. Entries are append-only; corrections are new entries.
+- **Payout:** `id` (stable, used as idempotency key), host, amount and currency in **minor units** (integers, never floats), destination (a reference to a verified payout method), status, attempt count, provider reference, timestamps.
+- **Payout method:** type, country, currency, verification state, token from the provider (never raw account numbers in your database).
+- **Outbox:** events (`payout.paid`, `payout.failed`) written in the same transaction as the status change and published afterwards.
+
+### The lifecycle
+
+```text
+scheduled ──claim──▶ sending ──provider ok──▶ paid
+                        │  ▲
+          timeout /     │  │ retry with the SAME idempotency key
+          transient     ▼  │
+                     (still sending)
+                        │
+          permanent rejection (closed account, invalid IBAN)
+                        ▼
+                      failed ──▶ host fixes the payout method ──▶ new payout (new id) for the same owed amount
+```
+
+Rules that make it safe:
+
+1. **Claim before sending:** move `scheduled` to `sending` with a compare-and-set update, so two workers cannot both start the same payout.
+2. **Persist intent before the call, result after.** A crash between them leaves `sending`, which the sweeper picks up.
+3. **A timeout means unknown.** The provider may have executed the transfer. Never mark it failed and never create a second payout for the same money. Retry with the same key.
+4. **Permanent vs transient failures:** a closed account will never succeed (go to `failed` and ask the host to fix it); a network error or a 5xx will (stay `sending`, back off, retry).
+5. **Cap and escalate:** after N attempts or a deadline, move to a review state and page a human. Do not retry forever silently.
+
+### The core logic in code
+
+A small model of the processor and a provider that behaves badly in the ways real ones do: it sometimes executes the transfer and then times out, sometimes fails before executing, and sometimes rejects permanently. The idempotency key is the payout id.
+
+:::nodejs
+```ts
+type Status = 'scheduled' | 'sending' | 'paid' | 'failed';
+
+interface Payout {
+  id: string;
+  destination: string;
+  amountMinor: number; // integer minor units (cents), already converted; the rate was fixed when the payout was created
+  currency: string;
+  status: Status;
+  attempts: number;
+}
+
+type TransferResult = { ok: true; reference: string } | { ok: false; permanent: boolean; reason: string };
+
+interface Provider {
+  /** Idempotent by key: the same key returns the first result. May throw (timeout) after the money has moved. */
+  transfer(key: string, request: { destination: string; amountMinor: number; currency: string }): Promise<TransferResult>;
+}
+
+class PayoutProcessor {
+  constructor(
+    private readonly payouts: Map<string, Payout>,
+    private readonly provider: Provider,
+    private readonly maxAttempts = 5,
+  ) {}
+
+  /** One attempt. Safe to call any number of times, from any worker. */
+  async process(id: string): Promise<Status> {
+    const payout = this.payouts.get(id);
+    if (!payout || payout.status === 'paid' || payout.status === 'failed') return payout?.status ?? 'failed';
+
+    // claim: in a database this is UPDATE ... SET status='sending', attempts=attempts+1 WHERE id=$1 AND status IN ('scheduled','sending')
+    payout.status = 'sending';
+    payout.attempts += 1;
+
+    try {
+      const result = await this.provider.transfer(payout.id, { destination: payout.destination, amountMinor: payout.amountMinor, currency: payout.currency });
+      if (result.ok) payout.status = 'paid';
+      else if (result.permanent) payout.status = 'failed';
+      // transient rejection: stay in 'sending' and retry
+    } catch {
+      // timeout or connection reset: the transfer may or may not have happened. Unknown is not failed.
+    }
+    if (payout.status === 'sending' && payout.attempts >= this.maxAttempts) payout.status = 'failed'; // in production: 'needs review', and page someone
+    return payout.status;
+  }
+
+  /** Called by a scheduler: retry everything that is not final. */
+  async sweep(): Promise<number> {
+    let open = 0;
+    for (const payout of this.payouts.values()) {
+      if (payout.status === 'scheduled' || payout.status === 'sending') {
+        await this.process(payout.id);
+        open += 1;
+      }
+    }
+    return open;
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+
+enum Status { SCHEDULED, SENDING, PAID, FAILED }
+
+final class Payout {
+    final String id;
+    final String destination;
+    final long amountMinor; // integer minor units (cents), already converted; the rate was fixed when the payout was created
+    final String currency;
+    Status status = Status.SCHEDULED;
+    int attempts = 0;
+
+    Payout(String id, String destination, long amountMinor, String currency) {
+        this.id = id; this.destination = destination; this.amountMinor = amountMinor; this.currency = currency;
+    }
+}
+
+record TransferRequest(String destination, long amountMinor, String currency) {}
+
+sealed interface TransferResult permits Sent, Rejected {}
+record Sent(String reference) implements TransferResult {}
+record Rejected(boolean permanent, String reason) implements TransferResult {}
+
+final class ProviderTimeout extends RuntimeException {
+    ProviderTimeout(String message) { super(message); }
+}
+
+interface Provider {
+    /** Idempotent by key: the same key returns the first result. May throw ProviderTimeout after the money has moved. */
+    TransferResult transfer(String key, TransferRequest request);
+}
+
+final class PayoutProcessor {
+    private final Map<String, Payout> payouts;
+    private final Provider provider;
+    private final int maxAttempts;
+
+    PayoutProcessor(Map<String, Payout> payouts, Provider provider, int maxAttempts) {
+        this.payouts = payouts; this.provider = provider; this.maxAttempts = maxAttempts;
+    }
+
+    /** One attempt. Safe to call any number of times, from any worker. */
+    Status process(String id) {
+        Payout payout = payouts.get(id);
+        if (payout == null) return Status.FAILED;
+        if (payout.status == Status.PAID || payout.status == Status.FAILED) return payout.status;
+
+        // claim: in a database this is UPDATE ... SET status='sending', attempts=attempts+1 WHERE id=? AND status IN ('scheduled','sending')
+        payout.status = Status.SENDING;
+        payout.attempts++;
+
+        try {
+            TransferResult result = provider.transfer(payout.id, new TransferRequest(payout.destination, payout.amountMinor, payout.currency));
+            switch (result) {
+                case Sent s -> payout.status = Status.PAID;
+                case Rejected r when r.permanent() -> payout.status = Status.FAILED;
+                case Rejected r -> { } // transient rejection: stay in SENDING and retry
+            }
+        } catch (ProviderTimeout e) {
+            // the transfer may or may not have happened. Unknown is not failed.
+        }
+        if (payout.status == Status.SENDING && payout.attempts >= maxAttempts) payout.status = Status.FAILED; // in production: NEEDS_REVIEW, and page someone
+        return payout.status;
+    }
+
+    /** Called by a scheduler: retry everything that is not final. Returns how many were still open. */
+    int sweep() {
+        int open = 0;
+        for (Payout payout : new ArrayList<>(payouts.values())) {
+            if (payout.status == Status.SCHEDULED || payout.status == Status.SENDING) { process(payout.id); open++; }
+        }
+        return open;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "errors"
+
+type Status string
+
+const (
+	Scheduled Status = "scheduled"
+	Sending   Status = "sending"
+	Paid      Status = "paid"
+	Failed    Status = "failed"
+)
+
+type Payout struct {
+	ID          string
+	Destination string
+	AmountMinor int64 // integer minor units (cents), already converted; the rate was fixed when the payout was created
+	Currency    string
+	Status      Status
+	Attempts    int
+}
+
+type TransferRequest struct {
+	Destination string
+	AmountMinor int64
+	Currency    string
+}
+
+type TransferResult struct {
+	OK        bool
+	Reference string
+	Permanent bool // only meaningful when !OK
+	Reason    string
+}
+
+// ErrTimeout means the outcome is unknown: the money may or may not have moved.
+var ErrTimeout = errors.New("provider timeout")
+
+type Provider interface {
+	// Transfer is idempotent by key: the same key returns the first result. It may return ErrTimeout after the money has moved.
+	Transfer(key string, req TransferRequest) (TransferResult, error)
+}
+
+type PayoutProcessor struct {
+	Payouts     map[string]*Payout
+	Order       []string // sweep order
+	Provider    Provider
+	MaxAttempts int
+}
+
+// Process makes one attempt. It is safe to call any number of times, from any worker.
+func (p *PayoutProcessor) Process(id string) Status {
+	payout, ok := p.Payouts[id]
+	if !ok {
+		return Failed
+	}
+	if payout.Status == Paid || payout.Status == Failed {
+		return payout.Status
+	}
+
+	// claim: in a database this is UPDATE ... SET status='sending', attempts=attempts+1 WHERE id=$1 AND status IN ('scheduled','sending')
+	payout.Status = Sending
+	payout.Attempts++
+
+	result, err := p.Provider.Transfer(payout.ID, TransferRequest{payout.Destination, payout.AmountMinor, payout.Currency})
+	switch {
+	case err != nil:
+		// timeout or connection reset: the transfer may or may not have happened. Unknown is not failed.
+	case result.OK:
+		payout.Status = Paid
+	case result.Permanent:
+		payout.Status = Failed
+	}
+	// transient rejection: stay in 'sending' and retry
+	if payout.Status == Sending && payout.Attempts >= p.MaxAttempts {
+		payout.Status = Failed // in production: 'needs review', and page someone
+	}
+	return payout.Status
+}
+
+// Sweep is called by a scheduler: it retries everything that is not final and returns how many were still open.
+func (p *PayoutProcessor) Sweep() int {
+	open := 0
+	for _, id := range p.Order {
+		if s := p.Payouts[id].Status; s == Scheduled || s == Sending {
+			p.Process(id)
+			open++
+		}
+	}
+	return open
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Scheduled,
+    Sending,
+    Paid,
+    Failed,
+}
+
+struct Payout {
+    id: String,
+    destination: String,
+    amount_minor: i64, // integer minor units (cents), already converted; the rate was fixed when the payout was created
+    currency: String,
+    status: Status,
+    attempts: u32,
+}
+
+struct TransferRequest<'a> {
+    destination: &'a str,
+    amount_minor: i64,
+    currency: &'a str,
+}
+
+#[derive(Clone, Debug)]
+enum TransferResult {
+    Sent { reference: String },
+    Rejected { permanent: bool, reason: String },
+}
+
+/// The outcome is unknown: the money may or may not have moved.
+struct Timeout;
+
+trait Provider {
+    /// Idempotent by key: the same key returns the first result. May return Err(Timeout) after the money has moved.
+    fn transfer(&mut self, key: &str, request: &TransferRequest) -> Result<TransferResult, Timeout>;
+}
+
+struct PayoutProcessor<P: Provider> {
+    payouts: BTreeMap<String, Payout>,
+    provider: P,
+    max_attempts: u32,
+}
+
+impl<P: Provider> PayoutProcessor<P> {
+    /// One attempt. Safe to call any number of times, from any worker.
+    fn process(&mut self, id: &str) -> Status {
+        let Some(payout) = self.payouts.get_mut(id) else { return Status::Failed };
+        if matches!(payout.status, Status::Paid | Status::Failed) {
+            return payout.status;
+        }
+
+        // claim: in a database this is UPDATE ... SET status='sending', attempts=attempts+1 WHERE id=$1 AND status IN ('scheduled','sending')
+        payout.status = Status::Sending;
+        payout.attempts += 1;
+
+        let request = TransferRequest { destination: &payout.destination, amount_minor: payout.amount_minor, currency: &payout.currency };
+        match self.provider.transfer(&payout.id, &request) {
+            Ok(TransferResult::Sent { .. }) => payout.status = Status::Paid,
+            Ok(TransferResult::Rejected { permanent: true, .. }) => payout.status = Status::Failed,
+            Ok(TransferResult::Rejected { .. }) => {} // transient rejection: stay in Sending and retry
+            Err(Timeout) => {}                        // the transfer may or may not have happened. Unknown is not failed.
+        }
+        if payout.status == Status::Sending && payout.attempts >= self.max_attempts {
+            payout.status = Status::Failed; // in production: NeedsReview, and page someone
+        }
+        payout.status
+    }
+
+    /// Called by a scheduler: retry everything that is not final. Returns how many were still open.
+    fn sweep(&mut self) -> usize {
+        let open: Vec<String> = self.payouts.values().filter(|p| matches!(p.status, Status::Scheduled | Status::Sending)).map(|p| p.id.clone()).collect();
+        for id in &open {
+            self.process(id);
+        }
+        open.len()
+    }
+}
+```
+:::
+
+The test double for the provider stores each key's first result, which is exactly what real providers do with an idempotency key, so a retry after a timeout cannot create a second transfer.
+
+### Currency conversion and methods
+
+- **Fix the rate at payout creation** (or at the time you quote the host) and store the converted amount, the rate and its source. A retry must reuse the stored amount, otherwise a retry a day later pays a different number.
+- **Fees and rounding:** compute in integers; allocate rounding remainders deterministically; keep the platform's FX margin as its own ledger entry.
+- **Adapters per rail:** one interface (`transfer`, `status`, `parse statement`) with an implementation per provider or rail; capabilities (supports idempotency keys, supports cancellation, cut-off times, currency list) are data, not `if country == ...` scattered in code.
+- **Local rails without idempotency keys:** you cannot rely on the provider to dedupe. Then use a reference you control (a unique end-to-end id in the payment message) and **reconcile** against the bank statement before any retry.
+
+### Reconciliation: the safety net
+
+Even a good design has unknowns. Every day, import the provider's and banks' settlement reports and match them against your payouts by reference and amount:
+
+| Case | Action |
+|---|---|
+| Report shows the transfer, we say `sending` | Mark `paid`, emit the event |
+| We say `paid`, report has no transfer after the rail's maximum time | Alert; investigate; possibly the provider reversed it |
+| Report shows an unknown transfer | Alert immediately: potential duplicate or fraud |
+| Amount or currency differs | Alert, hold further payouts to that host |
+
+The ledger plus reconciliation is what lets you say "paid exactly once" with evidence rather than hope.
+
+### On time
+
+- **Schedule by country calendar:** weekends, bank holidays and cut-off times differ; compute an expected arrival date per rail and show it.
+- **Batch and rate limit** per rail to respect provider limits and to spread load after a check-in rush.
+- **Alerts:** age of the oldest `sending` payout, failure rate by rail, reconciliation breaks. A payout stuck over its rail's expected time pages a human.
+- **Hold reasons are first-class:** compliance holds, missing tax information and invalid payout methods are states with host-facing messages and owners.
+
+### What the host sees
+
+Show real states: scheduled for a date, on its way (with a reference to quote to the bank), arrived, delayed (with the reason), or action needed (with the exact fix). Never show "failed" for a timeout. For a host in a country with slow rails, the honest estimate matters more than an optimistic one.
+
+### Edge cases
+
+- **Payout method changes mid-flight:** lock the destination on the payout record when it is created; changes apply to the next one.
+- **Refund or cancellation after the payout is created:** see the ledger reconciliation question; do it with ledger adjustments, not by editing the payout.
+- **Two payouts for the same money:** guard with a unique constraint on the source (the reservation id or settlement batch) so scheduling the payout twice is rejected.
+- **Provider outage:** keep payouts in `scheduled`, stop claiming (circuit breaker), and resume with backoff and jitter to avoid a stampede.
+
+### Follow-ups
+
+- **"What if the provider has no idempotency support?"** Use your own unique reference in the message, query the status by that reference before every retry, and reconcile.
+- **"How would you test it?"** Fault injection on the provider double: timeout after execute, timeout before execute, duplicate responses, out-of-order webhooks. Assert one transfer per payout and a balanced ledger at the end.
+- **"How do you avoid a worker crash causing a duplicate?"** Claim with compare-and-set, persist intent first, retry with the same key; the key, not the worker, makes it safe.
+
+### References
+
+- Stripe API documentation: idempotent requests, and Payouts.
+- Martin Kleppmann, *Designing Data-Intensive Applications*: the end-to-end argument for idempotence and exactly-once effects.
+- Pat Helland, "Life beyond Distributed Transactions" and "Idempotence is not a medical condition".
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The states, the 24-hour release and the reconciliation table are a generic design, not Airbnb's internal one. The processor was run in all four languages against a provider double that times out after executing, fails before executing and rejects permanently; each payout was transferred at most once and none was lost.
+
+## Design dynamic pricing that updates nightly prices from demand, events and seasonality, and pushes millions of updates a day without stale search results
+<!--
+id: design-dynamic-pricing-updates
+level: lead
+tags: system design, pricing, event streaming, kafka, search index, versioning, coalescing, backpressure, eventual consistency
+minutes: 30
+-->
+
+> [!PROMPT]
+> Design dynamic pricing that updates nightly prices based on demand, local events and seasonality. How do you push millions of price updates a day to the systems that need them (search, booking, host dashboards) without making search results stale or wrong, and without overloading the search index?
+
+> [!HINT]
+> - Which system is the authority for the price a guest pays, and which ones only need a good approximation?
+> - Updates arrive in bursts, out of order and sometimes twice. How does a consumer decide which one is newest?
+> - Is every price change worth publishing?
+
+> [!TLDR]
+> Separate computing a price from distributing it. A pricing service (models plus host rules such as minimum, maximum and opt-in) emits price events keyed by (listing, night) with a monotonically increasing version. A log (Kafka) partitioned by listing carries them, so updates for one listing stay in order and consumers scale out. The price store is the authority and is what checkout reads; search keeps a derived copy updated by partial field updates rather than full document reindexing. Consumers are idempotent and order-tolerant: they apply an update only if its version is newer than what they hold, which makes duplicates and reordering harmless. Reduce load by coalescing (keep only the newest update per key in a short window), skipping changes below a threshold, prioritising near-term dates, and applying backpressure. Search can show slightly old prices because the price is re-quoted from the authority when the guest opens the listing and again at booking, with a short-lived quote the guest can rely on.
+
+### Requirements and the real problem
+
+- **Volume:** a price per listing per night for the next year is billions of values. Most do not change on any day; a few million do (an event announced, a model refresh, a host edit). That is tens per second on average and spikes of hundreds of thousands in minutes (a concert announced in a city).
+- **Authority vs approximation:** the price the guest pays must be exact and consistent; the price in a result list may lag by seconds or minutes. Design for that asymmetry.
+- **Host control:** hosts can opt in, set a floor and ceiling, and override a night. A host edit must beat an older model suggestion, so versions must be comparable across writers (see the lost-update question for the same issue with two co-hosts).
+
+### Architecture
+
+```text
+ signals: demand, events calendar, seasonality, competitors, host rules
+              │
+              ▼
+      pricing service (batch + near-real-time models) ──▶ clamp by host min/max ──▶ price event
+              │                                                                      (listing, night, price, version)
+              ▼
+         log (partitioned by listing id) ───────────────┬────────────────────────────┐
+                                                        ▼                            ▼
+                                  price store (authority, checkout reads)      search indexer
+                                   upsert if version is newer                 coalesce → skip tiny → batch partial update
+                                                        │                            │
+                                                        ▼                            ▼
+                                   quote service (price lock, TTL)            search index (approximate price)
+```
+
+### Why a log keyed by listing
+
+Partitioning by listing id gives per-listing ordering and lets each consumer group scale horizontally. The log also decouples speeds: pricing can produce a burst while the indexer drains at the rate the search cluster can bear, and a new consumer (a dashboard, an analytics job) can replay from any offset.
+
+### Making consumers safe: versions
+
+Events can be duplicated (producer retries), delayed or reordered (rebalances, multiple producers). Give every event a version that increases for a (listing, night): a per-key counter, a hybrid logical clock or the event's offset when one pipeline writes the key. A consumer keeps the version next to the value and applies an update only if it is newer. That single rule makes processing idempotent and order tolerant.
+
+### Reducing the load
+
+The runnable model below shows three techniques together: version checking on the search copy, **coalescing** (many updates for the same key in one window collapse into the newest one) and **skipping changes that are too small to matter** for search.
+
+:::nodejs
+```ts
+interface PriceUpdate {
+  listingId: number;
+  night: number;
+  priceMinor: number; // integer minor units
+  version: number; // increases per (listing, night); newest wins
+}
+
+interface Stored {
+  priceMinor: number;
+  version: number;
+}
+
+const keyOf = (listingId: number, night: number): string => `${listingId}:${night}`;
+
+/** The search copy of prices: an approximation that only moves forward in version. */
+class PriceIndex {
+  private readonly prices = new Map<string, Stored>();
+
+  /** Applies the update unless the index already holds this version or a newer one. */
+  apply(u: PriceUpdate): boolean {
+    const key = keyOf(u.listingId, u.night);
+    const current = this.prices.get(key);
+    if (current && current.version >= u.version) return false; // duplicate or out of order
+    this.prices.set(key, { priceMinor: u.priceMinor, version: u.version });
+    return true;
+  }
+
+  /** Records that this version was seen without changing the price, so older updates that arrive later are recognised as stale. */
+  advanceVersion(listingId: number, night: number, version: number): void {
+    const key = keyOf(listingId, night);
+    const current = this.prices.get(key);
+    if (current && current.version < version) this.prices.set(key, { priceMinor: current.priceMinor, version });
+  }
+
+  get(listingId: number, night: number): Stored | undefined {
+    return this.prices.get(keyOf(listingId, night));
+  }
+}
+
+interface FlushReport {
+  applied: number;
+  coalesced: number; // updates dropped because a newer one for the same key was in the same window
+  skipped: number; // updates whose change was below the threshold
+  stale: number; // updates older than what the index holds
+}
+
+class PriceUpdatePipeline {
+  private readonly pending = new Map<string, PriceUpdate>();
+  private received = 0;
+
+  constructor(
+    private readonly index: PriceIndex,
+    private readonly minChangeRatio = 0.01, // do not touch the index for changes under 1%
+  ) {}
+
+  submit(u: PriceUpdate): void {
+    this.received += 1;
+    const key = keyOf(u.listingId, u.night);
+    const held = this.pending.get(key);
+    if (!held || u.version > held.version) this.pending.set(key, u); // coalesce: only the newest per key survives the window
+  }
+
+  /** Called on a timer (for example every second) or when the batch is big enough. */
+  flush(): FlushReport {
+    const report: FlushReport = { applied: 0, coalesced: this.received - this.pending.size, skipped: 0, stale: 0 };
+    for (const u of this.pending.values()) {
+      const current = this.index.get(u.listingId, u.night);
+      if (current && current.version >= u.version) report.stale += 1;
+      else if (current && Math.abs(u.priceMinor - current.priceMinor) / current.priceMinor < this.minChangeRatio) {
+        this.index.advanceVersion(u.listingId, u.night, u.version); // skip the write of the price, but remember we have seen this version
+        report.skipped += 1;
+      } else if (this.index.apply(u)) report.applied += 1;
+    }
+    this.pending.clear();
+    this.received = 0;
+    return report;
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+
+record PriceUpdate(int listingId, int night, long priceMinor, int version) {} // integer minor units; version increases per (listing, night)
+record Stored(long priceMinor, int version) {}
+record Key(int listingId, int night) {}
+record FlushReport(int applied, int coalesced, int skipped, int stale) {} // coalesced: a newer update for the same key was in the window
+
+/** The search copy of prices: an approximation that only moves forward in version. */
+final class PriceIndex {
+    private final Map<Key, Stored> prices = new HashMap<>();
+
+    /** Applies the update unless the index already holds this version or a newer one. */
+    boolean apply(PriceUpdate u) {
+        Key key = new Key(u.listingId(), u.night());
+        Stored current = prices.get(key);
+        if (current != null && current.version() >= u.version()) return false; // duplicate or out of order
+        prices.put(key, new Stored(u.priceMinor(), u.version()));
+        return true;
+    }
+
+    /** Records that this version was seen without changing the price, so older updates that arrive later are recognised as stale. */
+    void advanceVersion(int listingId, int night, int version) {
+        Key key = new Key(listingId, night);
+        Stored current = prices.get(key);
+        if (current != null && current.version() < version) prices.put(key, new Stored(current.priceMinor(), version));
+    }
+
+    Optional<Stored> get(int listingId, int night) { return Optional.ofNullable(prices.get(new Key(listingId, night))); }
+}
+
+final class PriceUpdatePipeline {
+    private final Map<Key, PriceUpdate> pending = new HashMap<>();
+    private final PriceIndex index;
+    private final double minChangeRatio; // do not touch the index for changes under this fraction
+    private int received = 0;
+
+    PriceUpdatePipeline(PriceIndex index, double minChangeRatio) { this.index = index; this.minChangeRatio = minChangeRatio; }
+
+    void submit(PriceUpdate u) {
+        received++;
+        pending.merge(new Key(u.listingId(), u.night()), u, (held, incoming) -> incoming.version() > held.version() ? incoming : held); // coalesce: only the newest per key survives the window
+    }
+
+    /** Called on a timer (for example every second) or when the batch is big enough. */
+    FlushReport flush() {
+        int applied = 0, skipped = 0, stale = 0, coalesced = received - pending.size();
+        for (PriceUpdate u : pending.values()) {
+            Stored current = index.get(u.listingId(), u.night()).orElse(null);
+            if (current != null && current.version() >= u.version()) stale++;
+            else if (current != null && Math.abs(u.priceMinor() - current.priceMinor()) / (double) current.priceMinor() < minChangeRatio) {
+                index.advanceVersion(u.listingId(), u.night(), u.version()); // skip the write of the price, but remember we have seen this version
+                skipped++;
+            } else if (index.apply(u)) applied++;
+        }
+        pending.clear();
+        received = 0;
+        return new FlushReport(applied, coalesced, skipped, stale);
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type PriceUpdate struct {
+	ListingID, Night int
+	PriceMinor       int64 // integer minor units
+	Version          int   // increases per (listing, night); newest wins
+}
+
+type Stored struct {
+	PriceMinor int64
+	Version    int
+}
+
+type key struct{ listingID, night int }
+
+// PriceIndex is the search copy of prices: an approximation that only moves forward in version.
+type PriceIndex struct{ prices map[key]Stored }
+
+func NewPriceIndex() *PriceIndex { return &PriceIndex{prices: map[key]Stored{}} }
+
+// Apply applies the update unless the index already holds this version or a newer one.
+func (p *PriceIndex) Apply(u PriceUpdate) bool {
+	k := key{u.ListingID, u.Night}
+	if cur, ok := p.prices[k]; ok && cur.Version >= u.Version {
+		return false // duplicate or out of order
+	}
+	p.prices[k] = Stored{u.PriceMinor, u.Version}
+	return true
+}
+
+// AdvanceVersion records that this version was seen without changing the price,
+// so older updates that arrive later are recognised as stale.
+func (p *PriceIndex) AdvanceVersion(listingID, night, version int) {
+	k := key{listingID, night}
+	if cur, ok := p.prices[k]; ok && cur.Version < version {
+		p.prices[k] = Stored{cur.PriceMinor, version}
+	}
+}
+
+func (p *PriceIndex) Get(listingID, night int) (Stored, bool) {
+	s, ok := p.prices[key{listingID, night}]
+	return s, ok
+}
+
+type FlushReport struct {
+	Applied, Coalesced, Skipped, Stale int // Coalesced: a newer update for the same key was in the window
+}
+
+type PriceUpdatePipeline struct {
+	index          *PriceIndex
+	minChangeRatio float64 // do not touch the index for changes under this fraction
+	pending        map[key]PriceUpdate
+	received       int
+}
+
+func NewPriceUpdatePipeline(index *PriceIndex, minChangeRatio float64) *PriceUpdatePipeline {
+	return &PriceUpdatePipeline{index: index, minChangeRatio: minChangeRatio, pending: map[key]PriceUpdate{}}
+}
+
+func (p *PriceUpdatePipeline) Submit(u PriceUpdate) {
+	p.received++
+	k := key{u.ListingID, u.Night}
+	if held, ok := p.pending[k]; !ok || u.Version > held.Version {
+		p.pending[k] = u // coalesce: only the newest per key survives the window
+	}
+}
+
+// Flush is called on a timer (for example every second) or when the batch is big enough.
+func (p *PriceUpdatePipeline) Flush() FlushReport {
+	report := FlushReport{Coalesced: p.received - len(p.pending)}
+	for _, u := range p.pending {
+		cur, ok := p.index.Get(u.ListingID, u.Night)
+		switch {
+		case ok && cur.Version >= u.Version:
+			report.Stale++
+		case ok && math.Abs(float64(u.PriceMinor-cur.PriceMinor))/float64(cur.PriceMinor) < p.minChangeRatio:
+			p.index.AdvanceVersion(u.ListingID, u.Night, u.Version) // skip the write of the price, but remember we have seen this version
+			report.Skipped++
+		case p.index.Apply(u):
+			report.Applied++
+		}
+	}
+	clear(p.pending)
+	p.received = 0
+	return report
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+struct PriceUpdate {
+    listing_id: u32,
+    night: u32,
+    price_minor: i64, // integer minor units
+    version: u32,     // increases per (listing, night); newest wins
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stored {
+    price_minor: i64,
+    version: u32,
+}
+
+type Key = (u32, u32);
+
+/// The search copy of prices: an approximation that only moves forward in version.
+#[derive(Default)]
+struct PriceIndex {
+    prices: HashMap<Key, Stored>,
+}
+
+impl PriceIndex {
+    /// Applies the update unless the index already holds this version or a newer one.
+    fn apply(&mut self, u: PriceUpdate) -> bool {
+        let key = (u.listing_id, u.night);
+        if matches!(self.prices.get(&key), Some(cur) if cur.version >= u.version) {
+            return false; // duplicate or out of order
+        }
+        self.prices.insert(key, Stored { price_minor: u.price_minor, version: u.version });
+        true
+    }
+
+    /// Records that this version was seen without changing the price, so older updates that arrive later are recognised as stale.
+    fn advance_version(&mut self, listing_id: u32, night: u32, version: u32) {
+        if let Some(cur) = self.prices.get_mut(&(listing_id, night)) {
+            if cur.version < version {
+                cur.version = version;
+            }
+        }
+    }
+
+    fn get(&self, listing_id: u32, night: u32) -> Option<Stored> {
+        self.prices.get(&(listing_id, night)).copied()
+    }
+}
+
+#[derive(Default, Debug)]
+struct FlushReport {
+    applied: usize,
+    coalesced: usize, // a newer update for the same key was in the window
+    skipped: usize,   // change below the threshold
+    stale: usize,     // older than what the index holds
+}
+
+struct PriceUpdatePipeline<'a> {
+    index: &'a mut PriceIndex,
+    min_change_ratio: f64, // do not touch the index for changes under this fraction
+    pending: HashMap<Key, PriceUpdate>,
+    received: usize,
+}
+
+impl<'a> PriceUpdatePipeline<'a> {
+    fn new(index: &'a mut PriceIndex, min_change_ratio: f64) -> Self {
+        Self { index, min_change_ratio, pending: HashMap::new(), received: 0 }
+    }
+
+    fn submit(&mut self, u: PriceUpdate) {
+        self.received += 1;
+        let held = self.pending.entry((u.listing_id, u.night)).or_insert(u);
+        if u.version > held.version {
+            *held = u; // coalesce: only the newest per key survives the window
+        }
+    }
+
+    /// Called on a timer (for example every second) or when the batch is big enough.
+    fn flush(&mut self) -> FlushReport {
+        let mut report = FlushReport { coalesced: self.received - self.pending.len(), ..Default::default() };
+        for (_, u) in self.pending.drain() {
+            match self.index.get(u.listing_id, u.night) {
+                Some(cur) if cur.version >= u.version => report.stale += 1,
+                Some(cur) if (u.price_minor - cur.price_minor).abs() as f64 / (cur.price_minor as f64) < self.min_change_ratio => {
+                    self.index.advance_version(u.listing_id, u.night, u.version); // skip the write of the price, but remember we have seen this version
+                    report.skipped += 1;
+                }
+                _ => {
+                    if self.index.apply(u) {
+                        report.applied += 1;
+                    }
+                }
+            }
+        }
+        self.received = 0;
+        report
+    }
+}
+```
+:::
+
+Three properties are worth saying out loud. **Skipping bounds the error:** because the threshold is compared against what search holds, not against the previous event, small changes cannot accumulate: the search price is always within the threshold of the newest price that was flushed. **A skipped update must still advance the version.** My first version of this code did not, and a randomised test caught it: after the newest update was skipped as "too small", an older update that arrived late had a higher version than the index and overwrote it, so search drifted to a price that was neither the newest nor within the threshold of it. Recording the skipped version (without touching the price) makes the late update stale. **The authority is never skipped:** the price store takes every event, and checkout reads from it.
+
+### Keeping search honest about price
+
+- **Index only what search needs:** a nightly price per (listing, date) lives in a compact, separate structure (doc values or a side store) and is updated by partial updates, not by reindexing the whole listing document with its text and photos.
+- **Show a price that is true for the dates:** for a dated search, compute the total from the nightly prices for those nights; for undated searches show a representative "from" price and say so.
+- **Re-quote on view and at booking:** when the guest opens the listing, fetch the exact total from the authority. At the start of checkout, return a **quote** with an id and a short expiry (for example 10 to 15 minutes) that fixes the price; a price change after that does not surprise the guest mid-payment. If the quote expired and the price rose, say so explicitly.
+- **Measure the damage:** track the share of listing opens where the exact price differs from the search price by more than 2%, and the share of checkouts that show a different total. Those are the user-visible symptoms of staleness.
+
+### Handling bursts
+
+- **Prioritise:** near-term dates and listings with recent searches first; far-future dates can wait.
+- **Backpressure:** bound the pending set and the in-flight bulk requests; when the search cluster slows, let the log absorb the burst rather than dropping events.
+- **Batch writes:** bulk partial updates (hundreds per request) with a per-shard rate limit, and retries with jitter.
+- **Idempotent backfills:** after a model change you can replay a day of events safely because versions make the replay harmless.
+
+### Trade-offs
+
+| Choice | Benefit | Cost |
+|---|---|---|
+| Per-key version in the event | Safe with duplicates and reordering | Needs a version source across writers |
+| Coalescing window | Fewer writes, smoother load | Adds up to one window of delay |
+| Skip changes below a threshold | Large drop in index writes | Search price can be off by up to the threshold |
+| Search copy is approximate | Cheap and fast | Needs re-quote at view and booking |
+| Separate price store from the listing document | Cheap partial updates | Two places to keep consistent |
+
+### Follow-ups
+
+- **"A host sets a price by hand while the model updates it?"** The host edit gets a higher version (or a lock flag the model respects), and the model never overrides a pinned night.
+- **"How do you handle currency?"** Keep prices in the listing's currency in minor units and convert for display with a rate cache; the booking is charged in a defined currency with the rate locked in the quote.
+- **"How do you roll out a new model?"** Shadow-compute and compare to current prices, release by market, watch conversion and host opt-outs, and keep a kill switch that freezes updates.
+- **"What if the pipeline stalls?"** Alert on consumer lag and on the age of the newest indexed price per region; the authority and checkout keep working because they do not depend on the search copy.
+
+### References
+
+- Martin Kleppmann, *Designing Data-Intensive Applications*: log-based messaging, ordering within a partition, idempotent consumers.
+- Apache Kafka documentation: partitioning, consumer groups and compacted topics (a compacted topic keeps the latest value per key).
+- Elasticsearch documentation: partial updates and bulk requests.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The thresholds, windows and quote lifetimes are illustrative. The pipeline code was run in all four languages against shuffled, duplicated update streams: with no threshold the search copy always equals the newest version of every key, and with a 1% threshold it stayed within 1% of it. That test is what exposed the skipped-version bug described above.
+
+## Design guest-host messaging with translation and attachments: keeping messages ordered and delivered when one side is offline for days
+<!--
+id: design-guest-host-messaging
+level: lead
+tags: system design, messaging, ordering, idempotency, offline sync, cursors, translation, attachments, push notifications
+minutes: 30
+-->
+
+> [!PROMPT]
+> Design guest-host messaging with automatic translation and attachments. How do you keep messages ordered and delivered when one side is offline for days? Cover the data model, sending, delivery to online and offline users, translation, attachments, and what you would monitor.
+
+> [!HINT]
+> - What gives a message its position in a conversation, the sender's clock or the server?
+> - A client sends, loses the connection and retries. How do you avoid a duplicate message?
+> - When the recipient is offline for days, what do they need when they come back: pushes, or a way to ask "what did I miss"?
+
+> [!TLDR]
+> Make the server the authority on order: every message in a conversation gets a per-conversation sequence number when it is stored, and clients sort by it, never by their own clocks. Make sending idempotent with a client-generated message id so a retry returns the stored message instead of adding a duplicate. Treat the real-time channel (WebSocket, push) as a hint to fetch, not as the delivery guarantee: the durable record is the conversation log, and every client keeps a cursor (the last sequence it has seen) and calls "give me everything after N". That makes offline for days the same as offline for a second. Push notifications and email only tell an offline user that something is waiting. Translate lazily per (message, target language), cache the result, and show the original too. Upload attachments directly to object storage with a pre-signed URL, scan them, and put only a reference in the message.
+
+### Requirements
+
+- **Ordering within a conversation** (a guest, a host and maybe co-hosts). Global ordering across conversations is not needed.
+- **No loss, no duplicates** as seen by the user, over flaky mobile networks.
+- **Offline for days:** catch up fully and cheaply on return; notify through push, email and SMS according to preferences.
+- **Translation:** each side reads in their own language, with the original available.
+- **Attachments:** photos, documents; virus scanning; size limits.
+- **Safety:** abuse and spam detection, off-platform payment scams, reporting and retention rules.
+
+### Data model
+
+- **Conversation:** id, participants, listing and booking context, created time.
+- **Message:** conversation id, **seq** (per-conversation, gap-free, assigned by the server), sender, client message id, body, language detected, attachment references, created time, status flags (deleted, flagged).
+- **Delivery state:** per participant, a cursor (last seq delivered and last seq read). Read receipts are derived from cursors, not stored per message.
+- **Translations:** (conversation, seq, language) to text, created lazily.
+
+Partition by conversation id: all messages of one conversation live together, so a single writer per conversation can assign sequence numbers without a global counter.
+
+### Sending and ordering
+
+1. The client generates a message id (a UUID) and shows the message immediately as "sending".
+2. It posts (conversation, client id, text). The server, in one transaction, checks for an existing message with the same (sender, client id); if found it returns that message (**idempotent retry**). Otherwise it assigns `seq = last_seq + 1`, stores the message, and appends to an outbox.
+3. The server replies with the stored message including `seq`; the client replaces its local copy.
+4. The outbox publishes the event to the real-time gateway and to the notification service.
+
+Sequence assignment needs an atomic increment per conversation: a counter row updated in the same transaction (`UPDATE conversations SET last_seq = last_seq + 1 ... RETURNING last_seq`), or a single-writer partition in a log. The cost is a lock held for the duration of one tiny transaction, which is fine because contention is one conversation, not the world. Never order by client timestamps: phones have wrong clocks, and two people writing at the same moment need one agreed order.
+
+### The core model
+
+:::nodejs
+```ts
+interface Message {
+  seq: number; // per conversation, 1, 2, 3, ... assigned by the server
+  sender: string;
+  clientMsgId: string;
+  text: string;
+}
+
+class Conversation {
+  private readonly messages: Message[] = [];
+  private readonly byClientId = new Map<string, Message>();
+
+  /** Idempotent: a retry with the same (sender, clientMsgId) returns the stored message instead of adding a duplicate. */
+  send(sender: string, clientMsgId: string, text: string): Message {
+    const dedupKey = `${sender}:${clientMsgId}`;
+    const existing = this.byClientId.get(dedupKey);
+    if (existing) return existing;
+    const message: Message = { seq: this.messages.length + 1, sender, clientMsgId, text };
+    this.messages.push(message);
+    this.byClientId.set(dedupKey, message);
+    return message;
+  }
+
+  /** Everything after a cursor, in order: what an offline client asks for when it comes back. */
+  fetchAfter(cursor: number, limit = 50): Message[] {
+    return this.messages.slice(cursor, cursor + limit); // seq n is at index n - 1, so index `cursor` is seq cursor + 1
+  }
+}
+
+/** Delivery is at-least-once: until a client acknowledges, the same messages are offered again. */
+class DeliveryCursors {
+  private readonly acked = new Map<string, number>();
+
+  next(user: string, conversation: Conversation, limit = 50): Message[] {
+    return conversation.fetchAfter(this.acked.get(user) ?? 0, limit);
+  }
+
+  ack(user: string, seq: number): void {
+    this.acked.set(user, Math.max(this.acked.get(user) ?? 0, seq)); // never moves backwards
+  }
+}
+
+/** Translate each (message, language) at most once, and only when someone reads it. */
+class TranslationCache {
+  private readonly cache = new Map<string, string>();
+  constructor(private readonly translate: (text: string, language: string) => string) {}
+
+  get(message: Message, language: string): string {
+    const key = `${message.seq}:${language}`;
+    let result = this.cache.get(key);
+    if (result === undefined) {
+      result = this.translate(message.text, language);
+      this.cache.set(key, result);
+    }
+    return result;
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.function.BiFunction;
+
+record Message(int seq, String sender, String clientMsgId, String text) {} // seq: per conversation, 1, 2, 3, ... assigned by the server
+
+final class Conversation {
+    private final List<Message> messages = new ArrayList<>();
+    private final Map<String, Message> byClientId = new HashMap<>();
+
+    /** Idempotent: a retry with the same (sender, clientMsgId) returns the stored message instead of adding a duplicate. */
+    synchronized Message send(String sender, String clientMsgId, String text) {
+        String dedupKey = sender + ":" + clientMsgId;
+        Message existing = byClientId.get(dedupKey);
+        if (existing != null) return existing;
+        Message message = new Message(messages.size() + 1, sender, clientMsgId, text);
+        messages.add(message);
+        byClientId.put(dedupKey, message);
+        return message;
+    }
+
+    /** Everything after a cursor, in order: what an offline client asks for when it comes back. */
+    synchronized List<Message> fetchAfter(int cursor, int limit) {
+        int from = Math.min(cursor, messages.size()); // seq n is at index n - 1, so index `cursor` is seq cursor + 1
+        return List.copyOf(messages.subList(from, Math.min(from + limit, messages.size())));
+    }
+}
+
+/** Delivery is at-least-once: until a client acknowledges, the same messages are offered again. */
+final class DeliveryCursors {
+    private final Map<String, Integer> acked = new HashMap<>();
+
+    List<Message> next(String user, Conversation conversation, int limit) {
+        return conversation.fetchAfter(acked.getOrDefault(user, 0), limit);
+    }
+
+    void ack(String user, int seq) {
+        acked.merge(user, seq, Math::max); // never moves backwards
+    }
+}
+
+/** Translate each (message, language) at most once, and only when someone reads it. */
+final class TranslationCache {
+    private record Key(int seq, String language) {}
+    private final Map<Key, String> cache = new HashMap<>();
+    private final BiFunction<String, String, String> translate;
+
+    TranslationCache(BiFunction<String, String, String> translate) { this.translate = translate; }
+
+    String get(Message message, String language) {
+        return cache.computeIfAbsent(new Key(message.seq(), language), k -> translate.apply(message.text(), language));
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"sync"
+)
+
+type Message struct {
+	Seq         int // per conversation, 1, 2, 3, ... assigned by the server
+	Sender      string
+	ClientMsgID string
+	Text        string
+}
+
+type Conversation struct {
+	mu         sync.Mutex
+	messages   []Message
+	byClientID map[string]Message
+}
+
+func NewConversation() *Conversation { return &Conversation{byClientID: map[string]Message{}} }
+
+// Send is idempotent: a retry with the same (sender, clientMsgID) returns the stored message instead of adding a duplicate.
+func (c *Conversation) Send(sender, clientMsgID, text string) Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	dedupKey := sender + ":" + clientMsgID
+	if existing, ok := c.byClientID[dedupKey]; ok {
+		return existing
+	}
+	m := Message{Seq: len(c.messages) + 1, Sender: sender, ClientMsgID: clientMsgID, Text: text}
+	c.messages = append(c.messages, m)
+	c.byClientID[dedupKey] = m
+	return m
+}
+
+// FetchAfter returns everything after a cursor, in order: what an offline client asks for when it comes back.
+func (c *Conversation) FetchAfter(cursor, limit int) []Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	from := min(cursor, len(c.messages)) // seq n is at index n - 1, so index cursor is seq cursor + 1
+	to := min(from+limit, len(c.messages))
+	return append([]Message(nil), c.messages[from:to]...)
+}
+
+// DeliveryCursors is at-least-once: until a client acknowledges, the same messages are offered again.
+type DeliveryCursors struct{ acked map[string]int }
+
+func NewDeliveryCursors() *DeliveryCursors { return &DeliveryCursors{acked: map[string]int{}} }
+
+func (d *DeliveryCursors) Next(user string, c *Conversation, limit int) []Message {
+	return c.FetchAfter(d.acked[user], limit)
+}
+
+func (d *DeliveryCursors) Ack(user string, seq int) {
+	d.acked[user] = max(d.acked[user], seq) // never moves backwards
+}
+
+// TranslationCache translates each (message, language) at most once, and only when someone reads it.
+type TranslationCache struct {
+	translate func(text, language string) string
+	cache     map[string]string
+}
+
+func NewTranslationCache(translate func(text, language string) string) *TranslationCache {
+	return &TranslationCache{translate: translate, cache: map[string]string{}}
+}
+
+func (t *TranslationCache) Get(m Message, language string) string {
+	key := fmt.Sprintf("%d:%s", m.Seq, language)
+	result, ok := t.cache[key]
+	if !ok {
+		result = t.translate(m.Text, language)
+		t.cache[key] = result
+	}
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Message {
+    seq: usize, // per conversation, 1, 2, 3, ... assigned by the server
+    sender: String,
+    client_msg_id: String,
+    text: String,
+}
+
+/// One writer per conversation: &mut self is the single-writer rule. In a service, wrap it in a Mutex or a partition owner.
+#[derive(Default)]
+struct Conversation {
+    messages: Vec<Message>,
+    by_client_id: HashMap<String, usize>, // dedup key -> index into messages
+}
+
+impl Conversation {
+    /// Idempotent: a retry with the same (sender, client_msg_id) returns the stored message instead of adding a duplicate.
+    fn send(&mut self, sender: &str, client_msg_id: &str, text: &str) -> Message {
+        let dedup_key = format!("{sender}:{client_msg_id}");
+        if let Some(&index) = self.by_client_id.get(&dedup_key) {
+            return self.messages[index].clone();
+        }
+        let message = Message { seq: self.messages.len() + 1, sender: sender.into(), client_msg_id: client_msg_id.into(), text: text.into() };
+        self.by_client_id.insert(dedup_key, self.messages.len());
+        self.messages.push(message.clone());
+        message
+    }
+
+    /// Everything after a cursor, in order: what an offline client asks for when it comes back.
+    fn fetch_after(&self, cursor: usize, limit: usize) -> &[Message] {
+        let from = cursor.min(self.messages.len()); // seq n is at index n - 1, so index `cursor` is seq cursor + 1
+        &self.messages[from..(from + limit).min(self.messages.len())]
+    }
+}
+
+/// Delivery is at-least-once: until a client acknowledges, the same messages are offered again.
+#[derive(Default)]
+struct DeliveryCursors {
+    acked: HashMap<String, usize>,
+}
+
+impl DeliveryCursors {
+    fn next<'a>(&self, user: &str, conversation: &'a Conversation, limit: usize) -> &'a [Message] {
+        conversation.fetch_after(self.acked.get(user).copied().unwrap_or(0), limit)
+    }
+
+    fn ack(&mut self, user: &str, seq: usize) {
+        let cursor = self.acked.entry(user.to_string()).or_insert(0);
+        *cursor = (*cursor).max(seq); // never moves backwards
+    }
+}
+
+/// Translate each (message, language) at most once, and only when someone reads it.
+struct TranslationCache {
+    translate: Box<dyn Fn(&str, &str) -> String>,
+    cache: HashMap<(usize, String), String>,
+}
+
+impl TranslationCache {
+    fn new(translate: impl Fn(&str, &str) -> String + 'static) -> Self {
+        Self { translate: Box::new(translate), cache: HashMap::new() }
+    }
+
+    fn get(&mut self, message: &Message, language: &str) -> &str {
+        self.cache.entry((message.seq, language.to_string())).or_insert_with(|| (self.translate)(&message.text, language))
+    }
+}
+```
+:::
+
+### Delivering to online and offline users
+
+- **Online:** the client holds a WebSocket (or a long-lived stream) to a gateway. The server pushes "conversation C has seq N". The client then fetches anything after its cursor. Pushing the event and fetching by cursor (instead of trusting the pushed payload alone) means a missed push cannot lose a message: the next fetch fills the gap.
+- **Offline:** the notification service sends a push, and after a delay an email or SMS if the preference says so, and coalesces ("3 new messages") instead of sending one per message. Nothing is queued per device; the log is the queue.
+- **Return after days:** the client sends its cursor per conversation (or one call returning the conversations with a newer `last_seq`). It receives the missing messages in order. A client that lost its local data uses cursor 0 and pages through history.
+- **Gaps:** because `seq` is gap-free, a client that sees 7 then 9 knows 8 is missing and fetches it.
+- **Retention:** the log is kept according to policy and legal requirements; deleted messages leave a tombstone so the sequence stays contiguous.
+
+### Translation
+
+- Detect the language of each message once, and store it.
+- Translate **on read, per target language**, then cache the result (the cache above): most messages are read in one language, so translating every message into every language would waste money.
+- Always keep and show the original; machine translation can be wrong about names, dates and tone. Offer "show original".
+- Moderate before and after translation, and do not let the translation service see attachments or data it does not need. Treat the translator as an unreliable dependency: a timeout shows the original with a "translation unavailable" note rather than blocking the message.
+
+### Attachments
+
+- The client asks the server for a **pre-signed upload URL**, uploads the file straight to object storage (not through your API servers), then sends a message referencing the object key.
+- A scanning job (malware, nudity and policy checks) runs before the file is made visible; until then, the message shows a placeholder.
+- Enforce type and size limits, strip metadata (location) from images, serve through a CDN with short-lived signed URLs, and never serve user uploads from the main domain.
+
+### Scale and operations
+
+- **Storage:** messages are small and append-only. A wide-column store or a sharded relational table keyed by (conversation, seq) fits; hot recent messages come from cache.
+- **Gateway:** stateful connections need load balancing with sticky routing and a pub/sub layer (for example Redis or a log) to fan an event out to the gateway that holds the user's connection.
+- **Monitor:** end-to-end delivery latency, the fraction of sends that were retried (idempotency hit rate), push delivery rate, translation latency and cache hit rate, and cursor lag (how far behind active clients are).
+
+### Edge cases
+
+- **Group conversations (co-hosts):** the same model; each participant has a cursor.
+- **Edits and deletes:** model them as new events that reference the original `seq`, so ordering and cursors stay simple.
+- **Two devices for one user:** cursors are per user and device for delivery, and read state is per user.
+- **Clock skew:** never compare device timestamps for order; show times from the server.
+- **Spam and scams:** rate limits per sender, link and phone number detection, and warnings about leaving the platform to pay.
+
+### Follow-ups
+
+- **"Why not just use timestamps?"** They are not unique, not monotonic across devices and not trustworthy. A per-conversation sequence is cheap and gives a total order.
+- **"What if the sequence counter becomes a hotspot?"** A single conversation is low traffic. Where it is not (a huge group), batch or use a log partition as the single writer.
+- **"How do you guarantee exactly-once?"** You do not; you give at-least-once delivery with idempotent send (client id) and idempotent receive (clients ignore a seq they already have), which looks exactly-once to the user.
+- **"How would you add end-to-end encryption?"** The server can no longer translate or scan content, so translation and moderation move to the client or to explicit user-initiated flows; it is a product decision with large trade-offs.
+
+### References
+
+- Martin Kleppmann, *Designing Data-Intensive Applications*: logs, ordering and idempotence.
+- Amazon S3 documentation: presigned URLs.
+- RFC 6455: The WebSocket Protocol.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The data model and the choice of delivery channels are a generic design. The conversation, cursor and translation-cache code was run in all four languages against random interleavings of sends and retries from two senders; sequence numbers stayed gap-free, retries never duplicated, and an offline reader received everything exactly in order.
+
+## A guest's payment is authorized but the booking service crashes before confirming: where does the fix belong and how do you recover stuck pending bookings?
+<!--
+id: payment-authorized-booking-pending-recovery
+level: senior
+tags: backend, payments, reliability, saga, outbox, reconciliation, idempotency, state machine, recovery
+minutes: 28
+-->
+
+> [!PROMPT]
+> A guest's payment is authorized, but the booking service crashes before confirming the reservation. The host never sees the booking, and the guest sees "pending" forever. Where does the fix belong, and how do you recover these bookings? Explain how you would prevent the situation and how you would repair the ones that already exist.
+
+> [!HINT]
+> - Which steps of "reserve, charge, confirm" can fail independently, and what does each failure leave behind?
+> - If the process that should finish the job is gone, what else can notice that the job is unfinished?
+> - Is "authorized" a final state of money?
+
+> [!TLDR]
+> The bug is a multi-step workflow whose progress lives only in a process's memory, so a crash strands it. The fix belongs in the design, not in a try/catch: record intent durably before the risky call (a `pending` booking with the payment id and an idempotency key), make each step idempotent, and make the state machine resumable. Then add a recovery path that does not depend on the crashed process: a webhook from the payment provider (which fires even if your service was down, and is retried) and a periodic reconciler that finds bookings stuck in `pending` for longer than a few minutes, asks the payment provider for the truth by payment id, and finishes the job: confirm if the money is authorized and the dates are still held, or void the authorization and release the dates if not. Notify host and guest from an outbox in the same transaction as the confirmation. Authorizations expire (often after about a week), so stuck money resolves itself eventually, but the guest should not wait for that.
+
+### What went wrong
+
+```text
+1. create booking (pending), hold dates           ✓
+2. authorize payment                              ✓  (money is on hold at the guest's bank)
+3. ── crash ──
+4. confirm booking, notify host                   ✗  never runs
+```
+
+Each step can fail independently, and there is no distributed transaction across your database and the payment provider. After a crash between 2 and 4 you have a payment without a confirmed booking, which is the worst combination: the guest's money is held and they have nothing. The mirror image (a confirmed booking without payment) is just as bad, so the ordering matters and so does the recovery.
+
+### Prevent it: make the workflow durable and resumable
+
+1. **Write intent first.** Insert the booking as `pending` with a unique **idempotency key** and the dates held, *before* calling the payment provider. The database now knows a payment may be in flight.
+2. **Call the provider with that key**, and store the provider's payment id on the booking as soon as it is known (create the payment intent first, store its id, then authorize).
+3. **Confirm in one transaction:** set `confirmed` only where status is still `pending` (a compare-and-set), write the host and guest notifications to an **outbox** in the same transaction, and capture the payment later (at check-in or after confirmation).
+4. **Idempotent everywhere.** Confirming twice must do nothing the second time; voiding twice must do nothing the second time. Then any component may retry any step safely.
+
+This is the saga pattern in miniature: a sequence of local steps with explicit states, where each step can be retried and a failure triggers a compensation (void the authorization, release the dates).
+
+### Recover: two independent mechanisms
+
+- **Webhook from the payment provider** (`payment.authorized`, `payment.failed`): the provider calls you when the state changes and retries until you answer. If your service was down, the event is delivered when it comes back. Handle it with the same idempotent confirm logic. Do not trust the webhook body alone; fetch the payment by id (or verify the signature) before acting.
+- **A reconciler (sweeper):** every minute or two, find bookings that are `pending` and older than a threshold (longer than any normal checkout takes), and for each one ask the provider for the payment's real state. This catches lost webhooks, bugs and crashes in any component, because it does not depend on any of them.
+
+Decision table for one stuck booking:
+
+| Payment state at the provider | Dates still held? | Action |
+|---|---|---|
+| Authorized (or captured) | Yes | Confirm the booking, write the outbox events |
+| Authorized (or captured) | No (hold expired, someone else booked) | Void or refund the payment, cancel the booking, tell the guest and offer alternatives |
+| Failed, voided or expired | Any | Cancel the booking, release the hold |
+| No payment was ever created | Hold expired | Cancel the booking, release the hold |
+| The provider call itself failed | Any | Leave it `pending` and retry on the next sweep |
+
+### The recovery logic in code
+
+:::nodejs
+```ts
+type BookingStatus = 'pending' | 'confirmed' | 'cancelled';
+type PaymentState = 'authorized' | 'captured' | 'failed' | 'voided' | 'none';
+
+interface Booking {
+  id: string;
+  status: BookingStatus;
+  paymentId: string | null;
+  createdAt: number; // ms
+  holdUntil: number; // ms: how long the dates are held for this booking
+}
+
+interface Payments {
+  /** The provider's truth. May throw when the provider is unavailable. */
+  state(paymentId: string): PaymentState;
+  void(paymentId: string): void;
+}
+
+interface RecoveryReport {
+  confirmed: number;
+  cancelled: number;
+  voided: number;
+  retryLater: number;
+}
+
+class BookingRecovery {
+  readonly outbox: { type: 'booking.confirmed' | 'booking.cancelled'; bookingId: string }[] = [];
+
+  constructor(
+    private readonly bookings: Map<string, Booking>,
+    private readonly payments: Payments,
+    private readonly now: () => number,
+    private readonly stuckAfterMs = 120_000,
+  ) {}
+
+  /** Safe to run as often as you like, from several workers: every transition is a compare-and-set on `pending`. */
+  sweep(): RecoveryReport {
+    const report: RecoveryReport = { confirmed: 0, cancelled: 0, voided: 0, retryLater: 0 };
+    for (const booking of this.bookings.values()) {
+      if (booking.status !== 'pending' || this.now() - booking.createdAt < this.stuckAfterMs) continue;
+
+      let payment: PaymentState = 'none';
+      if (booking.paymentId !== null) {
+        try {
+          payment = this.payments.state(booking.paymentId);
+        } catch {
+          report.retryLater += 1; // the provider is down: do not guess
+          continue;
+        }
+      }
+
+      const holdValid = this.now() <= booking.holdUntil;
+      const hasMoney = payment === 'authorized' || payment === 'captured';
+
+      if (hasMoney && holdValid) {
+        this.transition(booking, 'confirmed');
+        report.confirmed += 1;
+      } else if (hasMoney) {
+        this.payments.void(booking.paymentId!); // idempotent at the provider
+        this.transition(booking, 'cancelled');
+        report.voided += 1;
+        report.cancelled += 1;
+      } else if (payment === 'none' && holdValid) {
+        // no payment yet and the guest may still be on the payment page: wait for the hold to run out
+        report.retryLater += 1;
+      } else {
+        this.transition(booking, 'cancelled');
+        report.cancelled += 1;
+      }
+    }
+    return report;
+  }
+
+  /** In a database: UPDATE bookings SET status = $2 WHERE id = $1 AND status = 'pending', plus the outbox insert in the same transaction. */
+  private transition(booking: Booking, to: 'confirmed' | 'cancelled'): void {
+    if (booking.status !== 'pending') return;
+    booking.status = to;
+    this.outbox.push({ type: to === 'confirmed' ? 'booking.confirmed' : 'booking.cancelled', bookingId: booking.id });
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.function.LongSupplier;
+
+enum BookingStatus { PENDING, CONFIRMED, CANCELLED }
+enum PaymentState { AUTHORIZED, CAPTURED, FAILED, VOIDED, NONE }
+
+final class Booking {
+    final String id;
+    BookingStatus status;
+    final String paymentId; // null until a payment has been created
+    final long createdAt;   // ms
+    final long holdUntil;   // ms: how long the dates are held for this booking
+
+    Booking(String id, BookingStatus status, String paymentId, long createdAt, long holdUntil) {
+        this.id = id; this.status = status; this.paymentId = paymentId; this.createdAt = createdAt; this.holdUntil = holdUntil;
+    }
+}
+
+final class ProviderUnavailable extends RuntimeException {}
+
+interface Payments {
+    /** The provider's truth. Throws ProviderUnavailable when the provider is down. */
+    PaymentState state(String paymentId);
+    void voidPayment(String paymentId); // idempotent at the provider
+}
+
+record OutboxEvent(String type, String bookingId) {}
+record RecoveryReport(int confirmed, int cancelled, int voided, int retryLater) {}
+
+final class BookingRecovery {
+    final List<OutboxEvent> outbox = new ArrayList<>();
+    private final Map<String, Booking> bookings;
+    private final Payments payments;
+    private final LongSupplier now;
+    private final long stuckAfterMs;
+
+    BookingRecovery(Map<String, Booking> bookings, Payments payments, LongSupplier now, long stuckAfterMs) {
+        this.bookings = bookings; this.payments = payments; this.now = now; this.stuckAfterMs = stuckAfterMs;
+    }
+
+    /** Safe to run as often as you like, from several workers: every transition is a compare-and-set on PENDING. */
+    RecoveryReport sweep() {
+        int confirmed = 0, cancelled = 0, voided = 0, retryLater = 0;
+        for (Booking booking : bookings.values()) {
+            if (booking.status != BookingStatus.PENDING || now.getAsLong() - booking.createdAt < stuckAfterMs) continue;
+
+            PaymentState payment = PaymentState.NONE;
+            if (booking.paymentId != null) {
+                try {
+                    payment = payments.state(booking.paymentId);
+                } catch (ProviderUnavailable e) {
+                    retryLater++; // the provider is down: do not guess
+                    continue;
+                }
+            }
+
+            boolean holdValid = now.getAsLong() <= booking.holdUntil;
+            boolean hasMoney = payment == PaymentState.AUTHORIZED || payment == PaymentState.CAPTURED;
+
+            if (hasMoney && holdValid) {
+                transition(booking, BookingStatus.CONFIRMED);
+                confirmed++;
+            } else if (hasMoney) {
+                payments.voidPayment(booking.paymentId);
+                transition(booking, BookingStatus.CANCELLED);
+                voided++;
+                cancelled++;
+            } else if (payment == PaymentState.NONE && holdValid) {
+                retryLater++; // no payment yet and the guest may still be on the payment page: wait for the hold to run out
+            } else {
+                transition(booking, BookingStatus.CANCELLED);
+                cancelled++;
+            }
+        }
+        return new RecoveryReport(confirmed, cancelled, voided, retryLater);
+    }
+
+    /** In a database: UPDATE bookings SET status = ? WHERE id = ? AND status = 'pending', plus the outbox insert in the same transaction. */
+    private void transition(Booking booking, BookingStatus to) {
+        if (booking.status != BookingStatus.PENDING) return;
+        booking.status = to;
+        outbox.add(new OutboxEvent(to == BookingStatus.CONFIRMED ? "booking.confirmed" : "booking.cancelled", booking.id));
+    }
+}
+```
+:::
+
+:::go
+```go
+import "errors"
+
+type BookingStatus string
+
+const (
+	Pending   BookingStatus = "pending"
+	Confirmed BookingStatus = "confirmed"
+	Cancelled BookingStatus = "cancelled"
+)
+
+type PaymentState string
+
+const (
+	Authorized PaymentState = "authorized"
+	Captured   PaymentState = "captured"
+	PayFailed  PaymentState = "failed"
+	PayVoided  PaymentState = "voided"
+	NoPayment  PaymentState = "none"
+)
+
+type Booking struct {
+	ID        string
+	Status    BookingStatus
+	PaymentID string // "" until a payment has been created
+	CreatedAt int64  // ms
+	HoldUntil int64  // ms: how long the dates are held for this booking
+}
+
+var ErrProviderUnavailable = errors.New("payment provider unavailable")
+
+type Payments interface {
+	// State is the provider's truth. It returns ErrProviderUnavailable when the provider is down.
+	State(paymentID string) (PaymentState, error)
+	Void(paymentID string) // idempotent at the provider
+}
+
+type OutboxEvent struct{ Type, BookingID string }
+
+type RecoveryReport struct{ Confirmed, Cancelled, Voided, RetryLater int }
+
+type BookingRecovery struct {
+	Bookings     []*Booking // in a service this is a table; a slice keeps the sweep order obvious
+	Payments     Payments
+	Now          func() int64
+	StuckAfterMs int64
+	Outbox       []OutboxEvent
+}
+
+// Sweep is safe to run as often as you like, from several workers: every transition is a compare-and-set on Pending.
+func (r *BookingRecovery) Sweep() RecoveryReport {
+	var report RecoveryReport
+	for _, b := range r.Bookings {
+		if b.Status != Pending || r.Now()-b.CreatedAt < r.StuckAfterMs {
+			continue
+		}
+		payment := NoPayment
+		if b.PaymentID != "" {
+			state, err := r.Payments.State(b.PaymentID)
+			if err != nil {
+				report.RetryLater++ // the provider is down: do not guess
+				continue
+			}
+			payment = state
+		}
+
+		holdValid := r.Now() <= b.HoldUntil
+		hasMoney := payment == Authorized || payment == Captured
+
+		switch {
+		case hasMoney && holdValid:
+			r.transition(b, Confirmed)
+			report.Confirmed++
+		case hasMoney:
+			r.Payments.Void(b.PaymentID)
+			r.transition(b, Cancelled)
+			report.Voided++
+			report.Cancelled++
+		case payment == NoPayment && holdValid:
+			report.RetryLater++ // no payment yet and the guest may still be on the payment page: wait for the hold to run out
+		default:
+			r.transition(b, Cancelled)
+			report.Cancelled++
+		}
+	}
+	return report
+}
+
+// transition is, in a database: UPDATE bookings SET status = $2 WHERE id = $1 AND status = 'pending', plus the outbox insert in the same transaction.
+func (r *BookingRecovery) transition(b *Booking, to BookingStatus) {
+	if b.Status != Pending {
+		return
+	}
+	b.Status = to
+	kind := "booking.cancelled"
+	if to == Confirmed {
+		kind = "booking.confirmed"
+	}
+	r.Outbox = append(r.Outbox, OutboxEvent{kind, b.ID})
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookingStatus {
+    Pending,
+    Confirmed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaymentState {
+    Authorized,
+    Captured,
+    Failed,
+    Voided,
+    None,
+}
+
+struct Booking {
+    id: String,
+    status: BookingStatus,
+    payment_id: Option<String>, // None until a payment has been created
+    created_at: i64,            // ms
+    hold_until: i64,            // ms: how long the dates are held for this booking
+}
+
+struct ProviderUnavailable;
+
+trait Payments {
+    /// The provider's truth. Err when the provider is down.
+    fn state(&self, payment_id: &str) -> Result<PaymentState, ProviderUnavailable>;
+    fn void(&mut self, payment_id: &str); // idempotent at the provider
+}
+
+#[derive(Debug, PartialEq)]
+struct OutboxEvent {
+    kind: &'static str,
+    booking_id: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RecoveryReport {
+    confirmed: u32,
+    cancelled: u32,
+    voided: u32,
+    retry_later: u32,
+}
+
+struct BookingRecovery<P: Payments> {
+    bookings: BTreeMap<String, Booking>,
+    payments: P,
+    stuck_after_ms: i64,
+    outbox: Vec<OutboxEvent>,
+}
+
+impl<P: Payments> BookingRecovery<P> {
+    /// Safe to run as often as you like, from several workers: every transition is a compare-and-set on Pending.
+    fn sweep(&mut self, now: i64) -> RecoveryReport {
+        let mut report = RecoveryReport::default();
+        let ids: Vec<String> = self.bookings.keys().cloned().collect();
+        for id in ids {
+            let booking = &self.bookings[&id];
+            if booking.status != BookingStatus::Pending || now - booking.created_at < self.stuck_after_ms {
+                continue;
+            }
+            let payment = match &booking.payment_id {
+                None => PaymentState::None,
+                Some(pid) => match self.payments.state(pid) {
+                    Ok(state) => state,
+                    Err(ProviderUnavailable) => {
+                        report.retry_later += 1; // the provider is down: do not guess
+                        continue;
+                    }
+                },
+            };
+            let hold_valid = now <= booking.hold_until;
+            let has_money = matches!(payment, PaymentState::Authorized | PaymentState::Captured);
+            let payment_id = booking.payment_id.clone();
+
+            if has_money && hold_valid {
+                self.transition(&id, BookingStatus::Confirmed);
+                report.confirmed += 1;
+            } else if has_money {
+                self.payments.void(payment_id.as_deref().unwrap());
+                self.transition(&id, BookingStatus::Cancelled);
+                report.voided += 1;
+                report.cancelled += 1;
+            } else if payment == PaymentState::None && hold_valid {
+                report.retry_later += 1; // no payment yet and the guest may still be on the payment page: wait for the hold to run out
+            } else {
+                self.transition(&id, BookingStatus::Cancelled);
+                report.cancelled += 1;
+            }
+        }
+        report
+    }
+
+    /// In a database: UPDATE bookings SET status = $2 WHERE id = $1 AND status = 'pending', plus the outbox insert in the same transaction.
+    fn transition(&mut self, id: &str, to: BookingStatus) {
+        let booking = self.bookings.get_mut(id).unwrap();
+        if booking.status != BookingStatus::Pending {
+            return;
+        }
+        booking.status = to;
+        let kind = if to == BookingStatus::Confirmed { "booking.confirmed" } else { "booking.cancelled" };
+        self.outbox.push(OutboxEvent { kind, booking_id: id.to_string() });
+    }
+}
+```
+:::
+
+The webhook handler calls the same `transition` logic for one booking. Both paths converge on one function, which is why the result does not depend on which of them gets there first.
+
+### Where the fix does *not* belong
+
+- **A broader `try/catch` or a `finally` block:** a crash, a deploy or a lost machine does not run `finally`.
+- **Retrying in memory:** the retry dies with the process.
+- **Making the guest retry:** the guest's second attempt creates a second authorization and a second booking.
+- **A two-phase commit with the payment provider:** providers do not offer it; design for compensation instead.
+
+### What the guest and host see
+
+- While a booking is `pending`, show the guest a clear "confirming your reservation" state with a timeout promise ("we will confirm or release your payment within 15 minutes"), not an endless spinner.
+- If recovery confirms it, the host and guest get the normal notifications. If it cancels, the guest gets a message that no charge will be made (an authorization is a hold, and the provider releases it), with alternatives.
+- Support gets an alert when a booking is stuck beyond the reconciler's threshold twice.
+
+### Edge cases
+
+- **Webhook and sweeper race:** both try to confirm; the compare-and-set on `pending` lets exactly one win, and the loser does nothing.
+- **Provider says authorized but the guest abandoned the page:** with the hold still valid, confirming is correct if the guest completed authorization; if the product requires an explicit guest confirmation step, that step belongs before authorization.
+- **Authorization expiry:** an unresolved authorization falls off by itself after the provider's window. Do not rely on it (the guest sees money held for days), but know that the failure is bounded.
+- **Money moved without a booking** (captured, no row): reconcile provider reports against bookings daily and alert on orphans.
+
+### Follow-ups
+
+- **"Why store the payment id before authorizing?"** So the reconciler can find the payment even when the process dies right after the provider call. If you only learn the id from the response, a crash loses it; the idempotency key lets you look it up anyway.
+- **"How do you test it?"** Kill the service between each pair of steps (fault injection), then run the sweeper and assert that each booking ends confirmed with the payment held or cancelled with the payment released, never anything else.
+- **"Outbox vs publishing directly?"** The outbox makes the state change and the "tell the host" event atomic, so a crash cannot confirm without notifying.
+
+### References
+
+- Chris Richardson, *Microservices Patterns*: the saga pattern and the transactional outbox.
+- Stripe API documentation: PaymentIntents, idempotent requests, and webhooks (including retries and signature verification).
+- Martin Kleppmann, *Designing Data-Intensive Applications*: reliable workflows and idempotence.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The thresholds and the table are one reasonable policy. The recovery code was run in all four languages against bookings in each payment state, including a provider that throws, a stale hold and a second sweep that had to change nothing.
+
+## Search is fast all year but crawls whenever a long holiday weekend opens up because availability checks explode: what do you cache and what can you never cache?
+<!--
+id: search-slow-holiday-weekend-cache
+level: senior
+tags: backend, caching, cache stampede, single flight, thundering herd, search, availability, ttl, performance
+minutes: 28
+-->
+
+> [!PROMPT]
+> Search is fast all year, but slows to a crawl every time a long holiday weekend opens up for booking, because availability checks explode. What do you cache, and what can you never cache? Explain why it breaks at exactly that moment and what you change.
+
+> [!HINT]
+> - What is special about the first minutes after dates open: how many people ask the same question, and how likely is that question to be in the cache?
+> - Which answers are expensive to compute and tolerate being a few seconds old, and which one decides whether money changes hands?
+> - What happens when a popular cache entry expires and a thousand requests all miss together?
+
+> [!TLDR]
+> At the moment a holiday weekend opens, a huge number of guests run searches for the same few date ranges and cities. Those exact queries are new, so the cache is cold, and each one triggers many availability lookups. Two things multiply the load: every request misses at once (a cache stampede, also called a thundering herd) and each miss does the expensive work again. Fix it in layers. Cache what is expensive and tolerates staleness: the date-independent geo and filter stage, availability bitmaps (derived data), and whole result pages for popular (area, dates, guests) combinations with a short TTL (tens of seconds). Prevent the stampede with request coalescing (single flight: one request recomputes, the rest wait for it), jittered TTLs so entries do not expire together, serving slightly stale data while one request refreshes in the background, and pre-warming the obvious keys before the dates open. Never cache the final bookable decision or the price quote used at checkout: those are re-checked against the source of truth inside the booking transaction, because a stale "available" there is a double booking and a stale price is a dispute.
+
+### Why it breaks at that moment
+
+```text
+normal day:   many different queries ─▶ cache hit rate high ─▶ database/availability service mostly idle
+holiday opens: millions of the SAME new query ─▶ all miss ─▶ each does N availability lookups ─▶ saturation
+```
+
+Three effects stack:
+
+1. **Cold keys and a narrow key space:** everyone searches the same dates and the same popular cities, but those keys did not exist a minute ago.
+2. **Stampede:** while the first request computes the answer, a thousand more arrive, miss and start computing the same answer. The backend sees a thousand times the work it needs.
+3. **Fan-out per request:** each search checks availability for hundreds or thousands of candidate listings, so each miss costs a lot, and slow responses make clients retry and refresh, which adds more load (a retry storm).
+
+### What to cache, with how long and why
+
+| Data | Cache? | Freshness | Reason |
+|---|---|---|---|
+| Geo and static-filter candidates for an area (no dates) | Yes, long (minutes to hours) | Listings change slowly | Date-independent, so one entry serves every date range |
+| Availability bitmap per listing | Yes, in memory, updated from events | Seconds | Derived from bookings; cheap to hold, expensive to recompute |
+| Whole result page for popular (area, dates, guests, sort) | Yes, short TTL (for example 30 to 60 s), jittered | Seconds | Absorbs the herd; a few seconds of staleness is harmless |
+| Listing details, photos, reviews | Yes, long, with CDN | Minutes to hours | Not time-critical |
+| Nightly prices for search display | Yes, short TTL or versioned updates | Seconds to minutes | Approximate is fine for a result list |
+| **The decision "can this guest book these dates now?"** | **Never** | Exact | Decided inside the booking transaction against the constraint |
+| **The price quote used to charge the guest** | **Never as a cache; use a signed quote with a short expiry** | Exact | Must match what is charged |
+| Payment state, balances, anything that moves money | Never | Exact | Source of truth only |
+
+The rule: **a cache may make a search faster or cheaper, but it may never be the thing that decides whether a booking succeeds.** Search can be wrong by a few seconds because checkout re-checks. Checkout cannot be wrong at all.
+
+### Preventing the stampede: single flight
+
+The core idea is simple. When a key is missing, only one caller computes it. Everyone else who misses on the same key waits for that one computation and shares its result. The model below also shows a TTL check with an injectable clock.
+
+:::nodejs
+```ts
+interface Entry<V> {
+  value: V;
+  expiresAt: number;
+}
+
+class TtlCache<V> {
+  private readonly entries = new Map<string, Entry<V>>();
+  private readonly inFlight = new Map<string, Promise<V>>();
+
+  constructor(
+    private readonly ttlMs: number,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async get(key: string, load: () => Promise<V>): Promise<V> {
+    const hit = this.entries.get(key);
+    if (hit && hit.expiresAt > this.now()) return hit.value;
+
+    // Single flight: everyone who misses while a load is running waits for that one load.
+    const running = this.inFlight.get(key);
+    if (running) return running;
+
+    const promise = load()
+      .then((value) => {
+        this.entries.set(key, { value, expiresAt: this.now() + this.ttlMs }); // only successes are cached
+        return value;
+      })
+      .finally(() => this.inFlight.delete(key)); // a failure is shared by the current waiters, but the next call tries again
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+
+final class TtlCache<V> {
+    private record Entry<V>(V value, long expiresAt) {}
+
+    private final ConcurrentHashMap<String, Entry<V>> entries = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<V>> inFlight = new ConcurrentHashMap<>();
+    private final long ttlMs;
+    private final LongSupplier now;
+
+    TtlCache(long ttlMs, LongSupplier now) { this.ttlMs = ttlMs; this.now = now; }
+
+    private V fresh(String key) {
+        Entry<V> hit = entries.get(key);
+        return hit != null && hit.expiresAt() > now.getAsLong() ? hit.value() : null;
+    }
+
+    V get(String key, Supplier<V> load) {
+        V cached = fresh(key);
+        if (cached != null) return cached;
+
+        // Single flight: the first caller to register becomes the leader; everyone else waits for its result.
+        CompletableFuture<V> mine = new CompletableFuture<>();
+        CompletableFuture<V> leader = inFlight.putIfAbsent(key, mine);
+        if (leader != null) return leader.join(); // a failure surfaces here as a CompletionException
+
+        try {
+            cached = fresh(key); // another leader may have finished between our first check and registering
+            V value = cached != null ? cached : load.get();
+            if (cached == null) entries.put(key, new Entry<>(value, now.getAsLong() + ttlMs)); // only successes are cached
+            mine.complete(value);
+            return value;
+        } catch (RuntimeException e) {
+            mine.completeExceptionally(e); // shared with the current waiters; the next call tries again
+            throw e;
+        } finally {
+            inFlight.remove(key, mine);
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sync"
+
+type entry[V any] struct {
+	value     V
+	expiresAt int64
+}
+
+// flight is one in-progress load that every concurrent caller for the same key shares.
+type flight[V any] struct {
+	done  chan struct{}
+	value V
+	err   error
+}
+
+type TtlCache[V any] struct {
+	mu       sync.Mutex
+	entries  map[string]entry[V]
+	inFlight map[string]*flight[V]
+	ttlMs    int64
+	now      func() int64
+}
+
+func NewTtlCache[V any](ttlMs int64, now func() int64) *TtlCache[V] {
+	return &TtlCache[V]{entries: map[string]entry[V]{}, inFlight: map[string]*flight[V]{}, ttlMs: ttlMs, now: now}
+}
+
+func (c *TtlCache[V]) Get(key string, load func() (V, error)) (V, error) {
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok && e.expiresAt > c.now() {
+		c.mu.Unlock()
+		return e.value, nil
+	}
+	// Single flight: everyone who misses while a load is running waits for that one load.
+	if f, ok := c.inFlight[key]; ok {
+		c.mu.Unlock()
+		<-f.done
+		return f.value, f.err
+	}
+	f := &flight[V]{done: make(chan struct{})}
+	c.inFlight[key] = f
+	c.mu.Unlock()
+
+	f.value, f.err = load()
+
+	c.mu.Lock()
+	if f.err == nil { // only successes are cached; a failure is shared by the current waiters and the next call tries again
+		c.entries[key] = entry[V]{f.value, c.now() + c.ttlMs}
+	}
+	delete(c.inFlight, key)
+	c.mu.Unlock()
+	close(f.done)
+	return f.value, f.err
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// One in-progress load that every concurrent caller for the same key shares.
+struct Flight<V> {
+    result: Mutex<Option<Result<V, String>>>,
+    ready: Condvar,
+}
+
+struct State<V> {
+    entries: HashMap<String, (V, u64)>, // value, expires_at
+    in_flight: HashMap<String, Arc<Flight<V>>>,
+}
+
+struct TtlCache<V: Clone> {
+    ttl_ms: u64,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    state: Mutex<State<V>>,
+}
+
+impl<V: Clone> TtlCache<V> {
+    fn new(ttl_ms: u64, now: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self { ttl_ms, now: Box::new(now), state: Mutex::new(State { entries: HashMap::new(), in_flight: HashMap::new() }) }
+    }
+
+    fn get(&self, key: &str, load: impl FnOnce() -> Result<V, String>) -> Result<V, String> {
+        let flight = {
+            let mut state = self.state.lock().unwrap();
+            if let Some((value, expires_at)) = state.entries.get(key) {
+                if *expires_at > (self.now)() {
+                    return Ok(value.clone());
+                }
+            }
+            // Single flight: everyone who misses while a load is running waits for that one load.
+            if let Some(running) = state.in_flight.get(key) {
+                let running = Arc::clone(running);
+                drop(state);
+                let mut slot = running.result.lock().unwrap();
+                while slot.is_none() {
+                    slot = running.ready.wait(slot).unwrap();
+                }
+                return slot.clone().unwrap();
+            }
+            let flight = Arc::new(Flight { result: Mutex::new(None), ready: Condvar::new() });
+            state.in_flight.insert(key.to_string(), Arc::clone(&flight));
+            flight
+        };
+
+        let outcome = load(); // no lock is held while loading
+
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Ok(value) = &outcome {
+                state.entries.insert(key.to_string(), (value.clone(), (self.now)() + self.ttl_ms)); // only successes are cached
+            }
+            state.in_flight.remove(key);
+        }
+        *flight.result.lock().unwrap() = Some(outcome.clone());
+        flight.ready.notify_all(); // a failure is shared with the current waiters; the next call tries again
+        outcome
+    }
+}
+```
+:::
+
+Run this in front of the availability service and a thousand simultaneous identical searches cause one computation. Failures are not cached, so one error does not poison the key; production code usually adds a short negative cache or a circuit breaker so that a failing dependency is not hit by every retry either.
+
+### More defences
+
+- **Jittered TTL:** add a random 10 to 20 percent to every TTL so that entries created together do not expire together.
+- **Stale-while-revalidate:** when an entry has just expired, return the stale value immediately and refresh in the background (one refresher, through single flight). The user sees a fast answer that is a few seconds old.
+- **Pre-warming:** before a known release (a holiday calendar opening, a sale), run the popular (city, dates) queries yourself so the first real user hits a warm cache.
+- **Load shedding and backpressure:** cap concurrent availability checks per node, reject or degrade (fewer candidates, no personalisation) rather than queue forever, and return `429` with `Retry-After` so clients back off. Clients should use exponential backoff with jitter.
+- **Coarser keys:** normalise the query so that near-identical requests share a key (round the map viewport to cells, canonicalise the guest count to buckets, sort filters).
+- **Cheaper work per miss:** check availability from the in-memory bitmap on the surviving candidates only, not for every listing in the area.
+- **Tiered caches:** per-node memory in front of a shared cache (for example Redis), so the shared layer sees one request per node, not one per user.
+
+### Checkout stays exact
+
+When a guest opens a listing from search and clicks Reserve, the booking flow takes a hold with a database constraint on (listing, dates) and re-computes the price quote. If the cached search said "available" and the constraint says "taken", the guest sees "just booked" and the cache gets one failure to learn from: track the share of such failures as a staleness metric and shorten TTLs for the dates that cause the most of them.
+
+### Measuring it
+
+- Cache hit rate per layer and per key class (hot dates vs normal).
+- Number of loader executions per key per minute (should be near 1 per TTL for hot keys; a high number means a stampede).
+- p50/p99 latency and the backend's concurrent request count during a release.
+- Share of search results that fail the final availability check.
+- Retries per request, to detect retry storms.
+
+### Follow-ups
+
+- **"Why not just make the TTL longer?"** A longer TTL lowers load but raises the chance of showing booked listings; and the herd only moves to the moment the long TTL ends unless jitter and refresh-ahead are used.
+- **"Redis went down and every request hits the database."** That is a stampede too. Single flight per node, a small in-process cache, load shedding and a circuit breaker keep the database alive.
+- **"Where does single flight live in a multi-node system?"** Per node is the simple answer (n requests at most for n nodes). A distributed lock or a lease on the key gives one request overall but adds a dependency; most systems accept per-node coalescing.
+
+### References
+
+- Wikipedia and engineering blogs on cache stampede (thundering herd) and request coalescing; the `singleflight` pattern in Go's `golang.org/x/sync` package is a well-known implementation.
+- RFC 5861: HTTP Cache-Control extensions for stale content (`stale-while-revalidate`, `stale-if-error`).
+- Google SRE Book, chapters on handling overload and addressing cascading failures.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The TTLs and the table are rules of thumb, not measured values. The single-flight cache was run in all four languages: 64 concurrent callers for one key caused one load, an expired key reloaded once, a failed load was shared by the waiters and not cached, and different keys loaded independently.
+
+## A guest cancels and the refund succeeds, but the host's payout for that stay already went out: how do you reconcile without leaving the host's balance wrong?
+<!--
+id: refund-after-payout-ledger-reconcile
+level: senior
+tags: backend, payments, ledger, double entry, refunds, reconciliation, idempotency, integer money, negative balance
+minutes: 28
+-->
+
+> [!PROMPT]
+> A guest cancels. The refund to the guest succeeds, but the host's payout for that stay has already been sent. How do you reconcile this without leaving the host's balance wrong? Describe the data model, what you post, what happens to the host, and how you make the process safe to retry.
+
+> [!HINT]
+> - Is the host's balance a number you update, or something you can derive?
+> - Money was paid out for a stay that is now refunded. Who is owed what, and what are the options to recover it?
+> - What must be true of every transaction you record, and how do you stop the same refund being booked twice?
+
+> [!TLDR]
+> Never edit a balance; record facts in an append-only double-entry ledger where every transaction is a set of postings that sum to zero, in integer minor units. The host's balance is derived from their postings. When a refund arrives after the payout, you do not change history: you post a reversal of the host's share, which makes the host's balance negative (they now owe the platform that amount). Then you recover it by a clear policy: net it against future payouts (the default, because the host keeps earning), ask the host to repay or debit their payout method where allowed, or have the platform absorb it under a host protection policy when the cancellation was not the host's fault. Make every posting idempotent with a transaction id derived from the business event (for example `refund:<refund id>`), so retries and duplicate webhooks book it once, and reconcile the ledger against the payment provider's reports every day. Tell the host plainly what happened and how it will be settled.
+
+### Why a ledger, not a balance column
+
+A number that you add to and subtract from loses its history: you cannot tell why it is wrong, you cannot replay it and two concurrent updates can overwrite each other. A ledger is a list of immutable entries. Balances are sums. Errors are fixed by new entries (a reversal), never by editing the past, so the audit trail is complete.
+
+Double entry adds a strong integrity check: every transaction consists of postings that **sum to zero**. Money never appears or disappears; it moves between accounts. If a transaction does not balance, it is rejected, so a whole class of bugs cannot be written.
+
+### Accounts and the three events
+
+Sign convention used below: a positive posting is a debit, a negative posting is a credit. Amounts are **integer minor units** (cents). Never use floating point for money.
+
+| Account | Meaning |
+|---|---|
+| `cash` | Platform's money at the payment provider and bank |
+| `host_payable:H` | What the platform owes host H (a liability; a credit balance means we owe them) |
+| `fee_revenue` | The platform's service fee |
+
+**1. Guest pays 100.00; the host's share is 85.00:**
+
+```text
+cash              +10000   (money arrived)
+host_payable:H     -8500   (we owe the host)
+fee_revenue        -1500   (our fee)            sum = 0
+```
+
+**2. Payout of 85.00 is sent:**
+
+```text
+host_payable:H     +8500   (we owe less)
+cash               -8500   (money left)         sum = 0
+```
+
+**3. The stay is cancelled; the guest is refunded in full:**
+
+```text
+cash              -10000   (refund paid to the guest)
+host_payable:H     +8500   (reverse the host's share)
+fee_revenue        +1500   (reverse our fee)    sum = 0
+```
+
+After step 3 the account `host_payable:H` holds +8500 in total (debits exceed credits): the platform owes the host nothing, and the host owes the platform 85.00. The host's balance is not "wrong"; it is correctly negative.
+
+### The ledger in code
+
+:::nodejs
+```ts
+interface Posting {
+  account: string;
+  amountMinor: number; // positive = debit, negative = credit
+}
+
+class Ledger {
+  private readonly transactions = new Map<string, Posting[]>();
+  private readonly balances = new Map<string, number>();
+
+  /** Books a transaction once. The same id with the same postings is a no-op; the same id with different postings is an error. */
+  post(transactionId: string, postings: Posting[]): boolean {
+    const total = postings.reduce((sum, p) => sum + p.amountMinor, 0);
+    if (total !== 0) throw new Error(`transaction ${transactionId} does not balance (${total})`);
+    if (postings.some((p) => !Number.isInteger(p.amountMinor))) throw new Error('amounts must be integer minor units');
+
+    const existing = this.transactions.get(transactionId);
+    if (existing) {
+      if (JSON.stringify(existing) !== JSON.stringify(postings)) throw new Error(`transaction ${transactionId} already exists with different postings`);
+      return false; // duplicate delivery of the same event
+    }
+    this.transactions.set(transactionId, postings);
+    for (const p of postings) this.balances.set(p.account, (this.balances.get(p.account) ?? 0) + p.amountMinor);
+    return true;
+  }
+
+  balance(account: string): number {
+    return this.balances.get(account) ?? 0;
+  }
+
+  /** Positive: the platform owes the host. Negative: the host owes the platform. */
+  owedToHost(hostId: string): number {
+    return -this.balance(`host_payable:${hostId}`);
+  }
+
+  /** The sum of all balances is always zero; a non-zero value means a bug in the ledger itself. */
+  total(): number {
+    return [...this.balances.values()].reduce((a, b) => a + b, 0);
+  }
+}
+
+function bookingPaid(ledger: Ledger, bookingId: string, hostId: string, grossMinor: number, hostShareMinor: number): void {
+  ledger.post(`booking:${bookingId}`, [
+    { account: 'cash', amountMinor: grossMinor },
+    { account: `host_payable:${hostId}`, amountMinor: -hostShareMinor },
+    { account: 'fee_revenue', amountMinor: -(grossMinor - hostShareMinor) },
+  ]);
+}
+
+/** Pays out only what is owed. A negative balance is never paid out; it is netted against future earnings. */
+function createPayout(ledger: Ledger, payoutId: string, hostId: string): number {
+  const amount = Math.max(0, ledger.owedToHost(hostId));
+  if (amount === 0) return 0;
+  ledger.post(`payout:${payoutId}`, [
+    { account: `host_payable:${hostId}`, amountMinor: amount },
+    { account: 'cash', amountMinor: -amount },
+  ]);
+  return amount;
+}
+
+/** Refunds part or all of a booking and reverses the host's matching share (rounded half up in integers, remainder on the fee). */
+function refund(ledger: Ledger, refundId: string, hostId: string, refundMinor: number, grossMinor: number, hostShareMinor: number): void {
+  const hostPart = Math.floor((2 * refundMinor * hostShareMinor + grossMinor) / (2 * grossMinor));
+  ledger.post(`refund:${refundId}`, [
+    { account: 'cash', amountMinor: -refundMinor },
+    { account: `host_payable:${hostId}`, amountMinor: hostPart },
+    { account: 'fee_revenue', amountMinor: refundMinor - hostPart },
+  ]);
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+
+record Posting(String account, long amountMinor) {} // positive = debit, negative = credit; integer minor units
+
+final class Ledger {
+    private final Map<String, List<Posting>> transactions = new HashMap<>();
+    private final Map<String, Long> balances = new HashMap<>();
+
+    /** Books a transaction once. The same id with the same postings is a no-op; the same id with different postings is an error. */
+    boolean post(String transactionId, List<Posting> postings) {
+        long total = postings.stream().mapToLong(Posting::amountMinor).sum();
+        if (total != 0) throw new IllegalArgumentException("transaction " + transactionId + " does not balance (" + total + ")");
+
+        List<Posting> existing = transactions.get(transactionId);
+        if (existing != null) {
+            if (!existing.equals(postings)) throw new IllegalStateException("transaction " + transactionId + " already exists with different postings");
+            return false; // duplicate delivery of the same event
+        }
+        transactions.put(transactionId, List.copyOf(postings));
+        for (Posting p : postings) balances.merge(p.account(), p.amountMinor(), Long::sum);
+        return true;
+    }
+
+    long balance(String account) { return balances.getOrDefault(account, 0L); }
+
+    /** Positive: the platform owes the host. Negative: the host owes the platform. */
+    long owedToHost(String hostId) { return -balance("host_payable:" + hostId); }
+
+    /** The sum of all balances is always zero; a non-zero value means a bug in the ledger itself. */
+    long total() { return balances.values().stream().mapToLong(Long::longValue).sum(); }
+
+    void bookingPaid(String bookingId, String hostId, long grossMinor, long hostShareMinor) {
+        post("booking:" + bookingId, List.of(
+            new Posting("cash", grossMinor),
+            new Posting("host_payable:" + hostId, -hostShareMinor),
+            new Posting("fee_revenue", -(grossMinor - hostShareMinor))));
+    }
+
+    /** Pays out only what is owed. A negative balance is never paid out; it is netted against future earnings. */
+    long createPayout(String payoutId, String hostId) {
+        long amount = Math.max(0, owedToHost(hostId));
+        if (amount == 0) return 0;
+        post("payout:" + payoutId, List.of(new Posting("host_payable:" + hostId, amount), new Posting("cash", -amount)));
+        return amount;
+    }
+
+    /** Refunds part or all of a booking and reverses the host's matching share (rounded half up in integers, remainder on the fee). */
+    void refund(String refundId, String hostId, long refundMinor, long grossMinor, long hostShareMinor) {
+        long hostPart = (2 * refundMinor * hostShareMinor + grossMinor) / (2 * grossMinor);
+        post("refund:" + refundId, List.of(
+            new Posting("cash", -refundMinor),
+            new Posting("host_payable:" + hostId, hostPart),
+            new Posting("fee_revenue", refundMinor - hostPart)));
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"reflect"
+)
+
+type Posting struct {
+	Account     string
+	AmountMinor int64 // positive = debit, negative = credit; integer minor units
+}
+
+type Ledger struct {
+	transactions map[string][]Posting
+	balances     map[string]int64
+}
+
+func NewLedger() *Ledger {
+	return &Ledger{transactions: map[string][]Posting{}, balances: map[string]int64{}}
+}
+
+// Post books a transaction once. The same id with the same postings is a no-op (false);
+// the same id with different postings is an error.
+func (l *Ledger) Post(transactionID string, postings []Posting) (bool, error) {
+	var total int64
+	for _, p := range postings {
+		total += p.AmountMinor
+	}
+	if total != 0 {
+		return false, fmt.Errorf("transaction %s does not balance (%d)", transactionID, total)
+	}
+	if existing, ok := l.transactions[transactionID]; ok {
+		if !reflect.DeepEqual(existing, postings) {
+			return false, fmt.Errorf("transaction %s already exists with different postings", transactionID)
+		}
+		return false, nil // duplicate delivery of the same event
+	}
+	l.transactions[transactionID] = append([]Posting(nil), postings...)
+	for _, p := range postings {
+		l.balances[p.Account] += p.AmountMinor
+	}
+	return true, nil
+}
+
+func (l *Ledger) Balance(account string) int64 { return l.balances[account] }
+
+// OwedToHost is positive when the platform owes the host and negative when the host owes the platform.
+func (l *Ledger) OwedToHost(hostID string) int64 { return -l.Balance("host_payable:" + hostID) }
+
+// Total is always zero; anything else means a bug in the ledger itself.
+func (l *Ledger) Total() int64 {
+	var sum int64
+	for _, b := range l.balances {
+		sum += b
+	}
+	return sum
+}
+
+func (l *Ledger) BookingPaid(bookingID, hostID string, grossMinor, hostShareMinor int64) error {
+	_, err := l.Post("booking:"+bookingID, []Posting{
+		{"cash", grossMinor},
+		{"host_payable:" + hostID, -hostShareMinor},
+		{"fee_revenue", -(grossMinor - hostShareMinor)},
+	})
+	return err
+}
+
+// CreatePayout pays out only what is owed. A negative balance is never paid out; it is netted against future earnings.
+func (l *Ledger) CreatePayout(payoutID, hostID string) (int64, error) {
+	amount := max(0, l.OwedToHost(hostID))
+	if amount == 0 {
+		return 0, nil
+	}
+	_, err := l.Post("payout:"+payoutID, []Posting{{"host_payable:" + hostID, amount}, {"cash", -amount}})
+	return amount, err
+}
+
+// Refund refunds part or all of a booking and reverses the host's matching share
+// (rounded half up in integers, remainder on the fee).
+func (l *Ledger) Refund(refundID, hostID string, refundMinor, grossMinor, hostShareMinor int64) error {
+	hostPart := (2*refundMinor*hostShareMinor + grossMinor) / (2 * grossMinor)
+	_, err := l.Post("refund:"+refundID, []Posting{
+		{"cash", -refundMinor},
+		{"host_payable:" + hostID, hostPart},
+		{"fee_revenue", refundMinor - hostPart},
+	})
+	return err
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Posting {
+    account: String,
+    amount_minor: i64, // positive = debit, negative = credit; integer minor units
+}
+
+fn posting(account: impl Into<String>, amount_minor: i64) -> Posting {
+    Posting { account: account.into(), amount_minor }
+}
+
+#[derive(Default)]
+struct Ledger {
+    transactions: HashMap<String, Vec<Posting>>,
+    balances: HashMap<String, i64>,
+}
+
+impl Ledger {
+    /// Books a transaction once. The same id with the same postings is a no-op (Ok(false));
+    /// the same id with different postings is an error.
+    fn post(&mut self, transaction_id: &str, postings: Vec<Posting>) -> Result<bool, String> {
+        let total: i64 = postings.iter().map(|p| p.amount_minor).sum();
+        if total != 0 {
+            return Err(format!("transaction {transaction_id} does not balance ({total})"));
+        }
+        if let Some(existing) = self.transactions.get(transaction_id) {
+            if *existing != postings {
+                return Err(format!("transaction {transaction_id} already exists with different postings"));
+            }
+            return Ok(false); // duplicate delivery of the same event
+        }
+        for p in &postings {
+            *self.balances.entry(p.account.clone()).or_insert(0) += p.amount_minor;
+        }
+        self.transactions.insert(transaction_id.to_string(), postings);
+        Ok(true)
+    }
+
+    fn balance(&self, account: &str) -> i64 {
+        self.balances.get(account).copied().unwrap_or(0)
+    }
+
+    /// Positive: the platform owes the host. Negative: the host owes the platform.
+    fn owed_to_host(&self, host_id: &str) -> i64 {
+        -self.balance(&format!("host_payable:{host_id}"))
+    }
+
+    /// Always zero; anything else means a bug in the ledger itself.
+    fn total(&self) -> i64 {
+        self.balances.values().sum()
+    }
+
+    fn booking_paid(&mut self, booking_id: &str, host_id: &str, gross_minor: i64, host_share_minor: i64) -> Result<bool, String> {
+        self.post(&format!("booking:{booking_id}"), vec![posting("cash", gross_minor), posting(format!("host_payable:{host_id}"), -host_share_minor), posting("fee_revenue", -(gross_minor - host_share_minor))])
+    }
+
+    /// Pays out only what is owed. A negative balance is never paid out; it is netted against future earnings.
+    fn create_payout(&mut self, payout_id: &str, host_id: &str) -> Result<i64, String> {
+        let amount = self.owed_to_host(host_id).max(0);
+        if amount == 0 {
+            return Ok(0);
+        }
+        self.post(&format!("payout:{payout_id}"), vec![posting(format!("host_payable:{host_id}"), amount), posting("cash", -amount)])?;
+        Ok(amount)
+    }
+
+    /// Refunds part or all of a booking and reverses the host's matching share (rounded half up in integers, remainder on the fee).
+    fn refund(&mut self, refund_id: &str, host_id: &str, refund_minor: i64, gross_minor: i64, host_share_minor: i64) -> Result<bool, String> {
+        let host_part = (2 * refund_minor * host_share_minor + gross_minor) / (2 * gross_minor);
+        self.post(&format!("refund:{refund_id}"), vec![posting("cash", -refund_minor), posting(format!("host_payable:{host_id}"), host_part), posting("fee_revenue", refund_minor - host_part)])
+    }
+}
+```
+:::
+
+Three properties to point out:
+
+- **Idempotency by business key.** A duplicate `refund:R1` webhook does not book twice. The same id with different postings is a loud error, never silently accepted.
+- **Payouts never pay a negative.** `createPayout` pays only a positive balance, so a host who owes money receives nothing until their new earnings cover the debt.
+- **The ledger always balances.** The sum over all accounts is zero, which is a cheap invariant to assert in tests, in monitoring and after every migration.
+
+### Recovering the money from the host
+
+| Option | When it fits | Trade-off |
+|---|---|---|
+| **Net against future payouts** | Default for an active host | Zero friction; slow if the host has few bookings |
+| **Charge the host's payout method or card** | Large amounts, inactive hosts, where the rail allows pulls | Needs an agreement and a mandate; can fail |
+| **Ask the host to repay** (invoice) | Rare and large cases | Operational burden, collection risk |
+| **Platform absorbs it** | Cancellation not the host's fault, host protection policy, small amounts | Cost to the platform; cap and track as a loss line |
+| **Prevent it** | Delay payouts until after check-in (the usual 24 hours after arrival) | Slower payouts for everyone, but far fewer clawbacks |
+
+Prevention matters most: payouts released after check-in make a refund after the payout rare. When it still happens, the ledger gives you the exact amount and the policy decides who bears it.
+
+### Reconcile against the real world
+
+- **Provider reports:** each day, compare the ledger's `cash` movements (payouts sent, refunds paid) with the payment provider's settlement reports by reference and amount. Differences go to a break queue.
+- **Order of events:** refunds, payouts and cancellations can arrive in any order (a refund webhook before the payout confirmation, for example). Because every event is booked by its own idempotent transaction and balances are derived, the final balance does not depend on arrival order.
+- **Currency:** keep each ledger account in one currency; a foreign-exchange conversion is a transaction between currency accounts with a rate recorded.
+- **Partial refunds:** reverse the host's proportional share (rounded half up, using integer arithmetic) and put the remainder on the platform's fee, so integer cents stay exact.
+
+### What the host sees
+
+An itemised statement: the original earning, the payout, the refund and the reversal, the resulting balance (negative, with the reason), and how it will be settled ("we will deduct this from your next payouts"). Surprise deductions generate support tickets and chargebacks; clear statements do not.
+
+### Follow-ups
+
+- **"Why not just update the host's balance?"** You lose the audit trail, you cannot detect double application and concurrent updates can overwrite each other.
+- **"How do you prevent double refunds?"** A unique transaction id per refund event, enforced by a unique constraint in the database, plus an idempotency key on the provider call.
+- **"What if the host's account is closed?"** The negative balance stays on the ledger; collections, write-off or the host-protection policy decide the outcome, with approval and an audit entry.
+- **"How do you test a ledger?"** Property tests: every transaction sums to zero, replaying events in any order gives the same balances, owed equals earned minus refunded minus paid.
+
+### References
+
+- Pat Helland, "Immutability Changes Everything" (append-only data), and the accounting literature on double-entry bookkeeping.
+- Stripe documentation: refunds, disputes and idempotent requests.
+- Martin Fowler, "Accounting Patterns" and "Event Sourcing".
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The account names, the rounding rule and the recovery table are a generic design, not Airbnb's internal one. The ledger was run in all four languages against the cancellation scenario above and against random sequences of bookings, payouts and partial refunds: every transaction balanced, duplicates were ignored, and the host's owed amount always equalled earned minus refunded minus paid.
+
+## Ratings on listing pages lag hours behind after a stay ends: what causes it, and how do you fix it without hammering the primary database?
+<!--
+id: ratings-lag-read-model
+level: senior
+tags: backend, caching, read model, cqrs, eventual consistency, aggregation, idempotency, materialized view, replication lag
+minutes: 26
+-->
+
+> [!PROMPT]
+> Ratings on listing pages lag hours behind after a stay ends, and users notice. What is causing it, and how do you fix it without hammering the primary database? Cover how you would find the cause, the redesign, and how you would keep the numbers correct when events repeat or arrive out of order.
+
+> [!HINT]
+> - How many hops lie between "the guest submits a review" and "the page shows the new average", and which of them has its own delay?
+> - Why is `SELECT AVG(rating)` on every page view a bad idea at scale?
+> - If you maintain a running aggregate, what must be true of each update so that a retry does not count a review twice?
+
+> [!TLDR]
+> Hours of lag almost always come from a chain of delayed hops, not from one slow query: a periodic batch or materialized-view refresh that recomputes aggregates on a schedule, read replicas that lag, and cache or CDN TTLs on the listing page, sometimes plus a moderation queue. First measure each hop (timestamp the review at submission, at aggregation, at cache fill and at page render) to see where the hours go. The fix is to stop recomputing and start updating: publish a review event when a review becomes visible, and have a read model update the listing's aggregate incrementally (count and sum per listing, so the average is `sum / count`) in constant time. Make the update idempotent and order-tolerant by keying it on the review id with a version, so duplicates and out-of-order events cannot double count. Push the new aggregate to the cache (or invalidate the key) when it changes, so pages read a cheap precomputed value from the cache or a read store and never aggregate on the primary. Keep a periodic full recount as a safety net that detects drift.
+
+### Find the cause before changing anything
+
+Draw the path a rating takes and put a timestamp on each hop:
+
+```text
+guest submits ─▶ moderation / publication rules ─▶ primary DB (review row)
+   ─▶ replica ─▶ aggregation job or materialized view ─▶ aggregate table
+   ─▶ cache entry (TTL) ─▶ CDN / edge cache (TTL) ─▶ page render
+```
+
+Typical delays hiding in this chain:
+
+| Hop | Typical cause of hours of delay |
+|---|---|
+| Aggregation | A cron job or `REFRESH MATERIALIZED VIEW` that runs hourly or nightly, or a batch that processes all listings |
+| Replica | The aggregation reads a replica that is minutes behind during heavy writes |
+| Cache | TTL of 1 to 6 hours on the listing page or on the rating summary |
+| CDN | The page is cached at the edge, and a rating change does not purge it |
+| Publication rules | Reviews held until both sides submit, a time window, or a moderation queue (a product rule, not a bug; make it visible) |
+
+Instrument it: log the time at each hop for a sample of reviews and look at the distribution (p50, p95). Often one hop explains most of the delay, and sometimes the answer is a product rule that only needs a better explanation in the UI.
+
+### Why not `SELECT AVG(rating) FROM reviews WHERE listing_id = ?` on every view
+
+A listing with thousands of reviews scanned on every page view, multiplied by millions of views, is exactly the load that hammers the primary. Even with an index it is work proportional to the number of reviews, done repeatedly for an answer that changes a few times a day. Reads vastly outnumber writes here, so do the work on write (or on change) and make reads trivial.
+
+### The redesign: an incremental read model
+
+1. When a review becomes **visible** (published, edited, hidden or removed), the review service writes the change to its own table and, in the same transaction, to an **outbox**. A relay publishes `review.changed` events to a log.
+2. A **rating read model** consumes those events and updates `count` and `sum` for the listing. The average is derived: `sum / count`. The update is O(1), runs in milliseconds and touches one row.
+3. After updating, the read model **writes the summary to the cache** (or deletes the key so that the next read repopulates it), so the page sees the change within seconds.
+4. Listing pages and the search index read the precomputed summary from the cache or a key-value store, never from the primary.
+5. A nightly job **recounts** from the source of truth and compares with the read model to catch drift (lost events, bugs). Differences raise an alert and are repaired by replaying.
+
+This is a small instance of CQRS: a write model that is the source of truth, and a separate read model shaped for the query.
+
+### Keeping the numbers right: idempotent and order-tolerant updates
+
+Events can be duplicated (producer retries, consumer restarts) and reordered (partitions, retries). A naive `count += 1; sum += rating` would count a review twice or apply an edit before its creation. The fix is to remember, per review, the version and rating last applied, and adjust the aggregate by the **difference**:
+
+:::nodejs
+```ts
+interface ReviewEvent {
+  reviewId: string;
+  listingId: number;
+  rating: number | null; // 1..5 when visible; null when the review is hidden or removed
+  version: number; // increases with every change to this review; the highest version wins
+}
+
+interface Aggregate {
+  count: number;
+  sum: number;
+}
+
+class RatingReadModel {
+  private readonly reviews = new Map<string, { listingId: number; rating: number | null; version: number }>();
+  private readonly aggregates = new Map<number, Aggregate>();
+
+  /** Returns false for a duplicate or an older version (nothing changes). Safe to call in any order, any number of times. */
+  apply(event: ReviewEvent): boolean {
+    const known = this.reviews.get(event.reviewId);
+    if (known && known.version >= event.version) return false;
+
+    const aggregate = this.aggregates.get(event.listingId) ?? { count: 0, sum: 0 };
+    if (known && known.rating !== null) {
+      aggregate.count -= 1; // take the previous version of this review out ...
+      aggregate.sum -= known.rating;
+    }
+    if (event.rating !== null) {
+      aggregate.count += 1; // ... and put the new version in
+      aggregate.sum += event.rating;
+    }
+    this.aggregates.set(event.listingId, aggregate);
+    this.reviews.set(event.reviewId, { listingId: event.listingId, rating: event.rating, version: event.version });
+    return true;
+  }
+
+  summary(listingId: number): { count: number; sum: number; average: number | null } {
+    const a = this.aggregates.get(listingId) ?? { count: 0, sum: 0 };
+    return { count: a.count, sum: a.sum, average: a.count === 0 ? null : a.sum / a.count };
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.*;
+
+/** rating is 1..5 when visible and null when the review is hidden or removed; the highest version wins. */
+record ReviewEvent(String reviewId, int listingId, Integer rating, int version) {}
+record Summary(long count, long sum, Double average) {}
+
+final class RatingReadModel {
+    private record Applied(int listingId, Integer rating, int version) {}
+    private static final class Aggregate { long count; long sum; }
+
+    private final Map<String, Applied> reviews = new HashMap<>();
+    private final Map<Integer, Aggregate> aggregates = new HashMap<>();
+
+    /** Returns false for a duplicate or an older version (nothing changes). Safe to call in any order, any number of times. */
+    boolean apply(ReviewEvent event) {
+        Applied known = reviews.get(event.reviewId());
+        if (known != null && known.version() >= event.version()) return false;
+
+        Aggregate aggregate = aggregates.computeIfAbsent(event.listingId(), id -> new Aggregate());
+        if (known != null && known.rating() != null) {
+            aggregate.count -= 1; // take the previous version of this review out ...
+            aggregate.sum -= known.rating();
+        }
+        if (event.rating() != null) {
+            aggregate.count += 1; // ... and put the new version in
+            aggregate.sum += event.rating();
+        }
+        reviews.put(event.reviewId(), new Applied(event.listingId(), event.rating(), event.version()));
+        return true;
+    }
+
+    Summary summary(int listingId) {
+        Aggregate a = aggregates.getOrDefault(listingId, new Aggregate());
+        return new Summary(a.count, a.sum, a.count == 0 ? null : (double) a.sum / a.count);
+    }
+}
+```
+:::
+
+:::go
+```go
+// ReviewEvent.Rating is 1..5 when visible and nil when the review is hidden or removed; the highest Version wins.
+type ReviewEvent struct {
+	ReviewID  string
+	ListingID int
+	Rating    *int
+	Version   int
+}
+
+type Summary struct {
+	Count, Sum int
+	Average    *float64
+}
+
+type applied struct {
+	rating  *int
+	version int
+}
+
+type aggregate struct{ count, sum int }
+
+type RatingReadModel struct {
+	reviews    map[string]applied
+	aggregates map[int]*aggregate
+}
+
+func NewRatingReadModel() *RatingReadModel {
+	return &RatingReadModel{reviews: map[string]applied{}, aggregates: map[int]*aggregate{}}
+}
+
+// Apply returns false for a duplicate or an older version (nothing changes). Safe to call in any order, any number of times.
+func (m *RatingReadModel) Apply(e ReviewEvent) bool {
+	known, seen := m.reviews[e.ReviewID]
+	if seen && known.version >= e.Version {
+		return false
+	}
+	a := m.aggregates[e.ListingID]
+	if a == nil {
+		a = &aggregate{}
+		m.aggregates[e.ListingID] = a
+	}
+	if seen && known.rating != nil {
+		a.count-- // take the previous version of this review out ...
+		a.sum -= *known.rating
+	}
+	if e.Rating != nil {
+		a.count++ // ... and put the new version in
+		a.sum += *e.Rating
+	}
+	m.reviews[e.ReviewID] = applied{e.Rating, e.Version}
+	return true
+}
+
+func (m *RatingReadModel) Summary(listingID int) Summary {
+	a := m.aggregates[listingID]
+	if a == nil {
+		return Summary{}
+	}
+	s := Summary{Count: a.count, Sum: a.sum}
+	if a.count > 0 {
+		avg := float64(a.sum) / float64(a.count)
+		s.Average = &avg
+	}
+	return s
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+/// rating is Some(1..=5) when visible and None when the review is hidden or removed; the highest version wins.
+#[derive(Clone, Debug)]
+struct ReviewEvent {
+    review_id: String,
+    listing_id: u32,
+    rating: Option<i64>,
+    version: u32,
+}
+
+#[derive(Debug, PartialEq)]
+struct Summary {
+    count: i64,
+    sum: i64,
+    average: Option<f64>,
+}
+
+struct Applied {
+    rating: Option<i64>,
+    version: u32,
+}
+
+#[derive(Default)]
+struct RatingReadModel {
+    reviews: HashMap<String, Applied>,
+    aggregates: HashMap<u32, (i64, i64)>, // listing -> (count, sum)
+}
+
+impl RatingReadModel {
+    /// Returns false for a duplicate or an older version (nothing changes). Safe to call in any order, any number of times.
+    fn apply(&mut self, event: &ReviewEvent) -> bool {
+        let known = self.reviews.get(&event.review_id);
+        if matches!(known, Some(k) if k.version >= event.version) {
+            return false;
+        }
+        let previous = known.and_then(|k| k.rating);
+        let (count, sum) = self.aggregates.entry(event.listing_id).or_insert((0, 0));
+        if let Some(old) = previous {
+            *count -= 1; // take the previous version of this review out ...
+            *sum -= old;
+        }
+        if let Some(new) = event.rating {
+            *count += 1; // ... and put the new version in
+            *sum += new;
+        }
+        self.reviews.insert(event.review_id.clone(), Applied { rating: event.rating, version: event.version });
+        true
+    }
+
+    fn summary(&self, listing_id: u32) -> Summary {
+        let (count, sum) = self.aggregates.get(&listing_id).copied().unwrap_or((0, 0));
+        Summary { count, sum, average: (count > 0).then(|| sum as f64 / count as f64) }
+    }
+}
+```
+:::
+
+The model keeps one small record per review so that edits and removals can subtract the old value. In a database this is a `reviews_applied(review_id, version, rating)` table updated in the same transaction as the aggregate row (`UPDATE listing_rating SET count = count + ?, sum = sum + ? WHERE listing_id = ?`), which makes the whole update atomic and keeps the consumer idempotent even if it crashes halfway.
+
+### Serving it
+
+- **Cache with write-through or invalidation:** the read model updates the cache entry itself when the aggregate changes. A TTL stays as a safety net, not as the freshness mechanism.
+- **CDN:** do not bake the rating into a long-lived cached HTML page; render the rating from a small API call or use short TTLs with `stale-while-revalidate`, or purge by surrogate key on change.
+- **Do not hammer the primary:** reads go to the cache and the read store; the primary sees only the single-row increments.
+- **Display rules:** show the average to one decimal and the count; hide the average below a minimum number of reviews, or use a Bayesian average so one five-star review does not outrank two hundred 4.8s.
+- **Read-your-writes for the reviewer:** show the author their own review immediately from the write path, even if the aggregate updates a second later.
+
+### Trade-offs
+
+| Choice | Benefit | Cost |
+|---|---|---|
+| Incremental read model | Seconds of delay, constant cost per change | A second copy of the truth that can drift; needs a recount |
+| Materialized view with frequent refresh | Simple | Recomputes everything; load grows with the data |
+| Compute on read with a cache | No new component | Expensive on a miss; stale for the TTL; stampedes |
+| Event streaming | Fresh, decoupled | Needs idempotency and ordering care |
+
+### Follow-ups
+
+- **"How do you backfill when you launch this?"** Compute aggregates from the reviews table once, then start consuming events from the offset taken at the snapshot, with idempotent versions making any overlap harmless.
+- **"A review is edited or removed?"** Same path: a new version with the new rating or `null`. The model subtracts the old and adds the new.
+- **"What if events for one listing are processed in parallel?"** Partition by listing (or review) so one consumer handles a listing at a time, or make the update an atomic SQL increment.
+- **"How do you know it works?"** Monitor the time from review visibility to page update (p95) and the drift found by the nightly recount.
+
+### References
+
+- Martin Kleppmann, *Designing Data-Intensive Applications*: derived data, materialized views and event logs.
+- Martin Fowler, "CQRS".
+- RFC 5861: `stale-while-revalidate` and `stale-if-error`.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The causes in the table are the usual suspects, not a diagnosis of any real system. The read model was run in all four languages against random review histories with duplicated and shuffled events: counts and sums always matched a recount from the latest version of every review.
