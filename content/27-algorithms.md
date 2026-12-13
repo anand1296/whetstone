@@ -4865,6 +4865,7 @@ minutes: 26
 
 ### Merge intervals
 
+:::nodejs
 ```ts
 type Interval = [number, number];
 
@@ -4879,11 +4880,78 @@ function mergeIntervals(intervals: Interval[]): Interval[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+final class Merge {
+    static int[][] mergeIntervals(int[][] intervals) {
+        int[][] sorted = Arrays.stream(intervals).map(int[]::clone).sorted((a, b) -> Integer.compare(a[0], b[0])).toArray(int[][]::new);
+        List<int[]> out = new ArrayList<>();
+        for (int[] iv : sorted) {
+            int[] last = out.isEmpty() ? null : out.get(out.size() - 1);
+            if (last == null || iv[0] > last[1]) out.add(iv);       // gap: a new group (touching ends, start == last end, merge)
+            else last[1] = Math.max(last[1], iv[1]);                 // overlap: extend, never shrink
+        }
+        return out.toArray(int[][]::new);
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"cmp"
+	"slices"
+)
+
+type Interval [2]int
+
+func mergeIntervals(intervals []Interval) []Interval {
+	sorted := slices.Clone(intervals)
+	slices.SortFunc(sorted, func(a, b Interval) int { return cmp.Compare(a[0], b[0]) })
+	var out []Interval
+	for _, iv := range sorted {
+		if len(out) == 0 || iv[0] > out[len(out)-1][1] { // gap: a new group (touching ends, start == last end, merge)
+			out = append(out, iv)
+		} else {
+			out[len(out)-1][1] = max(out[len(out)-1][1], iv[1]) // overlap: extend, never shrink
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+type Interval = [i32; 2];
+
+fn merge_intervals(intervals: &[Interval]) -> Vec<Interval> {
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by_key(|iv| iv[0]);
+    let mut out: Vec<Interval> = vec![];
+    for iv in sorted {
+        match out.last_mut() {
+            Some(last) if iv[0] <= last[1] => last[1] = last[1].max(iv[1]),   // overlap: extend, never shrink (touching ends merge too)
+            _ => out.push(iv),                                                // gap: a new group
+        }
+    }
+    out
+}
+```
+:::
 
 `max` on the end handles an interval fully contained in the previous one. Treat the end as inclusive here: `[1, 3]` and `[3, 5]` become `[1, 5]`. If the problem says touching intervals do not merge, change `>` to `>=`. Sorting dominates: O(n log n) time, O(n) space for the output.
 
 ### Insert an interval
 
+:::nodejs
 ```ts
 function insertInterval(intervals: Interval[], add: Interval): Interval[] {
   const out: Interval[] = [];
@@ -4900,11 +4968,74 @@ function insertInterval(intervals: Interval[], add: Interval): Interval[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class Insert {
+    static int[][] insertInterval(int[][] intervals, int[] add) {
+        List<int[]> out = new ArrayList<>();
+        int i = 0;
+        while (i < intervals.length && intervals[i][1] < add[0]) out.add(intervals[i++]);     // entirely before
+        int start = add[0], end = add[1];
+        while (i < intervals.length && intervals[i][0] <= end) {                              // overlapping: absorb
+            start = Math.min(start, intervals[i][0]);
+            end = Math.max(end, intervals[i][1]);
+            i++;
+        }
+        out.add(new int[]{start, end});
+        while (i < intervals.length) out.add(intervals[i++]);                                 // entirely after
+        return out.toArray(int[][]::new);
+    }
+}
+```
+:::
+
+:::go
+```go
+func insertInterval(intervals []Interval, add Interval) []Interval {
+	var out []Interval
+	i := 0
+	for i < len(intervals) && intervals[i][1] < add[0] { // entirely before
+		out = append(out, intervals[i])
+		i++
+	}
+	start, end := add[0], add[1]
+	for i < len(intervals) && intervals[i][0] <= end { // overlapping: absorb
+		start = min(start, intervals[i][0])
+		end = max(end, intervals[i][1])
+		i++
+	}
+	out = append(out, Interval{start, end})
+	return append(out, intervals[i:]...) // entirely after
+}
+```
+:::
+
+:::rust
+```rust
+fn insert_interval(intervals: &[Interval], add: Interval) -> Vec<Interval> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < intervals.len() && intervals[i][1] < add[0] { out.push(intervals[i]); i += 1; }   // entirely before
+    let [mut start, mut end] = add;
+    while i < intervals.len() && intervals[i][0] <= end {                                       // overlapping: absorb
+        start = start.min(intervals[i][0]);
+        end = end.max(intervals[i][1]);
+        i += 1;
+    }
+    out.push([start, end]);
+    out.extend_from_slice(&intervals[i..]);                                                     // entirely after
+    out
+}
+```
+:::
 
 The input is already sorted and disjoint, so a sort would be wasted work: three phases, O(n). Edge cases are inserting at the start, at the end, into an empty list, and covering everything.
 
 ### Sweep line: maximum overlap and meeting rooms
 
+:::nodejs
 ```ts
 // Meeting times are half-open [start, end): a meeting ending at 5 and one starting at 5 can share a room.
 function minMeetingRooms(meetings: Interval[]): number {
@@ -4935,6 +5066,112 @@ function carPooling(trips: [number, number, number][], capacity: number, maxLoca
   return true;
 }
 ```
+:::
+
+:::java
+```java
+final class Sweep {
+    // Meeting times are half-open [start, end): a meeting ending at 5 and one starting at 5 can share a room.
+    static int minMeetingRooms(int[][] meetings) {
+        List<int[]> events = new ArrayList<>();
+        for (int[] m : meetings) {
+            events.add(new int[]{m[0], +1});
+            events.add(new int[]{m[1], -1});
+        }
+        events.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));   // same time: -1 sorts before +1, so ends come first
+        int active = 0, peak = 0;
+        for (int[] e : events) {
+            active += e[1];
+            peak = Math.max(peak, active);
+        }
+        return peak;
+    }
+
+    // The same idea as a difference array when times are small integers: trips are {passengers, from, to}, half-open.
+    static boolean carPooling(int[][] trips, int capacity, int maxLocation) {
+        int[] diff = new int[maxLocation + 2];
+        for (int[] t : trips) { diff[t[1]] += t[0]; diff[t[2]] -= t[0]; }   // passengers leave at `to`, before anyone boards there
+        int load = 0;
+        for (int i = 0; i <= maxLocation; i++) {
+            load += diff[i];
+            if (load > capacity) return false;
+        }
+        return true;
+    }
+
+    static boolean carPooling(int[][] trips, int capacity) { return carPooling(trips, capacity, 1000); }
+}
+```
+:::
+
+:::go
+```go
+// minMeetingRooms: meeting times are half-open [start, end): a meeting ending at 5 and one starting at 5 can share a room.
+func minMeetingRooms(meetings []Interval) int {
+	type event struct{ at, delta int }
+	var events []event
+	for _, m := range meetings {
+		events = append(events, event{m[0], +1}, event{m[1], -1})
+	}
+	slices.SortFunc(events, func(a, b event) int { // same time: -1 sorts before +1, so ends come first
+		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.delta, b.delta))
+	})
+	active, peak := 0, 0
+	for _, e := range events {
+		active += e.delta
+		peak = max(peak, active)
+	}
+	return peak
+}
+
+// Trip is {passengers, from, to}, half-open: the same idea as a difference array when times are small integers.
+type Trip struct{ Passengers, From, To int }
+
+func carPooling(trips []Trip, capacity, maxLocation int) bool {
+	diff := make([]int, maxLocation+2)
+	for _, t := range trips {
+		diff[t.From] += t.Passengers
+		diff[t.To] -= t.Passengers // passengers leave at `To`, before anyone boards there
+	}
+	load := 0
+	for i := 0; i <= maxLocation; i++ {
+		load += diff[i]
+		if load > capacity {
+			return false
+		}
+	}
+	return true
+}
+```
+:::
+
+:::rust
+```rust
+// Meeting times are half-open [start, end): a meeting ending at 5 and one starting at 5 can share a room.
+fn min_meeting_rooms(meetings: &[Interval]) -> i32 {
+    let mut events: Vec<(i32, i32)> = meetings.iter().flat_map(|&[s, e]| [(s, 1), (e, -1)]).collect();
+    events.sort();                                   // same time: -1 sorts before +1, so ends come first
+    let (mut active, mut peak) = (0, 0);
+    for (_, delta) in events {
+        active += delta;
+        peak = peak.max(active);
+    }
+    peak
+}
+
+// The same idea as a difference array when times are small integers: trips are (passengers, from, to), half-open.
+fn car_pooling(trips: &[(i32, usize, usize)], capacity: i32, max_location: usize) -> bool {
+    let mut diff = vec![0i32; max_location + 2];
+    for &(n, from, to) in trips { diff[from] += n; diff[to] -= n; }   // passengers leave at `to`, before anyone boards there
+    let mut load = 0;
+    for d in &diff[..=max_location] {
+        load += d;
+        if load > capacity { return false; }
+    }
+    true
+}
+```
+:::
 
 The sort comparator `a[0] - b[0] || a[1] - b[1]` encodes the tie-break: for equal times, `-1` comes before `+1`. Flip it for closed intervals. An alternative to events is to sort starts and ends separately and use two pointers; a min-heap of end times also works and extends to "assign rooms". All are O(n log n).
 
@@ -4982,6 +5219,7 @@ minutes: 28
 
 ### Next greater element and daily temperatures
 
+:::nodejs
 ```ts
 // For each i, the index of the next element strictly greater than a[i], or -1.
 function nextGreaterIndex(a: number[]): number[] {
@@ -5013,11 +5251,144 @@ function nextGreaterCircular(a: number[]): number[] {
   return ans;                                  // values, not indices
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+
+final class NextGreater {
+    // For each i, the index of the next element strictly greater than a[i], or -1.
+    static int[] nextGreaterIndex(int[] a) {
+        int[] ans = new int[a.length];
+        Arrays.fill(ans, -1);
+        Deque<Integer> stack = new ArrayDeque<>();            // indices with decreasing values
+        for (int i = 0; i < a.length; i++) {
+            while (!stack.isEmpty() && a[i] > a[stack.peek()]) {
+                ans[stack.pop()] = i;                          // i is the first greater element to the right of the popped index
+            }
+            stack.push(i);
+        }
+        return ans;                                            // whatever is left never found a greater element
+    }
+
+    static int[] dailyTemperatures(int[] t) {
+        int[] next = nextGreaterIndex(t), out = new int[t.length];
+        for (int i = 0; i < t.length; i++) out[i] = next[i] == -1 ? 0 : next[i] - i;   // days to wait, 0 if never
+        return out;
+    }
+
+    // Circular array: scan twice, push only in the first pass.
+    static int[] nextGreaterCircular(int[] a) {
+        int n = a.length;
+        int[] ans = new int[n];
+        Arrays.fill(ans, -1);
+        Deque<Integer> stack = new ArrayDeque<>();
+        for (int i = 0; i < 2 * n; i++) {
+            int v = a[i % n];
+            while (!stack.isEmpty() && v > a[stack.peek()]) ans[stack.pop()] = v;
+            if (i < n) stack.push(i);
+        }
+        return ans;                                            // values, not indices
+    }
+}
+```
+:::
+
+:::go
+```go
+// nextGreaterIndex gives, for each i, the index of the next element strictly greater than a[i], or -1.
+func nextGreaterIndex(a []int) []int {
+	ans := make([]int, len(a))
+	for i := range ans {
+		ans[i] = -1
+	}
+	var stack []int // indices with decreasing values
+	for i := range a {
+		for len(stack) > 0 && a[i] > a[stack[len(stack)-1]] {
+			ans[stack[len(stack)-1]] = i // i is the first greater element to the right of the popped index
+			stack = stack[:len(stack)-1]
+		}
+		stack = append(stack, i)
+	}
+	return ans // whatever is left never found a greater element
+}
+
+func dailyTemperatures(t []int) []int {
+	next := nextGreaterIndex(t)
+	out := make([]int, len(t))
+	for i, j := range next {
+		if j != -1 {
+			out[i] = j - i // days to wait, 0 if never
+		}
+	}
+	return out
+}
+
+// nextGreaterCircular scans a circular array twice, pushing only in the first pass.
+func nextGreaterCircular(a []int) []int {
+	n := len(a)
+	ans := make([]int, n)
+	for i := range ans {
+		ans[i] = -1
+	}
+	var stack []int
+	for i := 0; i < 2*n; i++ {
+		v := a[i%n]
+		for len(stack) > 0 && v > a[stack[len(stack)-1]] {
+			ans[stack[len(stack)-1]] = v
+			stack = stack[:len(stack)-1]
+		}
+		if i < n {
+			stack = append(stack, i)
+		}
+	}
+	return ans // values, not indices
+}
+```
+:::
+
+:::rust
+```rust
+// For each i, the index of the next element strictly greater than a[i], or None.
+fn next_greater_index(a: &[i32]) -> Vec<Option<usize>> {
+    let mut ans = vec![None; a.len()];
+    let mut stack: Vec<usize> = vec![];                     // indices with decreasing values
+    for i in 0..a.len() {
+        while stack.last().is_some_and(|&top| a[i] > a[top]) {
+            ans[stack.pop().unwrap()] = Some(i);            // i is the first greater element to the right of the popped index
+        }
+        stack.push(i);
+    }
+    ans                                                      // whatever is left never found a greater element
+}
+
+fn daily_temperatures(t: &[i32]) -> Vec<usize> {
+    next_greater_index(t).iter().enumerate().map(|(i, j)| j.map_or(0, |j| j - i)).collect()   // days to wait, 0 if never
+}
+
+// Circular array: scan twice, push only in the first pass.
+fn next_greater_circular(a: &[i32]) -> Vec<Option<i32>> {
+    let n = a.len();
+    let mut ans = vec![None; n];
+    let mut stack: Vec<usize> = vec![];
+    for i in 0..2 * n {
+        let v = a[i % n];
+        while stack.last().is_some_and(|&top| v > a[top]) { ans[stack.pop().unwrap()] = Some(v); }
+        if i < n { stack.push(i); }
+    }
+    ans                                                      // values, not indices
+}
+```
+:::
 
 The stack stays decreasing because anything smaller than the incoming value is popped before the push. Previous greater, next smaller and previous smaller are the same loop with the comparison flipped or the scan direction reversed (the answer for an element is read when it is pushed, from the stack top).
 
 ### Largest rectangle in a histogram
 
+:::nodejs
 ```ts
 function largestRectangle(heights: number[]): number {
   const h = [...heights, 0];                  // sentinel: a bar of height 0 pops everything
@@ -5034,11 +5405,77 @@ function largestRectangle(heights: number[]): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class Histogram {
+    static long largestRectangle(int[] heights) {
+        int[] h = Arrays.copyOf(heights, heights.length + 1);  // sentinel: a bar of height 0 pops everything
+        Deque<Integer> stack = new ArrayDeque<>();             // indices with increasing heights
+        long best = 0;
+        for (int i = 0; i < h.length; i++) {
+            while (!stack.isEmpty() && h[i] < h[stack.peek()]) {
+                int height = h[stack.pop()];
+                int left = stack.isEmpty() ? -1 : stack.peek();            // previous bar lower than height
+                best = Math.max(best, (long) height * (i - left - 1));     // right edge is i (exclusive)
+            }
+            stack.push(i);
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func largestRectangle(heights []int) int {
+	h := append(append([]int(nil), heights...), 0) // sentinel: a bar of height 0 pops everything
+	var stack []int                                 // indices with increasing heights
+	best := 0
+	for i := range h {
+		for len(stack) > 0 && h[i] < h[stack[len(stack)-1]] {
+			height := h[stack[len(stack)-1]]
+			stack = stack[:len(stack)-1]
+			left := -1 // previous bar lower than height
+			if len(stack) > 0 {
+				left = stack[len(stack)-1]
+			}
+			best = max(best, height*(i-left-1)) // right edge is i (exclusive)
+		}
+		stack = append(stack, i)
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn largest_rectangle(heights: &[i64]) -> i64 {
+    let mut h = heights.to_vec();
+    h.push(0);                                               // sentinel: a bar of height 0 pops everything
+    let mut stack: Vec<usize> = vec![];                      // indices with increasing heights
+    let mut best = 0;
+    for i in 0..h.len() {
+        while stack.last().is_some_and(|&top| h[i] < h[top]) {
+            let height = h[stack.pop().unwrap()];
+            let left = stack.last().map_or(-1, |&l| l as i64);            // previous bar lower than height
+            best = best.max(height * (i as i64 - left - 1));               // right edge is i (exclusive)
+        }
+        stack.push(i);
+    }
+    best
+}
+```
+:::
 
 When bar `j` is popped by bar `i`, everything between the new stack top and `i` is at least as tall as `h[j]` (anything lower would still be on the stack or have popped `j` earlier), so `h[j]` is the limiting height of the widest rectangle that includes bar `j`. Equal heights are fine with strict `<`: the equal bar stays on the stack and its rectangle is computed later with the correct left boundary. The maximal rectangle in a binary matrix is this routine applied to each row's column heights.
 
 ### Trapping rain water and sum of subarray minimums
 
+:::nodejs
 ```ts
 function trap(height: number[]): number {
   const stack: number[] = [];
@@ -5076,6 +5513,144 @@ function sumSubarrayMins(a: number[]): number {
   return a.reduce((sum, x, i) => sum + x * left[i] * right[i], 0);
 }
 ```
+:::
+
+:::java
+```java
+final class Layers {
+    static int trap(int[] height) {
+        Deque<Integer> stack = new ArrayDeque<>();
+        int water = 0;
+        for (int i = 0; i < height.length; i++) {
+            while (!stack.isEmpty() && height[i] > height[stack.peek()]) {
+                int bottom = stack.pop();
+                if (stack.isEmpty()) break;
+                int left = stack.peek();
+                int bounded = Math.min(height[left], height[i]) - height[bottom];
+                water += bounded * (i - left - 1);             // a horizontal layer between left and i
+            }
+            stack.push(i);
+        }
+        return water;
+    }
+
+    // Sum of min(subarray) over all subarrays. Strict on the left, non-strict on the right, so ties count once.
+    static long sumSubarrayMins(int[] a) {
+        int n = a.length;
+        long[] left = new long[n], right = new long[n];
+        Deque<Integer> stack = new ArrayDeque<>();
+        for (int i = 0; i < n; i++) {
+            while (!stack.isEmpty() && a[stack.peek()] > a[i]) stack.pop();
+            left[i] = stack.isEmpty() ? i + 1 : i - stack.peek();          // choices for the start (previous strictly smaller)
+            stack.push(i);
+        }
+        stack.clear();
+        for (int i = n - 1; i >= 0; i--) {
+            while (!stack.isEmpty() && a[stack.peek()] >= a[i]) stack.pop();
+            right[i] = stack.isEmpty() ? n - i : stack.peek() - i;         // choices for the end (next smaller or equal)
+            stack.push(i);
+        }
+        long sum = 0;
+        for (int i = 0; i < n; i++) sum += (long) a[i] * left[i] * right[i];
+        return sum;
+    }
+}
+```
+:::
+
+:::go
+```go
+func trap(height []int) int {
+	var stack []int
+	water := 0
+	for i := range height {
+		for len(stack) > 0 && height[i] > height[stack[len(stack)-1]] {
+			bottom := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				break
+			}
+			left := stack[len(stack)-1]
+			bounded := min(height[left], height[i]) - height[bottom]
+			water += bounded * (i - left - 1) // a horizontal layer between left and i
+		}
+		stack = append(stack, i)
+	}
+	return water
+}
+
+// sumSubarrayMins sums min(subarray) over all subarrays. Strict on the left, non-strict on the right, so ties count once.
+func sumSubarrayMins(a []int) int {
+	n := len(a)
+	left, right := make([]int, n), make([]int, n)
+	var stack []int
+	for i := 0; i < n; i++ {
+		for len(stack) > 0 && a[stack[len(stack)-1]] > a[i] {
+			stack = stack[:len(stack)-1]
+		}
+		left[i] = i + 1 // choices for the start (previous strictly smaller)
+		if len(stack) > 0 {
+			left[i] = i - stack[len(stack)-1]
+		}
+		stack = append(stack, i)
+	}
+	stack = stack[:0]
+	for i := n - 1; i >= 0; i-- {
+		for len(stack) > 0 && a[stack[len(stack)-1]] >= a[i] {
+			stack = stack[:len(stack)-1]
+		}
+		right[i] = n - i // choices for the end (next smaller or equal)
+		if len(stack) > 0 {
+			right[i] = stack[len(stack)-1] - i
+		}
+		stack = append(stack, i)
+	}
+	sum := 0
+	for i, x := range a {
+		sum += x * left[i] * right[i]
+	}
+	return sum
+}
+```
+:::
+
+:::rust
+```rust
+fn trap(height: &[i64]) -> i64 {
+    let mut stack: Vec<usize> = vec![];
+    let mut water = 0;
+    for i in 0..height.len() {
+        while stack.last().is_some_and(|&top| height[i] > height[top]) {
+            let bottom = stack.pop().unwrap();
+            let Some(&left) = stack.last() else { break };
+            let bounded = height[left].min(height[i]) - height[bottom];
+            water += bounded * (i - left - 1) as i64;        // a horizontal layer between left and i
+        }
+        stack.push(i);
+    }
+    water
+}
+
+// Sum of min(subarray) over all subarrays. Strict on the left, non-strict on the right, so ties count once.
+fn sum_subarray_mins(a: &[i64]) -> i64 {
+    let n = a.len();
+    let (mut left, mut right) = (vec![0i64; n], vec![0i64; n]);
+    let mut stack: Vec<usize> = vec![];
+    for i in 0..n {
+        while stack.last().is_some_and(|&t| a[t] > a[i]) { stack.pop(); }
+        left[i] = stack.last().map_or(i + 1, |&t| i - t) as i64;           // choices for the start (previous strictly smaller)
+        stack.push(i);
+    }
+    stack.clear();
+    for i in (0..n).rev() {
+        while stack.last().is_some_and(|&t| a[t] >= a[i]) { stack.pop(); }
+        right[i] = stack.last().map_or(n - i, |&t| t - i) as i64;          // choices for the end (next smaller or equal)
+        stack.push(i);
+    }
+    (0..n).map(|i| a[i] * left[i] * right[i]).sum()
+}
+```
+:::
 
 The "contribution" view (how many subarrays have `a[i]` as their minimum) is the idea behind many variants. Because several equal minimums can exist in one subarray, one side must use `>` and the other `>=`, otherwise equal values are counted twice (or not at all). The two-pointer version of `trap` also runs in O(n) with O(1) space and is worth knowing; the stack version generalizes better to the histogram family.
 
@@ -5127,6 +5702,7 @@ minutes: 22
 
 ### Sliding window maximum
 
+:::nodejs
 ```ts
 class Deque {
   private items: number[] = [];
@@ -5151,6 +5727,82 @@ function slidingWindowMax(a: number[], k: number): number[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+final class SlidingMax {
+    static int[] slidingWindowMax(int[] a, int k) {
+        int[] out = new int[Math.max(0, a.length - k + 1)];
+        int w = 0;
+        Deque<Integer> dq = new ArrayDeque<>();                  // indices, values decreasing front to back
+        for (int i = 0; i < a.length; i++) {
+            while (!dq.isEmpty() && a[dq.peekLast()] <= a[i]) dq.pollLast();   // older and not larger: can never win again
+            dq.addLast(i);
+            if (dq.peekFirst() <= i - k) dq.pollFirst();                       // the front left the window
+            if (i >= k - 1) out[w++] = a[dq.peekFirst()];                      // window is full: the front is its maximum
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+// A slice used as a deque: pushing and popping at the back is O(1), and moving a head index pops the front in O(1).
+type deque struct {
+	items []int
+	head  int
+}
+
+func (d *deque) size() int      { return len(d.items) - d.head }
+func (d *deque) front() int     { return d.items[d.head] }
+func (d *deque) back() int      { return d.items[len(d.items)-1] }
+func (d *deque) pushBack(x int) { d.items = append(d.items, x) }
+func (d *deque) popBack()       { d.items = d.items[:len(d.items)-1] }
+func (d *deque) popFront()      { d.head++ }
+
+func slidingWindowMax(a []int, k int) []int {
+	var out []int
+	dq := &deque{} // indices, values decreasing front to back
+	for i := range a {
+		for dq.size() > 0 && a[dq.back()] <= a[i] { // older and not larger: can never win again
+			dq.popBack()
+		}
+		dq.pushBack(i)
+		if dq.front() <= i-k { // the front left the window
+			dq.popFront()
+		}
+		if i >= k-1 { // window is full: the front is its maximum
+			out = append(out, a[dq.front()])
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::VecDeque;
+
+fn sliding_window_max(a: &[i32], k: usize) -> Vec<i32> {
+    let mut out = vec![];
+    let mut dq: VecDeque<usize> = VecDeque::new();               // indices, values decreasing front to back
+    for i in 0..a.len() {
+        while dq.back().is_some_and(|&b| a[b] <= a[i]) { dq.pop_back(); }   // older and not larger: can never win again
+        dq.push_back(i);
+        if dq[0] + k <= i { dq.pop_front(); }                              // the front left the window
+        if i + 1 >= k { out.push(a[dq[0]]); }                              // window is full: the front is its maximum
+    }
+    out
+}
+```
+:::
 
 Trace `[1, 3, -1, -3, 5, 3, 6, 7]` with `k = 3`: the deque holds indices of `3, -1, -3` after three elements (front is 3, the maximum); the incoming 5 pops all three, leaving only 5. Outputs: `3, 3, 5, 5, 6, 7`. The head index in `Deque` keeps `popFront` O(1); in languages with a real deque (Java `ArrayDeque`, Python `collections.deque`) use that.
 
@@ -5162,6 +5814,7 @@ A max-heap of `(value, index)` also works: push each element, and before reading
 
 ### Longest subarray with `max - min <= limit`
 
+:::nodejs
 ```ts
 function longestSubarrayWithLimit(a: number[], limit: number): number {
   const maxQ = new Deque();                    // decreasing values: front is the window maximum
@@ -5183,6 +5836,85 @@ function longestSubarrayWithLimit(a: number[], limit: number): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class WithLimit {
+    static int longestSubarrayWithLimit(int[] a, int limit) {
+        Deque<Integer> maxQ = new ArrayDeque<>();                // decreasing values: front is the window maximum
+        Deque<Integer> minQ = new ArrayDeque<>();                // increasing values: front is the window minimum
+        int left = 0, best = 0;
+        for (int right = 0; right < a.length; right++) {
+            while (!maxQ.isEmpty() && a[maxQ.peekLast()] <= a[right]) maxQ.pollLast();
+            maxQ.addLast(right);
+            while (!minQ.isEmpty() && a[minQ.peekLast()] >= a[right]) minQ.pollLast();
+            minQ.addLast(right);
+            while (a[maxQ.peekFirst()] - a[minQ.peekFirst()] > limit) {   // too wide: shrink from the left
+                left++;
+                if (maxQ.peekFirst() < left) maxQ.pollFirst();
+                if (minQ.peekFirst() < left) minQ.pollFirst();
+            }
+            best = Math.max(best, right - left + 1);
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func longestSubarrayWithLimit(a []int, limit int) int {
+	maxQ, minQ := &deque{}, &deque{} // maxQ: decreasing values, front is the window maximum; minQ: increasing, front is the minimum
+	left, best := 0, 0
+	for right := range a {
+		for maxQ.size() > 0 && a[maxQ.back()] <= a[right] {
+			maxQ.popBack()
+		}
+		maxQ.pushBack(right)
+		for minQ.size() > 0 && a[minQ.back()] >= a[right] {
+			minQ.popBack()
+		}
+		minQ.pushBack(right)
+		for a[maxQ.front()]-a[minQ.front()] > limit { // too wide: shrink from the left
+			left++
+			if maxQ.front() < left {
+				maxQ.popFront()
+			}
+			if minQ.front() < left {
+				minQ.popFront()
+			}
+		}
+		best = max(best, right-left+1)
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn longest_subarray_with_limit(a: &[i32], limit: i32) -> usize {
+    let mut max_q: VecDeque<usize> = VecDeque::new();            // decreasing values: front is the window maximum
+    let mut min_q: VecDeque<usize> = VecDeque::new();            // increasing values: front is the window minimum
+    let (mut left, mut best) = (0, 0);
+    for right in 0..a.len() {
+        while max_q.back().is_some_and(|&b| a[b] <= a[right]) { max_q.pop_back(); }
+        max_q.push_back(right);
+        while min_q.back().is_some_and(|&b| a[b] >= a[right]) { min_q.pop_back(); }
+        min_q.push_back(right);
+        while a[max_q[0]] - a[min_q[0]] > limit {                // too wide: shrink from the left
+            left += 1;
+            if max_q[0] < left { max_q.pop_front(); }
+            if min_q[0] < left { min_q.pop_front(); }
+        }
+        best = best.max(right - left + 1);
+    }
+    best
+}
+```
+:::
 
 This is a variable-size sliding window (see that question) whose summary is "max and min of the window", which cannot be maintained by subtraction, so two monotonic deques supply it in O(1) amortized. Total time O(n).
 
@@ -5233,6 +5965,7 @@ minutes: 20
 
 ### Validating mixed brackets
 
+:::nodejs
 ```ts
 function isValid(s: string): boolean {
   const pair: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
@@ -5246,11 +5979,76 @@ function isValid(s: string): boolean {
   return stack.length === 0;                        // anything left over was never closed
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Map;
+
+final class Valid {
+    private static final Map<Character, Character> PAIR = Map.of(')', '(', ']', '[', '}', '{');
+
+    static boolean isValid(String s) {
+        Deque<Character> stack = new ArrayDeque<>();
+        for (char ch : s.toCharArray()) {
+            if (ch == '(' || ch == '[' || ch == '{') stack.push(ch);
+            else if (PAIR.containsKey(ch)) {
+                if (stack.isEmpty() || stack.pop() != PAIR.get(ch)) return false;   // wrong type, or nothing to match
+            }                                                                        // any other character is ignored
+        }
+        return stack.isEmpty();                                                      // anything left over was never closed
+    }
+}
+```
+:::
+
+:::go
+```go
+func isValid(s string) bool {
+	pair := map[byte]byte{')': '(', ']': '[', '}': '{'}
+	var stack []byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '(' || ch == '[' || ch == '{' {
+			stack = append(stack, ch)
+		} else if want, ok := pair[ch]; ok {
+			if len(stack) == 0 || stack[len(stack)-1] != want { // wrong type, or nothing to match
+				return false
+			}
+			stack = stack[:len(stack)-1]
+		} // any other character is ignored
+	}
+	return len(stack) == 0 // anything left over was never closed
+}
+```
+:::
+
+:::rust
+```rust
+fn is_valid(s: &str) -> bool {
+    let mut stack: Vec<char> = vec![];
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => stack.push(ch),
+            ')' | ']' | '}' => {
+                let want = match ch { ')' => '(', ']' => '[', _ => '{' };
+                if stack.pop() != Some(want) { return false; }       // wrong type, or nothing to match
+            }
+            _ => {}                                                  // any other character is ignored
+        }
+    }
+    stack.is_empty()                                                 // anything left over was never closed
+}
+```
+:::
 
 The stack is the right tool because brackets nest: the most recent opener must close first. Early exits worth mentioning: an odd length can never be valid.
 
 ### One bracket type: counters instead of a stack
 
+:::nodejs
 ```ts
 // Smallest number of single characters to insert so the string of '(' and ')' becomes balanced.
 function minAddToMakeValid(s: string): number {
@@ -5279,11 +6077,131 @@ function minRemoveToMakeValid(s: string): string {
   return [...s].filter((_, i) => !drop.has(i)).join('');
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashSet;
+import java.util.Set;
+
+final class Repair {
+    // Smallest number of single characters to insert so the string of '(' and ')' becomes balanced.
+    static int minAddToMakeValid(String s) {
+        int open = 0;        // unmatched '(' so far
+        int insertOpen = 0;  // '(' we would have to add for closers that had nothing to match
+        for (char ch : s.toCharArray()) {
+            if (ch == '(') open++;
+            else if (open > 0) open--;
+            else insertOpen++;
+        }
+        return open + insertOpen;
+    }
+
+    // Remove the fewest parentheses so the string is valid; other characters stay.
+    static String minRemoveToMakeValid(String s) {
+        Set<Integer> drop = new HashSet<>();
+        Deque<Integer> stack = new ArrayDeque<>();
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '(') stack.push(i);
+            else if (s.charAt(i) == ')') {
+                if (!stack.isEmpty()) stack.pop();
+                else drop.add(i);                                 // a closer with no opener
+            }
+        }
+        drop.addAll(stack);                                       // openers that were never closed
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) if (!drop.contains(i)) out.append(s.charAt(i));
+        return out.toString();
+    }
+}
+```
+:::
+
+:::go
+```go
+// minAddToMakeValid returns the smallest number of single characters to insert so the string of '(' and ')' becomes balanced.
+func minAddToMakeValid(s string) int {
+	open := 0       // unmatched '(' so far
+	insertOpen := 0 // '(' we would have to add for closers that had nothing to match
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			open++
+		} else if open > 0 {
+			open--
+		} else {
+			insertOpen++
+		}
+	}
+	return open + insertOpen
+}
+
+// minRemoveToMakeValid removes the fewest parentheses so the string is valid; other characters stay.
+func minRemoveToMakeValid(s string) string {
+	drop := map[int]bool{}
+	var stack []int
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			stack = append(stack, i)
+		} else if s[i] == ')' {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			} else {
+				drop[i] = true // a closer with no opener
+			}
+		}
+	}
+	for _, i := range stack { // openers that were never closed
+		drop[i] = true
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if !drop[i] {
+			out = append(out, s[i])
+		}
+	}
+	return string(out)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+// Smallest number of single characters to insert so the string of '(' and ')' becomes balanced.
+fn min_add_to_make_valid(s: &str) -> usize {
+    let mut open = 0;        // unmatched '(' so far
+    let mut insert_open = 0; // '(' we would have to add for closers that had nothing to match
+    for ch in s.chars() {
+        if ch == '(' { open += 1; }
+        else if open > 0 { open -= 1; }
+        else { insert_open += 1; }
+    }
+    open + insert_open
+}
+
+// Remove the fewest parentheses so the string is valid; other characters stay.
+fn min_remove_to_make_valid(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut drop: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = vec![];
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '(' { stack.push(i); }
+        else if c == ')' {
+            if stack.pop().is_none() { drop.insert(i); }             // a closer with no opener
+        }
+    }
+    drop.extend(stack);                                              // openers that were never closed
+    chars.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, &c)| c).collect()
+}
+```
+:::
 
 The counter works because only the count of unmatched openers matters. The index stack in the second function is needed because you must know which characters to remove, not just how many.
 
 ### Longest valid parentheses
 
+:::nodejs
 ```ts
 function longestValidParentheses(s: string): number {
   const stack: number[] = [-1];                     // the index just before the current valid run
@@ -5299,11 +6217,76 @@ function longestValidParentheses(s: string): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class Longest {
+    static int longestValidParentheses(String s) {
+        Deque<Integer> stack = new ArrayDeque<>();
+        stack.push(-1);                                           // the index just before the current valid run
+        int best = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '(') stack.push(i);
+            else {
+                stack.pop();
+                if (stack.isEmpty()) stack.push(i);               // unmatched closer: it becomes the new base
+                else best = Math.max(best, i - stack.peek());
+            }
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func longestValidParentheses(s string) int {
+	stack := []int{-1} // the index just before the current valid run
+	best := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			stack = append(stack, i)
+		} else {
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 { // unmatched closer: it becomes the new base
+				stack = append(stack, i)
+			} else {
+				best = max(best, i-stack[len(stack)-1])
+			}
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn longest_valid_parentheses(s: &str) -> usize {
+    let mut stack: Vec<isize> = vec![-1];                            // the index just before the current valid run
+    let mut best = 0;
+    for (i, ch) in s.chars().enumerate() {
+        if ch == '(' { stack.push(i as isize); }
+        else {
+            stack.pop();
+            match stack.last() {
+                None => stack.push(i as isize),                      // unmatched closer: it becomes the new base
+                Some(&base) => best = best.max((i as isize - base) as usize),
+            }
+        }
+    }
+    best
+}
+```
+:::
 
 The element under the top is always "the last index that cannot be part of the current run", so `i - top` is the length of the valid run that ends at `i`. An O(1) space alternative scans left to right and right to left with two counters, resetting when one side exceeds the other.
 
 ### Score of parentheses
 
+:::nodejs
 ```ts
 function scoreOfParentheses(s: string): number {
   const stack: number[] = [0];                      // score accumulated at each nesting level
@@ -5317,6 +6300,60 @@ function scoreOfParentheses(s: string): number {
   return stack[0];
 }
 ```
+:::
+
+:::java
+```java
+final class Score {
+    static int scoreOfParentheses(String s) {
+        Deque<Integer> stack = new ArrayDeque<>();
+        stack.push(0);                                            // score accumulated at each nesting level
+        for (char ch : s.toCharArray()) {
+            if (ch == '(') stack.push(0);
+            else {
+                int inner = stack.pop();
+                stack.push(stack.pop() + Math.max(2 * inner, 1)); // "()" has inner 0 and is worth 1
+            }
+        }
+        return stack.peek();
+    }
+}
+```
+:::
+
+:::go
+```go
+func scoreOfParentheses(s string) int {
+	stack := []int{0} // score accumulated at each nesting level
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			stack = append(stack, 0)
+		} else {
+			inner := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			stack[len(stack)-1] += max(2*inner, 1) // "()" has inner 0 and is worth 1
+		}
+	}
+	return stack[0]
+}
+```
+:::
+
+:::rust
+```rust
+fn score_of_parentheses(s: &str) -> u32 {
+    let mut stack: Vec<u32> = vec![0];                               // score accumulated at each nesting level
+    for ch in s.chars() {
+        if ch == '(' { stack.push(0); }
+        else {
+            let inner = stack.pop().unwrap();
+            *stack.last_mut().unwrap() += (2 * inner).max(1);        // "()" has inner 0 and is worth 1
+        }
+    }
+    stack[0]
+}
+```
+:::
 
 `AB` is handled by addition at the same level, and `(A)` by doubling `A` when its level closes. A shortcut: each `()` contributes `2^depth`, so a single pass tracking depth is O(1) space.
 
@@ -5370,6 +6407,7 @@ minutes: 18
 
 ### Level order with the level-size loop
 
+:::nodejs
 ```ts
 class TreeNode {
   constructor(public val: number, public left: TreeNode | null = null, public right: TreeNode | null = null) {}
@@ -5393,11 +6431,104 @@ function levelOrder(root: TreeNode | null): number[][] {
   return result;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class TreeNode {
+    int val;
+    TreeNode left, right;
+    TreeNode(int val, TreeNode left, TreeNode right) { this.val = val; this.left = left; this.right = right; }
+    TreeNode(int val) { this(val, null, null); }
+}
+
+final class Levels {
+    static List<List<Integer>> levelOrder(TreeNode root) {
+        List<List<Integer>> result = new ArrayList<>();
+        if (root == null) return result;
+        List<TreeNode> queue = List.of(root);
+        while (!queue.isEmpty()) {
+            List<Integer> level = new ArrayList<>();
+            List<TreeNode> next = new ArrayList<>();             // one list per level: no per-node queue bookkeeping
+            for (TreeNode node : queue) {
+                level.add(node.val);
+                if (node.left != null) next.add(node.left);
+                if (node.right != null) next.add(node.right);
+            }
+            result.add(level);
+            queue = next;
+        }
+        return result;
+    }
+}
+```
+:::
+
+:::go
+```go
+type TreeNode struct {
+	Val         int
+	Left, Right *TreeNode
+}
+
+func levelOrder(root *TreeNode) [][]int {
+	var result [][]int
+	if root == nil {
+		return result
+	}
+	queue := []*TreeNode{root}
+	for len(queue) > 0 {
+		var level []int
+		var next []*TreeNode // one slice per level: no per-node queue bookkeeping
+		for _, node := range queue {
+			level = append(level, node.Val)
+			if node.Left != nil {
+				next = append(next, node.Left)
+			}
+			if node.Right != nil {
+				next = append(next, node.Right)
+			}
+		}
+		result = append(result, level)
+		queue = next
+	}
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+struct TreeNode { val: i32, left: Option<Box<TreeNode>>, right: Option<Box<TreeNode>> }
+
+fn level_order(root: &Option<Box<TreeNode>>) -> Vec<Vec<i32>> {
+    let mut result = vec![];
+    let Some(root) = root else { return result };
+    let mut queue: Vec<&TreeNode> = vec![root];
+    while !queue.is_empty() {
+        let mut level = vec![];
+        let mut next: Vec<&TreeNode> = vec![];                   // one Vec per level: no per-node queue bookkeeping
+        for node in &queue {
+            level.push(node.val);
+            if let Some(l) = &node.left { next.push(l); }
+            if let Some(r) = &node.right { next.push(r); }
+        }
+        result.push(level);
+        queue = next;
+    }
+    result
+}
+```
+:::
 
 Two arrays per level make the "size" explicit and avoid `Array.prototype.shift`, which re-indexes the whole array. An index pointer into one growing array (`queue[head++]`) works as well. Do not use `queue.shift()` in a loop on large trees: it turns O(n) into O(n squared) on some engines.
 
 ### Zigzag and right side view
 
+:::nodejs
 ```ts
 function zigzagLevelOrder(root: TreeNode | null): number[][] {
   return levelOrder(root).map((level, depth) => (depth % 2 === 1 ? level.reverse() : level));
@@ -5407,11 +6538,69 @@ function rightSideView(root: TreeNode | null): number[] {
   return levelOrder(root).map((level) => level[level.length - 1]);   // the last node of each level is visible
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Collections;
+
+final class Views {
+    static List<List<Integer>> zigzagLevelOrder(TreeNode root) {
+        List<List<Integer>> levels = Levels.levelOrder(root);
+        for (int depth = 1; depth < levels.size(); depth += 2) Collections.reverse(levels.get(depth));
+        return levels;
+    }
+
+    static List<Integer> rightSideView(TreeNode root) {
+        List<Integer> out = new ArrayList<>();
+        for (List<Integer> level : Levels.levelOrder(root)) out.add(level.get(level.size() - 1));   // the last node of each level is visible
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func zigzagLevelOrder(root *TreeNode) [][]int {
+	levels := levelOrder(root)
+	for depth := 1; depth < len(levels); depth += 2 {
+		slices.Reverse(levels[depth])
+	}
+	return levels
+}
+
+func rightSideView(root *TreeNode) []int {
+	var out []int
+	for _, level := range levelOrder(root) {
+		out = append(out, level[len(level)-1]) // the last node of each level is visible
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn zigzag_level_order(root: &Option<Box<TreeNode>>) -> Vec<Vec<i32>> {
+    let mut levels = level_order(root);
+    for level in levels.iter_mut().skip(1).step_by(2) { level.reverse(); }
+    levels
+}
+
+fn right_side_view(root: &Option<Box<TreeNode>>) -> Vec<i32> {
+    level_order(root).iter().map(|level| *level.last().unwrap()).collect()   // the last node of each level is visible
+}
+```
+:::
 
 The first version builds the plain levels and reverses the odd ones, which is the clearest. If memory matters, write each level into a preallocated array from the left or from the right depending on the depth. For the right side view you can skip building the arrays by remembering the last node when the level loop ends; note that a node on the left subtree is visible if the right subtree is shorter, which is why DFS needs "first node seen at this depth when visiting right before left", while BFS gets it for free.
 
 ### Minimum depth: BFS can stop early
 
+:::nodejs
 ```ts
 function minDepth(root: TreeNode | null): number {
   if (!root) return 0;
@@ -5430,6 +6619,80 @@ function minDepth(root: TreeNode | null): number {
   return depth;
 }
 ```
+:::
+
+:::java
+```java
+final class Depth {
+    static int minDepth(TreeNode root) {
+        if (root == null) return 0;
+        List<TreeNode> queue = List.of(root);
+        int depth = 1;
+        while (!queue.isEmpty()) {
+            List<TreeNode> next = new ArrayList<>();
+            for (TreeNode node : queue) {
+                if (node.left == null && node.right == null) return depth;   // the first leaf found is the shallowest
+                if (node.left != null) next.add(node.left);
+                if (node.right != null) next.add(node.right);
+            }
+            queue = next;
+            depth++;
+        }
+        return depth;
+    }
+}
+```
+:::
+
+:::go
+```go
+func minDepth(root *TreeNode) int {
+	if root == nil {
+		return 0
+	}
+	queue := []*TreeNode{root}
+	depth := 1
+	for len(queue) > 0 {
+		var next []*TreeNode
+		for _, node := range queue {
+			if node.Left == nil && node.Right == nil { // the first leaf found is the shallowest
+				return depth
+			}
+			if node.Left != nil {
+				next = append(next, node.Left)
+			}
+			if node.Right != nil {
+				next = append(next, node.Right)
+			}
+		}
+		queue = next
+		depth++
+	}
+	return depth
+}
+```
+:::
+
+:::rust
+```rust
+fn min_depth(root: &Option<Box<TreeNode>>) -> usize {
+    let Some(root) = root else { return 0 };
+    let mut queue: Vec<&TreeNode> = vec![root];
+    let mut depth = 1;
+    while !queue.is_empty() {
+        let mut next: Vec<&TreeNode> = vec![];
+        for node in &queue {
+            if node.left.is_none() && node.right.is_none() { return depth; }   // the first leaf found is the shallowest
+            if let Some(l) = &node.left { next.push(l); }
+            if let Some(r) = &node.right { next.push(r); }
+        }
+        queue = next;
+        depth += 1;
+    }
+    depth
+}
+```
+:::
 
 A recursive `1 + min(left, right)` is wrong for a node with one child: the missing child is not a leaf, so its depth must not count as 0. BFS avoids that trap, and on a tree where a leaf sits near the root it touches only the top levels.
 
