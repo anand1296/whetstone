@@ -2979,6 +2979,7 @@ minutes: 28
 
 The window always has exactly `k` elements. Keep a running summary and update it with the element entering and the one leaving.
 
+:::nodejs
 ```ts
 function maxSumOfK(a: number[], k: number): number {
   if (k <= 0 || k > a.length) return NaN;
@@ -3008,11 +3009,137 @@ function findAnagrams(s: string, p: string): number[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class Window {
+    static Long maxSumOfK(int[] a, int k) {
+        if (k <= 0 || k > a.length) return null;
+        long sum = 0;
+        for (int i = 0; i < k; i++) sum += a[i];
+        long best = sum;
+        for (int i = k; i < a.length; i++) {
+            sum += a[i] - a[i - k];            // one in, one out
+            best = Math.max(best, sum);
+        }
+        return best;
+    }
+
+    // Start indices of every anagram of p inside s (lowercase letters).
+    static List<Integer> findAnagrams(String s, String p) {
+        List<Integer> out = new ArrayList<>();
+        if (p.length() > s.length()) return out;
+        int[] need = new int[26];
+        for (char ch : p.toCharArray()) need[ch - 'a']++;
+        int missing = p.length();              // how many needed characters the window still lacks
+        for (int i = 0; i < s.length(); i++) {
+            if (need[s.charAt(i) - 'a']-- > 0) missing--;                                   // a needed character entered
+            if (i >= p.length() && ++need[s.charAt(i - p.length()) - 'a'] > 0) missing++;   // a needed character left
+            if (missing == 0) out.add(i - p.length() + 1);
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+func maxSumOfK(a []int, k int) (int, bool) {
+	if k <= 0 || k > len(a) {
+		return 0, false
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += a[i]
+	}
+	best := sum
+	for i := k; i < len(a); i++ {
+		sum += a[i] - a[i-k] // one in, one out
+		best = max(best, sum)
+	}
+	return best, true
+}
+
+// findAnagrams returns the start indices of every anagram of p inside s (lowercase letters).
+func findAnagrams(s, p string) []int {
+	var out []int
+	if len(p) > len(s) {
+		return out
+	}
+	var need [26]int
+	for i := 0; i < len(p); i++ {
+		need[p[i]-'a']++
+	}
+	missing := len(p) // how many needed characters the window still lacks
+	for i := 0; i < len(s); i++ {
+		c := s[i] - 'a'
+		if need[c] > 0 { // a needed character entered
+			missing--
+		}
+		need[c]--
+		if i >= len(p) {
+			old := s[i-len(p)] - 'a'
+			need[old]++
+			if need[old] > 0 { // a needed character left
+				missing++
+			}
+		}
+		if missing == 0 {
+			out = append(out, i-len(p)+1)
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn max_sum_of_k(a: &[i64], k: usize) -> Option<i64> {
+    if k == 0 || k > a.len() { return None; }
+    let mut sum: i64 = a[..k].iter().sum();
+    let mut best = sum;
+    for i in k..a.len() {
+        sum += a[i] - a[i - k];            // one in, one out
+        best = best.max(sum);
+    }
+    Some(best)
+}
+
+// Start indices of every anagram of p inside s (lowercase ASCII letters).
+fn find_anagrams(s: &str, p: &str) -> Vec<usize> {
+    let (s, p) = (s.as_bytes(), p.as_bytes());
+    let mut out = vec![];
+    if p.len() > s.len() { return out; }
+    let mut need = [0i32; 26];
+    for &ch in p { need[(ch - b'a') as usize] += 1; }
+    let mut missing = p.len() as i32;      // how many needed characters the window still lacks
+    for i in 0..s.len() {
+        let c = (s[i] - b'a') as usize;
+        if need[c] > 0 { missing -= 1; }                       // a needed character entered
+        need[c] -= 1;
+        if i >= p.len() {
+            let old = (s[i - p.len()] - b'a') as usize;
+            need[old] += 1;
+            if need[old] > 0 { missing += 1; }                 // a needed character left
+        }
+        if missing == 0 { out.push(i + 1 - p.len()); }
+    }
+    out
+}
+```
+:::
 
 `need[c]` goes negative when the window has more copies of `c` than the pattern, which is why only a decrement from a positive value counts as progress. This is the same trick the minimum-window problem uses.
 
 ### Variable size: grow, then shrink while invalid
 
+:::nodejs
 ```ts
 function lengthOfLongestSubstring(s: string): number {
   const last = new Map<string, number>();   // character -> index of its latest occurrence
@@ -3027,11 +3154,71 @@ function lengthOfLongestSubstring(s: string): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class LongestSubstring {
+    static int lengthOfLongestSubstring(String s) {
+        Map<Character, Integer> last = new HashMap<>();   // character -> index of its latest occurrence
+        int left = 0, best = 0;
+        for (int right = 0; right < s.length(); right++) {
+            Integer prev = last.get(s.charAt(right));
+            if (prev != null && prev >= left) left = prev + 1;   // jump past the earlier copy inside the window
+            last.put(s.charAt(right), right);
+            best = Math.max(best, right - left + 1);
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func lengthOfLongestSubstring(s string) int {
+	last := map[byte]int{} // character -> index of its latest occurrence
+	left, best := 0, 0
+	for right := 0; right < len(s); right++ {
+		if prev, ok := last[s[right]]; ok && prev >= left {
+			left = prev + 1 // jump past the earlier copy inside the window
+		}
+		last[s[right]] = right
+		best = max(best, right-left+1)
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+fn length_of_longest_substring(s: &str) -> usize {
+    let s = s.as_bytes();
+    let mut last: HashMap<u8, usize> = HashMap::new();         // character -> index of its latest occurrence
+    let (mut left, mut best) = (0, 0);
+    for right in 0..s.len() {
+        if let Some(&prev) = last.get(&s[right]) {
+            if prev >= left { left = prev + 1; }               // jump past the earlier copy inside the window
+        }
+        last.insert(s[right], right);
+        best = best.max(right - left + 1);
+    }
+    best
+}
+```
+:::
 
 The `prev >= left` check matters: a copy that sits left of the window is already gone and must not drag `left` backwards. Jumping `left` directly avoids a shrinking loop, but the equivalent form is "while the window has a duplicate, remove `s[left]` and advance".
 
 ### With a hash map: the minimum window
 
+:::nodejs
 ```ts
 function minWindow(s: string, t: string): string {
   if (t.length === 0 || t.length > s.length) return '';
@@ -3059,11 +3246,111 @@ function minWindow(s: string, t: string): string {
   return bestLen === Infinity ? '' : s.slice(bestStart, bestStart + bestLen);
 }
 ```
+:::
+
+:::java
+```java
+final class MinWindow {
+    static String minWindow(String s, String t) {
+        if (t.isEmpty() || t.length() > s.length()) return "";
+        Map<Character, Integer> need = new HashMap<>();
+        for (char ch : t.toCharArray()) need.merge(ch, 1, Integer::sum);
+        int missing = t.length(), left = 0, bestStart = 0, bestLen = Integer.MAX_VALUE;
+        for (int right = 0; right < s.length(); right++) {
+            char ch = s.charAt(right);
+            if (need.containsKey(ch)) {
+                if (need.get(ch) > 0) missing--;
+                need.put(ch, need.get(ch) - 1);
+            }
+            while (missing == 0) {             // valid: try to shrink as far as it stays valid
+                if (right - left + 1 < bestLen) { bestLen = right - left + 1; bestStart = left; }
+                char out = s.charAt(left++);
+                if (need.containsKey(out)) {
+                    need.put(out, need.get(out) + 1);
+                    if (need.get(out) > 0) missing++;     // we just dropped a needed character
+                }
+            }
+        }
+        return bestLen == Integer.MAX_VALUE ? "" : s.substring(bestStart, bestStart + bestLen);
+    }
+}
+```
+:::
+
+:::go
+```go
+func minWindow(s, t string) string {
+	if len(t) == 0 || len(t) > len(s) {
+		return ""
+	}
+	need := map[byte]int{}
+	for i := 0; i < len(t); i++ {
+		need[t[i]]++
+	}
+	missing, left, bestStart, bestLen := len(t), 0, 0, len(s)+1
+	for right := 0; right < len(s); right++ {
+		ch := s[right]
+		if _, ok := need[ch]; ok {
+			if need[ch] > 0 {
+				missing--
+			}
+			need[ch]--
+		}
+		for missing == 0 { // valid: try to shrink as far as it stays valid
+			if right-left+1 < bestLen {
+				bestLen, bestStart = right-left+1, left
+			}
+			out := s[left]
+			left++
+			if _, ok := need[out]; ok {
+				need[out]++
+				if need[out] > 0 { // we just dropped a needed character
+					missing++
+				}
+			}
+		}
+	}
+	if bestLen == len(s)+1 {
+		return ""
+	}
+	return s[bestStart : bestStart+bestLen]
+}
+```
+:::
+
+:::rust
+```rust
+fn min_window(s: &str, t: &str) -> String {
+    let (sb, tb) = (s.as_bytes(), t.as_bytes());
+    if tb.is_empty() || tb.len() > sb.len() { return String::new(); }
+    let mut need: HashMap<u8, i32> = HashMap::new();
+    for &ch in tb { *need.entry(ch).or_default() += 1; }
+    let (mut missing, mut left, mut best_start, mut best_len) = (tb.len(), 0, 0, usize::MAX);
+    for right in 0..sb.len() {
+        if let Some(n) = need.get_mut(&sb[right]) {
+            if *n > 0 { missing -= 1; }
+            *n -= 1;
+        }
+        while missing == 0 {               // valid: try to shrink as far as it stays valid
+            if right - left + 1 < best_len { best_len = right - left + 1; best_start = left; }
+            let out = sb[left];
+            left += 1;
+            if let Some(n) = need.get_mut(&out) {
+                *n += 1;
+                if *n > 0 { missing += 1; }   // we just dropped a needed character
+            }
+        }
+    }
+    if best_len == usize::MAX { String::new() } else { s[best_start..best_start + best_len].to_string() }
+}
+```
+:::
 
 Here the record happens inside the shrink loop, because for a minimum the best moment is while the window is still valid. For "longest valid" the record happens after the shrink loop, when the window has just become valid again.
 
 ### At most K distinct, and exactly K
 
+:::nodejs
 ```ts
 function longestAtMostKDistinct(s: string, k: number): number {
   const count = new Map<string, number>();
@@ -3102,6 +3389,136 @@ function countAtMostK(s: string, k: number): number {
 }
 const countExactlyK = (s: string, k: number) => countAtMostK(s, k) - countAtMostK(s, k - 1);
 ```
+:::
+
+:::java
+```java
+final class AtMostK {
+    static int longestAtMostKDistinct(String s, int k) {
+        Map<Character, Integer> count = new HashMap<>();
+        int left = 0, best = 0;
+        for (int right = 0; right < s.length(); right++) {
+            count.merge(s.charAt(right), 1, Integer::sum);
+            while (count.size() > k) {
+                int c = count.get(s.charAt(left)) - 1;
+                if (c == 0) count.remove(s.charAt(left));      // erase at zero or size() over-counts distinct characters
+                else count.put(s.charAt(left), c);
+                left++;
+            }
+            best = Math.max(best, right - left + 1);
+        }
+        return best;
+    }
+
+    // Number of substrings with at most k distinct characters; every window ending at `right` counts.
+    static long countAtMostK(String s, int k) {
+        if (k < 0) return 0;
+        Map<Character, Integer> count = new HashMap<>();
+        int left = 0;
+        long total = 0;
+        for (int right = 0; right < s.length(); right++) {
+            count.merge(s.charAt(right), 1, Integer::sum);
+            while (count.size() > k) {
+                int c = count.get(s.charAt(left)) - 1;
+                if (c == 0) count.remove(s.charAt(left));
+                else count.put(s.charAt(left), c);
+                left++;
+            }
+            total += right - left + 1;                         // all substrings ending here and starting at left..right are valid
+        }
+        return total;
+    }
+
+    static long countExactlyK(String s, int k) { return countAtMostK(s, k) - countAtMostK(s, k - 1); }
+}
+```
+:::
+
+:::go
+```go
+func longestAtMostKDistinct(s string, k int) int {
+	count := map[byte]int{}
+	left, best := 0, 0
+	for right := 0; right < len(s); right++ {
+		count[s[right]]++
+		for len(count) > k {
+			count[s[left]]--
+			if count[s[left]] == 0 { // delete at zero or len() over-counts distinct characters
+				delete(count, s[left])
+			}
+			left++
+		}
+		best = max(best, right-left+1)
+	}
+	return best
+}
+
+// countAtMostK counts substrings with at most k distinct characters; every window ending at `right` counts.
+func countAtMostK(s string, k int) int {
+	if k < 0 {
+		return 0
+	}
+	count := map[byte]int{}
+	left, total := 0, 0
+	for right := 0; right < len(s); right++ {
+		count[s[right]]++
+		for len(count) > k {
+			count[s[left]]--
+			if count[s[left]] == 0 {
+				delete(count, s[left])
+			}
+			left++
+		}
+		total += right - left + 1 // all substrings ending here and starting at left..right are valid
+	}
+	return total
+}
+
+func countExactlyK(s string, k int) int { return countAtMostK(s, k) - countAtMostK(s, k-1) }
+```
+:::
+
+:::rust
+```rust
+fn longest_at_most_k_distinct(s: &str, k: usize) -> usize {
+    let s = s.as_bytes();
+    let mut count: HashMap<u8, usize> = HashMap::new();
+    let (mut left, mut best) = (0, 0);
+    for right in 0..s.len() {
+        *count.entry(s[right]).or_default() += 1;
+        while count.len() > k {
+            let c = count.get_mut(&s[left]).unwrap();
+            *c -= 1;
+            if *c == 0 { count.remove(&s[left]); }             // remove at zero or len() over-counts distinct characters
+            left += 1;
+        }
+        best = best.max(right + 1 - left);
+    }
+    best
+}
+
+// Number of substrings with at most k distinct characters; every window ending at `right` counts.
+fn count_at_most_k(s: &str, k: i32) -> usize {
+    if k < 0 { return 0; }
+    let s = s.as_bytes();
+    let mut count: HashMap<u8, usize> = HashMap::new();
+    let (mut left, mut total) = (0, 0);
+    for right in 0..s.len() {
+        *count.entry(s[right]).or_default() += 1;
+        while count.len() > k as usize {
+            let c = count.get_mut(&s[left]).unwrap();
+            *c -= 1;
+            if *c == 0 { count.remove(&s[left]); }
+            left += 1;
+        }
+        total += right + 1 - left;                             // all substrings ending here and starting at left..right are valid
+    }
+    total
+}
+
+fn count_exactly_k(s: &str, k: i32) -> usize { count_at_most_k(s, k) - count_at_most_k(s, k - 1) }
+```
+:::
 
 "Exactly K" is not monotonic by itself (shrinking can break it), so it is computed as `atMost(K) - atMost(K - 1)`. The same subtraction works for "subarrays with exactly K odd numbers" and similar.
 
@@ -3150,6 +3567,7 @@ minutes: 26
 
 ### Prefix sums
 
+:::nodejs
 ```ts
 class PrefixSum {
   private p: number[];
@@ -3162,11 +3580,66 @@ class PrefixSum {
   }
 }
 ```
+:::
+
+:::java
+```java
+final class PrefixSum {
+    private final long[] p;
+
+    PrefixSum(int[] a) {
+        p = new long[a.length + 1];                  // p[0] = 0 means "nothing taken yet"
+        for (int i = 0; i < a.length; i++) p[i + 1] = p[i] + a[i];
+    }
+
+    long range(int l, int r) {                        // inclusive on both ends
+        return p[r + 1] - p[l];
+    }
+}
+```
+:::
+
+:::go
+```go
+type PrefixSum struct{ p []int }
+
+func NewPrefixSum(a []int) *PrefixSum {
+	p := make([]int, len(a)+1) // p[0] = 0 means "nothing taken yet"
+	for i, x := range a {
+		p[i+1] = p[i] + x
+	}
+	return &PrefixSum{p}
+}
+
+func (s *PrefixSum) Range(l, r int) int { // inclusive on both ends
+	return s.p[r+1] - s.p[l]
+}
+```
+:::
+
+:::rust
+```rust
+struct PrefixSum { p: Vec<i64> }
+
+impl PrefixSum {
+    fn new(a: &[i64]) -> Self {
+        let mut p = vec![0];                          // p[0] = 0 means "nothing taken yet"
+        for x in a { p.push(p.last().unwrap() + x); }
+        Self { p }
+    }
+
+    fn range(&self, l: usize, r: usize) -> i64 {      // inclusive on both ends
+        self.p[r + 1] - self.p[l]
+    }
+}
+```
+:::
 
 The leading `0` removes a special case for ranges that start at index 0. The same idea in two dimensions (`P[i][j]` = sum of the rectangle from the origin) answers any rectangle sum with four lookups.
 
 ### Subarray sum equals K
 
+:::nodejs
 ```ts
 function subarraySum(nums: number[], k: number): number {
   const seen = new Map<number, number>([[0, 1]]);   // prefix sum -> how many times it occurred; empty prefix counts once
@@ -3194,11 +3667,108 @@ function longestSubarraySum(nums: number[], k: number): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class SubarraySums {
+    static int subarraySum(int[] nums, int k) {
+        Map<Long, Integer> seen = new HashMap<>(Map.of(0L, 1));   // prefix sum -> how many times it occurred; empty prefix counts once
+        long prefix = 0;
+        int count = 0;
+        for (int x : nums) {
+            prefix += x;
+            count += seen.getOrDefault(prefix - k, 0);             // every earlier prefix equal to prefix - k starts a valid subarray
+            seen.merge(prefix, 1, Integer::sum);
+        }
+        return count;
+    }
+
+    // Longest subarray with sum k: store only the first index where each prefix appears.
+    static int longestSubarraySum(int[] nums, int k) {
+        Map<Long, Integer> first = new HashMap<>(Map.of(0L, -1));
+        long prefix = 0;
+        int best = 0;
+        for (int i = 0; i < nums.length; i++) {
+            prefix += nums[i];
+            Integer j = first.get(prefix - k);
+            if (j != null) best = Math.max(best, i - j);
+            first.putIfAbsent(prefix, i);
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func subarraySum(nums []int, k int) int {
+	seen := map[int]int{0: 1} // prefix sum -> how many times it occurred; empty prefix counts once
+	prefix, count := 0, 0
+	for _, x := range nums {
+		prefix += x
+		count += seen[prefix-k] // every earlier prefix equal to prefix - k starts a valid subarray
+		seen[prefix]++
+	}
+	return count
+}
+
+// longestSubarraySum: store only the first index where each prefix appears.
+func longestSubarraySum(nums []int, k int) int {
+	first := map[int]int{0: -1}
+	prefix, best := 0, 0
+	for i, x := range nums {
+		prefix += x
+		if j, ok := first[prefix-k]; ok {
+			best = max(best, i-j)
+		}
+		if _, ok := first[prefix]; !ok {
+			first[prefix] = i
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+fn subarray_sum(nums: &[i64], k: i64) -> usize {
+    let mut seen: HashMap<i64, usize> = HashMap::from([(0, 1)]);   // prefix sum -> how many times it occurred; empty prefix counts once
+    let (mut prefix, mut count) = (0, 0);
+    for &x in nums {
+        prefix += x;
+        count += seen.get(&(prefix - k)).copied().unwrap_or(0);     // every earlier prefix equal to prefix - k starts a valid subarray
+        *seen.entry(prefix).or_default() += 1;
+    }
+    count
+}
+
+// Longest subarray with sum k: store only the first index where each prefix appears.
+fn longest_subarray_sum(nums: &[i64], k: i64) -> usize {
+    let mut first: HashMap<i64, i64> = HashMap::from([(0, -1)]);
+    let (mut prefix, mut best) = (0, 0);
+    for (i, &x) in nums.iter().enumerate() {
+        prefix += x;
+        if let Some(&j) = first.get(&(prefix - k)) { best = best.max(i as i64 - j); }
+        first.entry(prefix).or_insert(i as i64);
+    }
+    best as usize
+}
+```
+:::
 
 Order matters: look up `prefix - k` before inserting the current prefix, otherwise `k = 0` counts an empty subarray. Counting is O(n) time and O(n) space. A sliding window cannot do this when values can be negative, because the sum is no longer monotonic in the window size.
 
 ### Difference array: many range updates
 
+:::nodejs
 ```ts
 // updates: [l, r, v] means "add v to every element in l..r". n is the array length; returns the final array.
 function applyRangeUpdates(n: number, updates: [number, number, number][]): number[] {
@@ -3213,11 +3783,70 @@ function applyRangeUpdates(n: number, updates: [number, number, number][]): numb
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class RangeUpdates {
+    // updates: {l, r, v} means "add v to every element in l..r". n is the array length; returns the final array.
+    static long[] applyRangeUpdates(int n, int[][] updates) {
+        long[] diff = new long[n + 1];                // n + 1 so r + 1 never falls off the end
+        for (int[] u : updates) {
+            diff[u[0]] += u[2];
+            diff[u[1] + 1] -= u[2];
+        }
+        long[] out = new long[n];
+        long run = 0;
+        for (int i = 0; i < n; i++) { run += diff[i]; out[i] = run; }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+// Update{L, R, V} means "add V to every element in L..R".
+type Update struct{ L, R, V int }
+
+// applyRangeUpdates returns the final array of length n.
+func applyRangeUpdates(n int, updates []Update) []int {
+	diff := make([]int, n+1) // n + 1 so R + 1 never falls off the end
+	for _, u := range updates {
+		diff[u.L] += u.V
+		diff[u.R+1] -= u.V
+	}
+	out := make([]int, 0, n)
+	run := 0
+	for i := 0; i < n; i++ {
+		run += diff[i]
+		out = append(out, run)
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+// updates: (l, r, v) means "add v to every element in l..=r". n is the array length; returns the final array.
+fn apply_range_updates(n: usize, updates: &[(usize, usize, i64)]) -> Vec<i64> {
+    let mut diff = vec![0i64; n + 1];                 // n + 1 so r + 1 never falls off the end
+    for &(l, r, v) in updates {
+        diff[l] += v;
+        diff[r + 1] -= v;
+    }
+    let mut run = 0;
+    diff[..n].iter().map(|d| { run += d; run }).collect()
+}
+```
+:::
 
 Use it when updates come first and reads come at the end (booking systems, "car pooling", brightness changes). If reads and writes are interleaved, a Fenwick tree or segment tree is the right tool. The `n + 1` length is the classic detail: an update ending at the last index writes to `diff[n]`.
 
 ### Kadane's algorithm
 
+:::nodejs
 ```ts
 function maxSubarray(a: number[]): { sum: number; from: number; to: number } {
   let best = { sum: a[0], from: 0, to: 0 };
@@ -3242,6 +3871,102 @@ function maxSubarrayCircular(a: number[]): number {
   return bestMax > 0 ? Math.max(bestMax, total - bestMin) : bestMax;   // all negative: wrapping would mean taking nothing
 }
 ```
+:::
+
+:::java
+```java
+record Best(long sum, int from, int to) {}
+
+final class Kadane {
+    static Best maxSubarray(int[] a) {
+        Best best = new Best(a[0], 0, 0);
+        long running = a[0];
+        int start = 0;
+        for (int i = 1; i < a.length; i++) {
+            if (running < 0) { running = a[i]; start = i; }   // a negative prefix only hurts: restart here
+            else running += a[i];
+            if (running > best.sum()) best = new Best(running, start, i);
+        }
+        return best;
+    }
+
+    static long maxSubarrayCircular(int[] a) {
+        long total = 0, curMax = 0, bestMax = a[0], curMin = 0, bestMin = a[0];
+        for (int x : a) {
+            curMax = Math.max(x, curMax + x); bestMax = Math.max(bestMax, curMax);
+            curMin = Math.min(x, curMin + x); bestMin = Math.min(bestMin, curMin);
+            total += x;
+        }
+        return bestMax > 0 ? Math.max(bestMax, total - bestMin) : bestMax;   // all negative: wrapping would mean taking nothing
+    }
+}
+```
+:::
+
+:::go
+```go
+type Best struct{ Sum, From, To int }
+
+func maxSubarray(a []int) Best {
+	best := Best{a[0], 0, 0}
+	running, start := a[0], 0
+	for i := 1; i < len(a); i++ {
+		if running < 0 { // a negative prefix only hurts: restart here
+			running, start = a[i], i
+		} else {
+			running += a[i]
+		}
+		if running > best.Sum {
+			best = Best{running, start, i}
+		}
+	}
+	return best
+}
+
+func maxSubarrayCircular(a []int) int {
+	total, curMax, bestMax, curMin, bestMin := 0, 0, a[0], 0, a[0]
+	for _, x := range a {
+		curMax = max(x, curMax+x)
+		bestMax = max(bestMax, curMax)
+		curMin = min(x, curMin+x)
+		bestMin = min(bestMin, curMin)
+		total += x
+	}
+	if bestMax > 0 {
+		return max(bestMax, total-bestMin)
+	}
+	return bestMax // all negative: wrapping would mean taking nothing
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Debug)]
+struct Best { sum: i64, from: usize, to: usize }
+
+fn max_subarray(a: &[i64]) -> Best {
+    let mut best = Best { sum: a[0], from: 0, to: 0 };
+    let (mut running, mut start) = (a[0], 0);
+    for i in 1..a.len() {
+        if running < 0 { running = a[i]; start = i; }       // a negative prefix only hurts: restart here
+        else { running += a[i]; }
+        if running > best.sum { best = Best { sum: running, from: start, to: i }; }
+    }
+    best
+}
+
+fn max_subarray_circular(a: &[i64]) -> i64 {
+    let (mut total, mut cur_max, mut best_max, mut cur_min, mut best_min) = (0, 0, a[0], 0, a[0]);
+    for &x in a {
+        cur_max = x.max(cur_max + x); best_max = best_max.max(cur_max);
+        cur_min = x.min(cur_min + x); best_min = best_min.min(cur_min);
+        total += x;
+    }
+    if best_max > 0 { best_max.max(total - best_min) } else { best_max }   // all negative: wrapping would mean taking nothing
+}
+```
+:::
 
 Start `best` at `a[0]`, not `0`, unless an empty subarray is allowed; otherwise an all-negative array wrongly returns 0. State the rule out loud: "must the subarray be non-empty?" is a standard clarifying question. For the circular case the best wrap-around subarray is the whole array minus the minimum subarray in the middle, and the `bestMax > 0` guard handles the case where removing the minimum would remove everything.
 
@@ -3296,6 +4021,7 @@ minutes: 28
 
 ### The classic search
 
+:::nodejs
 ```ts
 function binarySearch(a: number[], target: number): number {
   let l = 0;
@@ -3309,6 +4035,60 @@ function binarySearch(a: number[], target: number): number {
   return -1;
 }
 ```
+:::
+
+:::java
+```java
+final class Basic {
+    static int binarySearch(int[] a, int target) {
+        int l = 0, r = a.length - 1;
+        while (l <= r) {                              // closed range [l, r]: stop when it is empty
+            int mid = l + (r - l) / 2;                // never (l + r) / 2: that overflows for big arrays
+            if (a[mid] == target) return mid;
+            if (a[mid] < target) l = mid + 1;         // always skip mid, or the loop can stall
+            else r = mid - 1;
+        }
+        return -1;
+    }
+}
+```
+:::
+
+:::go
+```go
+func binarySearch(a []int, target int) int {
+	l, r := 0, len(a)-1
+	for l <= r { // closed range [l, r]: stop when it is empty
+		mid := l + (r-l)/2 // never (l + r) / 2: that overflows for big arrays
+		if a[mid] == target {
+			return mid
+		}
+		if a[mid] < target {
+			l = mid + 1 // always skip mid, or the loop can stall
+		} else {
+			r = mid - 1
+		}
+	}
+	return -1
+}
+```
+:::
+
+:::rust
+```rust
+fn binary_search(a: &[i32], target: i32) -> Option<usize> {
+    let (mut l, mut r) = (0isize, a.len() as isize - 1);
+    while l <= r {                                  // closed range [l, r]: stop when it is empty
+        let mid = l + (r - l) / 2;                  // never (l + r) / 2: that overflows for big arrays
+        let v = a[mid as usize];
+        if v == target { return Some(mid as usize); }
+        if v < target { l = mid + 1; }              // always skip mid, or the loop can stall
+        else { r = mid - 1; }
+    }
+    None
+}
+```
+:::
 
 `l + floor((r - l) / 2)` avoids integer overflow in 32-bit languages. In JavaScript numbers do not overflow there, but `(l + r) >> 1` silently breaks above 2^30; the form above is safe everywhere.
 
@@ -3316,6 +4096,7 @@ function binarySearch(a: number[], target: number): number {
 
 One template, one predicate. "First index where `ok(i)` is true" in `[lo, hi)`, returning `hi` when none is.
 
+:::nodejs
 ```ts
 function firstTrue(lo: number, hi: number, ok: (i: number) => boolean): number {
   while (lo < hi) {
@@ -3334,6 +4115,83 @@ const lastIndexOf = (a: number[], x: number) => {
   return i >= 0 && a[i] === x ? i : -1;
 };
 ```
+:::
+
+:::java
+```java
+import java.util.function.LongPredicate;
+
+final class Bounds {
+    static long firstTrue(long lo, long hi, LongPredicate ok) {
+        while (lo < hi) {
+            long mid = lo + (hi - lo) / 2;
+            if (ok.test(mid)) hi = mid;               // mid could be the answer, keep it
+            else lo = mid + 1;                        // mid is too small, drop it
+        }
+        return lo;
+    }
+
+    static int lowerBound(int[] a, int x) { return (int) firstTrue(0, a.length, i -> a[(int) i] >= x); }   // first index with a[i] >= x
+    static int upperBound(int[] a, int x) { return (int) firstTrue(0, a.length, i -> a[(int) i] > x); }    // first index with a[i] > x
+    static int countOf(int[] a, int x) { return upperBound(a, x) - lowerBound(a, x); }
+
+    static int lastIndexOf(int[] a, int x) {
+        int i = upperBound(a, x) - 1;
+        return i >= 0 && a[i] == x ? i : -1;
+    }
+}
+```
+:::
+
+:::go
+```go
+func firstTrue(lo, hi int, ok func(int) bool) int {
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if ok(mid) {
+			hi = mid // mid could be the answer, keep it
+		} else {
+			lo = mid + 1 // mid is too small, drop it
+		}
+	}
+	return lo
+}
+
+func lowerBound(a []int, x int) int { return firstTrue(0, len(a), func(i int) bool { return a[i] >= x }) } // first index with a[i] >= x
+func upperBound(a []int, x int) int { return firstTrue(0, len(a), func(i int) bool { return a[i] > x }) }  // first index with a[i] > x
+func countOf(a []int, x int) int    { return upperBound(a, x) - lowerBound(a, x) }
+
+func lastIndexOf(a []int, x int) int {
+	i := upperBound(a, x) - 1
+	if i >= 0 && a[i] == x {
+		return i
+	}
+	return -1
+}
+```
+:::
+
+:::rust
+```rust
+fn first_true(mut lo: i64, mut hi: i64, ok: impl Fn(i64) -> bool) -> i64 {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) { hi = mid; }                    // mid could be the answer, keep it
+        else { lo = mid + 1; }                      // mid is too small, drop it
+    }
+    lo
+}
+
+fn lower_bound(a: &[i32], x: i32) -> usize { first_true(0, a.len() as i64, |i| a[i as usize] >= x) as usize }   // first index with a[i] >= x
+fn upper_bound(a: &[i32], x: i32) -> usize { first_true(0, a.len() as i64, |i| a[i as usize] > x) as usize }    // first index with a[i] > x
+fn count_of(a: &[i32], x: i32) -> usize { upper_bound(a, x) - lower_bound(a, x) }
+
+fn last_index_of(a: &[i32], x: i32) -> Option<usize> {
+    let i = upper_bound(a, x).checked_sub(1)?;
+    (a[i] == x).then_some(i)
+}
+```
+:::
 
 `lowerBound` is the insertion point that keeps the array sorted, and `a[lowerBound(a, x)] === x` (with a bounds check) tells you whether `x` exists. Mixing `>=` with `>` between the two bounds is the most common error, which is why they are written as two one-line predicates.
 
@@ -3341,6 +4199,7 @@ const lastIndexOf = (a: number[], x: number) => {
 
 If you can answer "is `x` big enough?" and the answer never flips back from yes to no as `x` grows, binary search the value of `x` itself.
 
+:::nodejs
 ```ts
 // Smallest capacity that ships all packages (in order) within `days`.
 function shipWithinDays(weights: number[], days: number): number {
@@ -3376,15 +4235,182 @@ function splitArray(nums: number[], m: number): number {
   return firstTrue(Math.max(...nums), nums.reduce((a, b) => a + b, 0) + 1, (lim) => parts(lim) <= m);
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class OnAnswer {
+    // Smallest capacity that ships all packages (in order) within `days`.
+    static long shipWithinDays(int[] weights, int days) {
+        long lo = Arrays.stream(weights).max().getAsInt();                 // below the heaviest package nothing fits
+        long hi = Arrays.stream(weights).asLongStream().sum();             // one day with everything always works
+        return Bounds.firstTrue(lo, hi + 1, cap -> {
+            int used = 1; long load = 0;
+            for (int w : weights) {
+                if (load + w > cap) { used++; load = 0; }
+                load += w;
+            }
+            return used <= days;
+        });
+    }
+
+    // Smallest eating speed (bananas per hour) that finishes all piles within h hours.
+    static long minEatingSpeed(int[] piles, long h) {
+        return Bounds.firstTrue(1, Arrays.stream(piles).max().getAsInt() + 1, speed -> {
+            long hours = 0;
+            for (int p : piles) hours += (p + speed - 1) / speed;          // ceil(p / speed)
+            return hours <= h;
+        });
+    }
+
+    // Split into m non-empty contiguous parts, minimize the largest part sum.
+    static long splitArray(int[] nums, int m) {
+        return Bounds.firstTrue(Arrays.stream(nums).max().getAsInt(), Arrays.stream(nums).asLongStream().sum() + 1, lim -> {
+            int count = 1; long cur = 0;
+            for (int x : nums) {
+                if (cur + x > lim) { count++; cur = 0; }
+                cur += x;
+            }
+            return count <= m;
+        });
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func sum(a []int) (t int) {
+	for _, x := range a {
+		t += x
+	}
+	return
+}
+
+// shipWithinDays returns the smallest capacity that ships all packages (in order) within `days`.
+func shipWithinDays(weights []int, days int) int {
+	canShip := func(capacity int) bool {
+		used, load := 1, 0
+		for _, w := range weights {
+			if load+w > capacity {
+				used++
+				load = 0
+			}
+			load += w
+		}
+		return used <= days
+	}
+	lo := slices.Max(weights) // below the heaviest package nothing fits
+	hi := sum(weights)        // one day with everything always works
+	return firstTrue(lo, hi+1, canShip)
+}
+
+// minEatingSpeed returns the smallest eating speed (bananas per hour) that finishes all piles within h hours.
+func minEatingSpeed(piles []int, h int) int {
+	return firstTrue(1, slices.Max(piles)+1, func(speed int) bool {
+		hours := 0
+		for _, p := range piles {
+			hours += (p + speed - 1) / speed // ceil(p / speed)
+		}
+		return hours <= h
+	})
+}
+
+// splitArray splits into m non-empty contiguous parts and minimizes the largest part sum.
+func splitArray(nums []int, m int) int {
+	return firstTrue(slices.Max(nums), sum(nums)+1, func(limit int) bool {
+		count, cur := 1, 0
+		for _, x := range nums {
+			if cur+x > limit {
+				count++
+				cur = 0
+			}
+			cur += x
+		}
+		return count <= m
+	})
+}
+```
+:::
+
+:::rust
+```rust
+// Smallest capacity that ships all packages (in order) within `days`.
+fn ship_within_days(weights: &[i64], days: i64) -> i64 {
+    let can_ship = |cap: i64| {
+        let (mut used, mut load) = (1, 0);
+        for &w in weights {
+            if load + w > cap { used += 1; load = 0; }
+            load += w;
+        }
+        used <= days
+    };
+    let lo = *weights.iter().max().unwrap();        // below the heaviest package nothing fits
+    let hi: i64 = weights.iter().sum();             // one day with everything always works
+    first_true(lo, hi + 1, can_ship)
+}
+
+// Smallest eating speed (bananas per hour) that finishes all piles within h hours.
+fn min_eating_speed(piles: &[i64], h: i64) -> i64 {
+    let hours = |speed: i64| piles.iter().map(|p| (p + speed - 1) / speed).sum::<i64>();   // ceil(p / speed)
+    first_true(1, piles.iter().max().unwrap() + 1, |s| hours(s) <= h)
+}
+
+// Split into m non-empty contiguous parts, minimize the largest part sum.
+fn split_array(nums: &[i64], m: i64) -> i64 {
+    let parts = |limit: i64| {
+        let (mut count, mut cur) = (1, 0);
+        for &x in nums {
+            if cur + x > limit { count += 1; cur = 0; }
+            cur += x;
+        }
+        count
+    };
+    first_true(*nums.iter().max().unwrap(), nums.iter().sum::<i64>() + 1, |lim| parts(lim) <= m)
+}
+```
+:::
 
 The shape is always: choose the range of possible answers (`lo` is the smallest conceivable value, `hi` one that certainly works), write `ok(x)` as a greedy pass, and call `firstTrue`. The cost is O(n * log(hi - lo)). For "maximum feasible" (largest `x` that still works, such as the integer square root), search for the first value that fails and subtract one:
 
+:::nodejs
 ```ts
 const intSqrt = (n: number) => firstTrue(0, Math.min(n, 94906265) + 1, (x) => x * x > n) - 1;
 ```
+:::
+
+:::java
+```java
+final class Sqrt {
+    // 3_037_000_499 is the largest x whose square still fits in a signed 64-bit long
+    static long intSqrt(long n) { return Bounds.firstTrue(0, Math.min(n, 3_037_000_499L) + 1, x -> x * x > n) - 1; }
+}
+```
+:::
+
+:::go
+```go
+// 3_037_000_499 is the largest x whose square still fits in a signed 64-bit int
+func intSqrt(n int) int {
+	return firstTrue(0, min(n, 3_037_000_499)+1, func(x int) bool { return x*x > n }) - 1
+}
+```
+:::
+
+:::rust
+```rust
+// 3_037_000_499 is the largest x whose square still fits in a signed 64-bit integer
+fn int_sqrt(n: i64) -> i64 { first_true(0, n.min(3_037_000_499) + 1, |x| x * x > n) - 1 }
+```
+:::
 
 ### Rotated sorted array
 
+:::nodejs
 ```ts
 function searchRotated(a: number[], target: number): number {
   let l = 0, r = a.length - 1;
@@ -3400,6 +4426,74 @@ function searchRotated(a: number[], target: number): number {
   return -1;
 }
 ```
+:::
+
+:::java
+```java
+final class Rotated {
+    static int searchRotated(int[] a, int target) {
+        int l = 0, r = a.length - 1;
+        while (l <= r) {
+            int mid = l + (r - l) / 2;
+            if (a[mid] == target) return mid;
+            if (a[l] <= a[mid]) {                     // the left half is sorted
+                if (a[l] <= target && target < a[mid]) r = mid - 1; else l = mid + 1;
+            } else {                                  // the right half is sorted
+                if (a[mid] < target && target <= a[r]) l = mid + 1; else r = mid - 1;
+            }
+        }
+        return -1;
+    }
+}
+```
+:::
+
+:::go
+```go
+func searchRotated(a []int, target int) int {
+	l, r := 0, len(a)-1
+	for l <= r {
+		mid := l + (r-l)/2
+		if a[mid] == target {
+			return mid
+		}
+		if a[l] <= a[mid] { // the left half is sorted
+			if a[l] <= target && target < a[mid] {
+				r = mid - 1
+			} else {
+				l = mid + 1
+			}
+		} else { // the right half is sorted
+			if a[mid] < target && target <= a[r] {
+				l = mid + 1
+			} else {
+				r = mid - 1
+			}
+		}
+	}
+	return -1
+}
+```
+:::
+
+:::rust
+```rust
+fn search_rotated(a: &[i32], target: i32) -> Option<usize> {
+    let (mut l, mut r) = (0isize, a.len() as isize - 1);
+    while l <= r {
+        let mid = l + (r - l) / 2;
+        let (lv, mv, rv) = (a[l as usize], a[mid as usize], a[r as usize]);
+        if mv == target { return Some(mid as usize); }
+        if lv <= mv {                                // the left half is sorted
+            if lv <= target && target < mv { r = mid - 1; } else { l = mid + 1; }
+        } else {                                     // the right half is sorted
+            if mv < target && target <= rv { l = mid + 1; } else { r = mid - 1; }
+        }
+    }
+    None
+}
+```
+:::
 
 At every step one half is sorted, so you can test whether the target lies in the sorted half and discard the other. With duplicates, `a[l] === a[mid] === a[r]` makes the sorted half unknowable and the worst case degrades to O(n).
 
@@ -3444,6 +4538,7 @@ minutes: 22
 
 ### Dutch national flag
 
+:::nodejs
 ```ts
 function sortColors(a: number[]): void {
   let low = 0;
@@ -3469,6 +4564,104 @@ function threeWayPartition(a: number[], pivot: number): [number, number] {
   return [lt, gt];                    // a[0..lt-1] < pivot, a[lt..gt] == pivot, a[gt+1..] > pivot
 }
 ```
+:::
+
+:::java
+```java
+final class Dutch {
+    static void sortColors(int[] a) {
+        int low = 0, mid = 0, high = a.length - 1;
+        while (mid <= high) {
+            if (a[mid] == 0) { swap(a, low, mid); low++; mid++; }
+            else if (a[mid] == 1) mid++;
+            else { swap(a, mid, high); high--; }          // do not advance mid: the swapped-in value is unseen
+        }
+    }
+
+    // The general form: partition around any pivot value into < pivot, == pivot, > pivot.
+    static int[] threeWayPartition(int[] a, int pivot) {
+        int lt = 0, i = 0, gt = a.length - 1;
+        while (i <= gt) {
+            if (a[i] < pivot) { swap(a, lt, i); lt++; i++; }
+            else if (a[i] > pivot) { swap(a, i, gt); gt--; }
+            else i++;
+        }
+        return new int[]{lt, gt};                         // a[0..lt-1] < pivot, a[lt..gt] == pivot, a[gt+1..] > pivot
+    }
+
+    static void swap(int[] a, int i, int j) { int t = a[i]; a[i] = a[j]; a[j] = t; }
+}
+```
+:::
+
+:::go
+```go
+func sortColors(a []int) {
+	low, mid, high := 0, 0, len(a)-1
+	for mid <= high {
+		switch a[mid] {
+		case 0:
+			a[low], a[mid] = a[mid], a[low]
+			low++
+			mid++
+		case 1:
+			mid++
+		default:
+			a[mid], a[high] = a[high], a[mid] // do not advance mid: the swapped-in value is unseen
+			high--
+		}
+	}
+}
+
+// threeWayPartition partitions around any pivot value into < pivot, == pivot, > pivot.
+func threeWayPartition(a []int, pivot int) (lt, gt int) {
+	i := 0
+	gt = len(a) - 1
+	for i <= gt {
+		switch {
+		case a[i] < pivot:
+			a[lt], a[i] = a[i], a[lt]
+			lt++
+			i++
+		case a[i] > pivot:
+			a[i], a[gt] = a[gt], a[i]
+			gt--
+		default:
+			i++
+		}
+	}
+	return lt, gt // a[:lt] < pivot, a[lt:gt+1] == pivot, a[gt+1:] > pivot
+}
+```
+:::
+
+:::rust
+```rust
+fn sort_colors(a: &mut [i32]) {
+    if a.is_empty() { return; }
+    let (mut low, mut mid, mut high) = (0usize, 0usize, a.len() as isize - 1);
+    while (mid as isize) <= high {
+        match a[mid] {
+            0 => { a.swap(low, mid); low += 1; mid += 1; }
+            1 => mid += 1,
+            _ => { a.swap(mid, high as usize); high -= 1; }          // do not advance mid: the swapped-in value is unseen
+        }
+    }
+}
+
+// The general form: partition around any pivot value into < pivot, == pivot, > pivot.
+// Returns (lt, gt): a[..lt] < pivot, a[lt..=gt] == pivot, a[gt+1..] > pivot (gt can be lt - 1, so it is signed).
+fn three_way_partition(a: &mut [i32], pivot: i32) -> (usize, isize) {
+    let (mut lt, mut i, mut gt) = (0usize, 0usize, a.len() as isize - 1);
+    while (i as isize) <= gt {
+        if a[i] < pivot { a.swap(lt, i); lt += 1; i += 1; }
+        else if a[i] > pivot { a.swap(i, gt as usize); gt -= 1; }
+        else { i += 1; }
+    }
+    (lt, gt)
+}
+```
+:::
 
 The invariant: everything left of `low` is 0, between `low` and `mid` is 1, right of `high` is 2, and `mid..high` is unknown. Swapping with `low` is safe to advance past because the element that comes back from `low` is always a 1 (or the same element). The mirrored swap with `high` brings back an unknown value, so `mid` must stay. This is also why quicksort with many duplicates should partition three ways: all keys equal to the pivot are done in one pass instead of degrading to O(n squared).
 
@@ -3476,6 +4669,7 @@ The invariant: everything left of `low` is 0, between `low` and `mid` is 1, righ
 
 The idea: if the array holds the numbers `1..n`, value `v` has exactly one correct slot, index `v - 1`. Swap the current element into its slot until the slot you are standing on is right or the element cannot be placed.
 
+:::nodejs
 ```ts
 function cyclicSort(a: number[]): void {
   let i = 0;
@@ -3505,6 +4699,117 @@ function firstMissingPositive(nums: number[]): number {
   return a.length + 1;                              // 1..n all present
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+record Report(List<Integer> duplicates, List<Integer> missing) {}
+
+final class Cyclic {
+    static void cyclicSort(int[] a) {
+        int i = 0;
+        while (i < a.length) {
+            int home = a[i] - 1;
+            if (a[i] >= 1 && a[i] <= a.length && a[home] != a[i]) {
+                Dutch.swap(a, i, home);                   // do not advance: the new a[i] may also be misplaced
+            } else i++;                                   // in place, a duplicate, or out of range
+        }
+    }
+
+    static Report findDuplicatesAndMissing(int[] nums) {
+        int[] a = nums.clone();                           // work on a copy if the caller's array must survive
+        cyclicSort(a);
+        List<Integer> duplicates = new ArrayList<>(), missing = new ArrayList<>();
+        for (int i = 0; i < a.length; i++) {
+            if (a[i] != i + 1) { duplicates.add(a[i]); missing.add(i + 1); }
+        }
+        return new Report(duplicates, missing);
+    }
+
+    static int firstMissingPositive(int[] nums) {
+        int[] a = nums.clone();
+        cyclicSort(a);                                    // values outside 1..n are left where they are
+        for (int i = 0; i < a.length; i++) if (a[i] != i + 1) return i + 1;
+        return a.length + 1;                              // 1..n all present
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func cyclicSort(a []int) {
+	i := 0
+	for i < len(a) {
+		home := a[i] - 1
+		if a[i] >= 1 && a[i] <= len(a) && a[home] != a[i] {
+			a[i], a[home] = a[home], a[i] // do not advance: the new a[i] may also be misplaced
+		} else {
+			i++ // in place, a duplicate, or out of range
+		}
+	}
+}
+
+func findDuplicatesAndMissing(nums []int) (duplicates, missing []int) {
+	a := slices.Clone(nums) // work on a copy if the caller's slice must survive
+	cyclicSort(a)
+	for i, v := range a {
+		if v != i+1 {
+			duplicates = append(duplicates, v)
+			missing = append(missing, i+1)
+		}
+	}
+	return
+}
+
+func firstMissingPositive(nums []int) int {
+	a := slices.Clone(nums)
+	cyclicSort(a) // values outside 1..n are left where they are
+	for i, v := range a {
+		if v != i+1 {
+			return i + 1
+		}
+	}
+	return len(a) + 1 // 1..n all present
+}
+```
+:::
+
+:::rust
+```rust
+fn cyclic_sort(a: &mut [i32]) {
+    let mut i = 0;
+    while i < a.len() {
+        let v = a[i];
+        if v >= 1 && v as usize <= a.len() && a[v as usize - 1] != v {
+            a.swap(i, v as usize - 1);                 // do not advance: the new a[i] may also be misplaced
+        } else { i += 1; }                             // in place, a duplicate, or out of range
+    }
+}
+
+fn find_duplicates_and_missing(nums: &[i32]) -> (Vec<i32>, Vec<i32>) {
+    let mut a = nums.to_vec();                         // work on a copy if the caller's slice must survive
+    cyclic_sort(&mut a);
+    let (mut duplicates, mut missing) = (vec![], vec![]);
+    for (i, &v) in a.iter().enumerate() {
+        if v != i as i32 + 1 { duplicates.push(v); missing.push(i as i32 + 1); }
+    }
+    (duplicates, missing)
+}
+
+fn first_missing_positive(nums: &[i32]) -> i32 {
+    let mut a = nums.to_vec();
+    cyclic_sort(&mut a);                               // values outside 1..n are left where they are
+    for (i, &v) in a.iter().enumerate() { if v != i as i32 + 1 { return i as i32 + 1; } }
+    a.len() as i32 + 1                                 // 1..n all present
+}
+```
+:::
 
 The `a[home] !== a[i]` check is what prevents an infinite loop on duplicates: if the home slot already holds the same value, swapping changes nothing. Each swap puts one value in its final position and there are at most n final positions, so the while loop does at most n swaps plus n steps: O(n) even though a `while` sits inside the `for`-like scan.
 
