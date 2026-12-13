@@ -850,11 +850,176 @@ For a standard N-in-a-row game keep counters per player for each row, column and
 
 ### Bot strategy
 
+:::nodejs
 ```ts
 interface MoveStrategy { choose(board: Board, me: Symbol): Move }
 class RandomStrategy implements MoveStrategy { /* pick a random empty cell */ }
 class MinimaxStrategy implements MoveStrategy { /* depth-limited search with alpha-beta */ }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.Random;
+
+record Move(int cell) {}
+
+interface MoveStrategy { Move choose(Board board, char me); }
+
+final class RandomStrategy implements MoveStrategy {              // pick a random empty cell
+    private final Random rng;
+    RandomStrategy(Random rng) { this.rng = rng; }
+
+    public Move choose(Board board, char me) {
+        List<Integer> empty = board.empties();
+        return new Move(empty.get(rng.nextInt(empty.size())));
+    }
+}
+
+final class MinimaxStrategy implements MoveStrategy {             // search with alpha-beta pruning
+    public Move choose(Board board, char me) {
+        int best = Integer.MIN_VALUE, bestCell = -1;
+        for (int cell : board.empties()) {
+            int score = search(board.with(cell, me), other(me), me, Integer.MIN_VALUE, Integer.MAX_VALUE, 1);
+            if (score > best) { best = score; bestCell = cell; }
+        }
+        return new Move(bestCell);
+    }
+
+    private int search(Board b, char turn, char me, int alpha, int beta, int depth) {
+        char w = b.winner();
+        if (w == me) return 10 - depth;                            // faster wins score higher
+        if (w != 0) return depth - 10;                             // slower losses score higher
+        if (b.full()) return 0;
+        boolean maximizing = turn == me;
+        int value = maximizing ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        for (int cell : b.empties()) {
+            int s = search(b.with(cell, turn), other(turn), me, alpha, beta, depth + 1);
+            if (maximizing) { value = Math.max(value, s); alpha = Math.max(alpha, value); }
+            else { value = Math.min(value, s); beta = Math.min(beta, value); }
+            if (alpha >= beta) break;                              // the opponent will never allow this branch
+        }
+        return value;
+    }
+
+    private static char other(char s) { return s == 'X' ? 'O' : 'X'; }
+}
+```
+:::
+
+:::go
+```go
+import "math/rand/v2"
+
+type Move struct{ Cell int }
+
+type MoveStrategy interface{ Choose(b Board, me byte) Move }
+
+type RandomStrategy struct{ Rng *rand.Rand } // pick a random empty cell
+
+func (s RandomStrategy) Choose(b Board, me byte) Move {
+	empty := b.Empties()
+	return Move{empty[s.Rng.IntN(len(empty))]}
+}
+
+type MinimaxStrategy struct{} // search with alpha-beta pruning
+
+func (MinimaxStrategy) Choose(b Board, me byte) Move {
+	best, bestCell := -1000, -1
+	for _, cell := range b.Empties() {
+		if score := search(b.With(cell, me), other(me), me, -1000, 1000, 1); score > best {
+			best, bestCell = score, cell
+		}
+	}
+	return Move{bestCell}
+}
+
+func search(b Board, turn, me byte, alpha, beta, depth int) int {
+	if w := b.Winner(); w == me {
+		return 10 - depth // faster wins score higher
+	} else if w != 0 {
+		return depth - 10 // slower losses score higher
+	}
+	if b.Full() {
+		return 0
+	}
+	maximizing := turn == me
+	value := 1000
+	if maximizing {
+		value = -1000
+	}
+	for _, cell := range b.Empties() {
+		s := search(b.With(cell, turn), other(turn), me, alpha, beta, depth+1)
+		if maximizing {
+			value = max(value, s)
+			alpha = max(alpha, value)
+		} else {
+			value = min(value, s)
+			beta = min(beta, value)
+		}
+		if alpha >= beta {
+			break // the opponent will never allow this branch
+		}
+	}
+	return value
+}
+
+func other(s byte) byte {
+	if s == 'X' {
+		return 'O'
+	}
+	return 'X'
+}
+```
+:::
+
+:::rust
+```rust
+trait MoveStrategy { fn choose(&mut self, board: &Board, me: char) -> usize; }
+
+struct RandomStrategy { rng: Box<dyn FnMut(usize) -> usize> }       // pick a random empty cell
+
+impl MoveStrategy for RandomStrategy {
+    fn choose(&mut self, board: &Board, _me: char) -> usize {
+        let empty = board.empties();
+        empty[(self.rng)(empty.len())]
+    }
+}
+
+struct MinimaxStrategy;                                              // search with alpha-beta pruning
+
+impl MoveStrategy for MinimaxStrategy {
+    fn choose(&mut self, board: &Board, me: char) -> usize {
+        let (mut best, mut best_cell) = (i32::MIN, usize::MAX);
+        for cell in board.empties() {
+            let score = search(&board.with(cell, me), other(me), me, i32::MIN, i32::MAX, 1);
+            if score > best { best = score; best_cell = cell; }
+        }
+        best_cell
+    }
+}
+
+fn search(b: &Board, turn: char, me: char, mut alpha: i32, mut beta: i32, depth: i32) -> i32 {
+    match b.winner() {
+        Some(w) if w == me => return 10 - depth,                    // faster wins score higher
+        Some(_) => return depth - 10,                               // slower losses score higher
+        None if b.full() => return 0,
+        None => {}
+    }
+    let maximizing = turn == me;
+    let mut value = if maximizing { i32::MIN } else { i32::MAX };
+    for cell in b.empties() {
+        let s = search(&b.with(cell, turn), other(turn), me, alpha, beta, depth + 1);
+        if maximizing { value = value.max(s); alpha = alpha.max(value); } else { value = value.min(s); beta = beta.min(value); }
+        if alpha >= beta { break; }                                  // the opponent will never allow this branch
+    }
+    value
+}
+
+fn other(s: char) -> char { if s == 'X' { 'O' } else { 'X' } }
+```
+:::
 
 ### Traps
 
@@ -890,9 +1055,78 @@ minutes: 45
 
 ### Per-game rules
 
+:::nodejs
 ```ts
 interface HandEvaluator<R> { evaluate(hand: Hand): R; compare(a: R, b: R): number }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+interface HandEvaluator<R> {
+    R evaluate(Hand hand);
+    int compare(R a, R b);
+}
+
+final class Table {
+    // the table never knows which game it is running: only that hands can be ranked
+    static <R> Hand winner(List<Hand> hands, HandEvaluator<R> ev) {
+        Hand best = hands.get(0);
+        R bestRank = ev.evaluate(best);
+        for (Hand h : hands.subList(1, hands.size())) {
+            R rank = ev.evaluate(h);
+            if (ev.compare(rank, bestRank) > 0) { best = h; bestRank = rank; }
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+type HandEvaluator[R any] interface {
+	Evaluate(h Hand) R
+	Compare(a, b R) int
+}
+
+// the table never knows which game it is running: only that hands can be ranked
+func Winner[R any](hands []Hand, ev HandEvaluator[R]) Hand {
+	best, bestRank := hands[0], ev.Evaluate(hands[0])
+	for _, h := range hands[1:] {
+		if rank := ev.Evaluate(h); ev.Compare(rank, bestRank) > 0 {
+			best, bestRank = h, rank
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+use std::cmp::Ordering;
+
+trait HandEvaluator {
+    type Rank;
+    fn evaluate(&self, hand: &Hand) -> Self::Rank;
+    fn compare(&self, a: &Self::Rank, b: &Self::Rank) -> Ordering;
+}
+
+// the table never knows which game it is running: only that hands can be ranked
+fn winner<'a, E: HandEvaluator>(hands: &'a [Hand], ev: &E) -> &'a Hand {
+    let mut best = &hands[0];
+    let mut best_rank = ev.evaluate(best);
+    for h in &hands[1..] {
+        let rank = ev.evaluate(h);
+        if ev.compare(&rank, &best_rank) == Ordering::Greater { best = h; best_rank = rank; }
+    }
+    best
+}
+```
+:::
 
 - **Blackjack:** best total at most 21, counting an ace as 11 if that does not bust. Dealer strategy (hit until 17) is another Strategy.
 - **Poker:** classify into categories (pair, straight, flush...), then compare ranks and kickers. Model each category check as a small rule in an ordered list.
@@ -939,6 +1173,7 @@ minutes: 50
 - Ordering by client timestamps is unreliable; assign `seq` on the server inside the conversation's critical section.
 - One lock or queue per conversation keeps unrelated chats parallel.
 
+:::nodejs
 ```ts
 send(convId: string, sender: UserId, content: Content): Message {
   const conv = this.conversations.get(convId);
@@ -950,6 +1185,82 @@ send(convId: string, sender: UserId, content: Content): Message {
   });
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+
+final class ChatService {
+    private final Map<String, Conversation> conversations;
+    private final MessageFactory factory;
+    private final Bus bus;
+
+    ChatService(Map<String, Conversation> conversations, MessageFactory factory, Bus bus) { this.conversations = conversations; this.factory = factory; this.bus = bus; }
+
+    Message send(String convId, String sender, String content) {
+        Conversation conv = conversations.get(convId);
+        return conv.withLock(() -> {
+            Message msg = factory.create(content, sender, conv.nextSeq());
+            conv.append(msg);
+            conv.participants().forEach(p -> bus.publish(p, msg));      // Observer, outside heavy work
+            return msg;
+        });
+    }
+}
+```
+:::
+
+:::go
+```go
+type ChatService struct {
+	conversations map[string]*Conversation
+	factory       MessageFactory
+	bus           Bus
+}
+
+func NewChatService(c map[string]*Conversation, f MessageFactory, b Bus) *ChatService {
+	return &ChatService{c, f, b}
+}
+
+func (s *ChatService) Send(convID, sender, content string) Message {
+	conv := s.conversations[convID]
+	var msg Message
+	conv.WithLock(func() {
+		msg = s.factory.Create(content, sender, conv.NextSeq())
+		conv.Append(msg)
+		for _, p := range conv.Participants { // Observer, outside heavy work
+			s.bus.Publish(p, msg)
+		}
+	})
+	return msg
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+struct ChatService {
+    conversations: HashMap<String, Conversation>,
+    factory: Box<dyn MessageFactory + Send + Sync>,
+    bus: Box<dyn Bus + Send + Sync>,
+}
+
+impl ChatService {
+    fn send(&self, conv_id: &str, sender: &str, content: &str) -> Message {
+        let conv = &self.conversations[conv_id];
+        conv.with_lock(|state| {
+            let msg = self.factory.create(content, sender, state.next_seq());
+            state.append(msg.clone());
+            for p in &conv.participants { self.bus.publish(p, &msg); }     // Observer, outside heavy work
+            msg
+        })
+    }
+}
+```
+:::
 
 ### Patterns
 
@@ -986,6 +1297,7 @@ minutes: 40
 
 ### Core types
 
+:::nodejs
 ```ts
 interface Channel { send(to: Recipient, msg: RenderedMessage): Promise<SendResult> }
 
@@ -1002,6 +1314,81 @@ class RetryingChannel implements Channel {                // Decorator
   }
 }
 ```
+:::
+
+:::java
+```java
+interface Channel { SendResult send(Recipient to, RenderedMessage msg); }
+
+final class RetryingChannel implements Channel {                       // Decorator
+    private final Channel inner;
+    private final int attempts;
+    private final Sleeper sleeper;
+
+    RetryingChannel(Channel inner, int attempts, Sleeper sleeper) { this.inner = inner; this.attempts = attempts; this.sleeper = sleeper; }
+
+    public SendResult send(Recipient to, RenderedMessage msg) {
+        SendResult last = null;
+        for (int i = 0; i < attempts; i++) {
+            last = inner.send(to, msg);
+            if (last.ok()) return last;
+            sleeper.sleep((1L << i) * 100);                            // exponential backoff: 100, 200, 400 ms
+        }
+        return last;
+    }
+}
+```
+:::
+
+:::go
+```go
+type Channel interface {
+	Send(to Recipient, msg RenderedMessage) SendResult
+}
+
+type RetryingChannel struct { // Decorator
+	inner    Channel
+	attempts int
+	sleep    func(ms int64)
+}
+
+func (c RetryingChannel) Send(to Recipient, msg RenderedMessage) SendResult {
+	var last SendResult
+	for i := 0; i < c.attempts; i++ {
+		last = c.inner.Send(to, msg)
+		if last.OK {
+			return last
+		}
+		c.sleep(int64(1<<i) * 100) // exponential backoff: 100, 200, 400 ms
+	}
+	return last
+}
+```
+:::
+
+:::rust
+```rust
+trait Channel { fn send(&mut self, to: &Recipient, msg: &RenderedMessage) -> SendResult; }
+
+struct RetryingChannel<C: Channel> {                                  // Decorator
+    inner: C,
+    attempts: u32,
+    sleep: Box<dyn FnMut(u64)>,
+}
+
+impl<C: Channel> Channel for RetryingChannel<C> {
+    fn send(&mut self, to: &Recipient, msg: &RenderedMessage) -> SendResult {
+        let mut last = SendResult { ok: false, detail: String::new() };
+        for i in 0..self.attempts {
+            last = self.inner.send(to, msg);
+            if last.ok { return last; }
+            (self.sleep)((1u64 << i) * 100);                          // exponential backoff: 100, 200, 400 ms
+        }
+        last
+    }
+}
+```
+:::
 
 ### Service
 
@@ -1044,6 +1431,7 @@ minutes: 45
 
 ### Entities and splitting
 
+:::nodejs
 ```ts
 interface SplitStrategy { split(total: number, participants: Participant[]): Share[] }
 class EqualSplit implements SplitStrategy {
@@ -1054,6 +1442,72 @@ class EqualSplit implements SplitStrategy {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+interface SplitStrategy { List<Share> split(long total, List<Participant> participants); }
+
+final class EqualSplit implements SplitStrategy {
+    public List<Share> split(long total, List<Participant> ps) {
+        long base = total / ps.size();
+        long extra = total - base * ps.size();                       // distribute leftover minor units
+        List<Share> shares = new ArrayList<>();
+        for (Participant p : ps) shares.add(new Share(p.user(), base + (extra-- > 0 ? 1 : 0)));
+        return shares;
+    }
+}
+```
+:::
+
+:::go
+```go
+type SplitStrategy interface {
+	Split(total int64, participants []Participant) []Share
+}
+
+type EqualSplit struct{}
+
+func (EqualSplit) Split(total int64, ps []Participant) []Share {
+	base := total / int64(len(ps))
+	extra := total - base*int64(len(ps)) // distribute leftover minor units
+	shares := make([]Share, len(ps))
+	for i, p := range ps {
+		amount := base
+		if extra > 0 {
+			amount++
+		}
+		extra--
+		shares[i] = Share{p.User, amount}
+	}
+	return shares
+}
+```
+:::
+
+:::rust
+```rust
+trait SplitStrategy { fn split(&self, total: u64, participants: &[Participant]) -> Vec<Share>; }
+
+struct EqualSplit;
+
+impl SplitStrategy for EqualSplit {
+    fn split(&self, total: u64, ps: &[Participant]) -> Vec<Share> {
+        let n = ps.len() as u64;
+        let base = total / n;
+        let mut extra = total - base * n;                             // distribute leftover minor units
+        ps.iter().map(|p| {
+            let amount = base + u64::from(extra > 0);
+            extra = extra.saturating_sub(1);
+            Share { user: p.user.clone(), amount }
+        }).collect()
+    }
+}
+```
+:::
 
 Exact and percent strategies reject input that does not sum to the total (or 100%).
 
@@ -1099,6 +1553,7 @@ Two intervals `[s1, e1)` and `[s2, e2)` overlap iff `s1 < e2 && s2 < e1`. Keep e
 
 ### Booking flow
 
+:::nodejs
 ```ts
 schedule(req: MeetingRequest): Meeting {
   const room = this.roomPicker.pick(this.rooms, req.interval, req.attendeeCount);
@@ -1112,6 +1567,88 @@ schedule(req: MeetingRequest): Meeting {
   });
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+final class Scheduler {
+    private final List<Room> rooms;
+    private final RoomPicker roomPicker;
+    private final Events events;
+
+    Scheduler(List<Room> rooms, RoomPicker roomPicker, Events events) { this.rooms = rooms; this.roomPicker = roomPicker; this.events = events; }
+
+    Meeting schedule(MeetingRequest req) {
+        Room room = roomPicker.pick(rooms, req.interval(), req.attendees().size());
+        return room.calendar().withLock(() -> {
+            if (!room.calendar().isFree(req.interval())) throw new ConflictException();
+            Meeting m = new Meeting(req, room);
+            room.calendar().add(m);
+            req.attendees().forEach(a -> a.calendar().add(m));       // tentative until RSVP
+            events.publish(new InviteSent(m));
+            return m;
+        });
+    }
+}
+```
+:::
+
+:::go
+```go
+type Scheduler struct {
+	rooms      []*Room
+	roomPicker RoomPicker
+	events     Events
+}
+
+func (s *Scheduler) Schedule(req MeetingRequest) (*Meeting, error) {
+	room, err := s.roomPicker.Pick(s.rooms, req.Interval, len(req.Attendees))
+	if err != nil {
+		return nil, err
+	}
+	var m *Meeting
+	err = room.Calendar.WithLock(func() error {
+		if !room.Calendar.IsFree(req.Interval) {
+			return ErrConflict
+		}
+		m = &Meeting{req, room}
+		room.Calendar.Add(m)
+		for _, a := range req.Attendees {
+			a.Calendar.Add(m) // tentative until RSVP
+		}
+		s.events.Publish(InviteSent{m})
+		return nil
+	})
+	return m, err
+}
+```
+:::
+
+:::rust
+```rust
+struct Scheduler {
+    rooms: Vec<Room>,
+    room_picker: Box<dyn RoomPicker + Send + Sync>,
+    events: Box<dyn Events + Send + Sync>,
+}
+
+impl Scheduler {
+    fn schedule(&self, req: &MeetingRequest) -> Result<Meeting, SchedulerError> {
+        let room = self.room_picker.pick(&self.rooms, req.interval, req.attendees.len()).ok_or(SchedulerError::NoRoom)?;
+        room.calendar.with_lock(|| {
+            if !room.calendar.is_free(req.interval) { return Err(SchedulerError::Conflict); }
+            let m = Meeting { interval: req.interval, room: room.id.clone() };
+            room.calendar.add(m.clone());
+            for a in &req.attendees { a.calendar.add(m.clone()); }          // tentative until RSVP
+            self.events.publish(InviteSent { meeting: m.clone() });
+            Ok(m)
+        })
+    }
+}
+```
+:::
 
 ### Patterns
 
@@ -1151,6 +1688,7 @@ minutes: 45
 
 ### States
 
+:::nodejs
 ```ts
 interface AtmState {
   insertCard(atm: Atm, card: Card): void;
@@ -1160,11 +1698,131 @@ interface AtmState {
 }
 // IdleState.withdraw throws "insert card first"; AuthenticatedState.withdraw performs it.
 ```
+:::
+
+:::java
+```java
+interface AtmState {
+    void insertCard(Atm atm, Card card);
+    void enterPin(Atm atm, String pin);
+    void withdraw(Atm atm, int amount);
+    void eject(Atm atm);
+}
+
+final class IdleState implements AtmState {
+    public void insertCard(Atm atm, Card card) { atm.setCard(card); atm.setState(new HasCardState()); }
+    public void enterPin(Atm atm, String pin) { throw new IllegalStateException("insert card first"); }
+    public void withdraw(Atm atm, int amount) { throw new IllegalStateException("insert card first"); }
+    public void eject(Atm atm) {}
+}
+
+final class HasCardState implements AtmState {
+    public void insertCard(Atm atm, Card card) { throw new IllegalStateException("card already inserted"); }
+    public void enterPin(Atm atm, String pin) {
+        if (!atm.bank().verifyPin(atm.card(), pin)) throw new IllegalArgumentException("wrong pin");
+        atm.setState(new AuthenticatedState());
+    }
+    public void withdraw(Atm atm, int amount) { throw new IllegalStateException("enter pin first"); }
+    public void eject(Atm atm) { atm.reset(); }
+}
+
+final class AuthenticatedState implements AtmState {
+    public void insertCard(Atm atm, Card card) { throw new IllegalStateException("card already inserted"); }
+    public void enterPin(Atm atm, String pin) {}
+    public void withdraw(Atm atm, int amount) { atm.dispenseCash(amount); }       // performs it
+    public void eject(Atm atm) { atm.reset(); }
+}
+```
+:::
+
+:::go
+```go
+import "errors"
+
+type AtmState interface {
+	InsertCard(a *Atm, c Card) error
+	EnterPin(a *Atm, pin string) error
+	Withdraw(a *Atm, amount int) error
+	Eject(a *Atm)
+}
+
+type IdleState struct{}
+
+func (IdleState) InsertCard(a *Atm, c Card) error { a.card, a.state = c, HasCardState{}; return nil }
+func (IdleState) EnterPin(*Atm, string) error     { return errors.New("insert card first") }
+func (IdleState) Withdraw(*Atm, int) error        { return errors.New("insert card first") }
+func (IdleState) Eject(*Atm)                      {}
+
+type HasCardState struct{}
+
+func (HasCardState) InsertCard(*Atm, Card) error { return errors.New("card already inserted") }
+func (HasCardState) EnterPin(a *Atm, pin string) error {
+	if !a.bank.VerifyPin(a.card, pin) {
+		return errors.New("wrong pin")
+	}
+	a.state = AuthenticatedState{}
+	return nil
+}
+func (HasCardState) Withdraw(*Atm, int) error { return errors.New("enter pin first") }
+func (HasCardState) Eject(a *Atm)             { a.Reset() }
+
+type AuthenticatedState struct{}
+
+func (AuthenticatedState) InsertCard(*Atm, Card) error { return errors.New("card already inserted") }
+func (AuthenticatedState) EnterPin(*Atm, string) error { return nil }
+func (AuthenticatedState) Withdraw(a *Atm, amount int) error {
+	return a.DispenseCash(amount) // performs it
+}
+func (AuthenticatedState) Eject(a *Atm) { a.Reset() }
+```
+:::
+
+:::rust
+```rust
+use std::rc::Rc;
+
+trait AtmState {
+    fn insert_card(&self, atm: &mut Atm, card: Card) -> Result<(), String>;
+    fn enter_pin(&self, atm: &mut Atm, pin: &str) -> Result<(), String>;
+    fn withdraw(&self, atm: &mut Atm, amount: u32) -> Result<(), String>;
+    fn eject(&self, atm: &mut Atm);
+}
+
+struct IdleState;
+impl AtmState for IdleState {
+    fn insert_card(&self, atm: &mut Atm, card: Card) -> Result<(), String> { atm.card = Some(card); atm.state = Some(Rc::new(HasCardState)); Ok(()) }
+    fn enter_pin(&self, _: &mut Atm, _: &str) -> Result<(), String> { Err("insert card first".into()) }
+    fn withdraw(&self, _: &mut Atm, _: u32) -> Result<(), String> { Err("insert card first".into()) }
+    fn eject(&self, _: &mut Atm) {}
+}
+
+struct HasCardState;
+impl AtmState for HasCardState {
+    fn insert_card(&self, _: &mut Atm, _: Card) -> Result<(), String> { Err("card already inserted".into()) }
+    fn enter_pin(&self, atm: &mut Atm, pin: &str) -> Result<(), String> {
+        if !atm.bank.verify_pin(pin) { return Err("wrong pin".into()); }
+        atm.state = Some(Rc::new(AuthenticatedState));
+        Ok(())
+    }
+    fn withdraw(&self, _: &mut Atm, _: u32) -> Result<(), String> { Err("enter pin first".into()) }
+    fn eject(&self, atm: &mut Atm) { atm.reset(); }
+}
+
+struct AuthenticatedState;
+impl AtmState for AuthenticatedState {
+    fn insert_card(&self, _: &mut Atm, _: Card) -> Result<(), String> { Err("card already inserted".into()) }
+    fn enter_pin(&self, _: &mut Atm, _: &str) -> Result<(), String> { Ok(()) }
+    fn withdraw(&self, atm: &mut Atm, amount: u32) -> Result<(), String> { atm.dispense_cash(amount) }   // performs it
+    fn eject(&self, atm: &mut Atm) { atm.reset(); }
+}
+```
+:::
 
 Transitions happen inside the state objects (`atm.setState(new AuthenticatedState())`).
 
 ### Dispensing chain
 
+:::nodejs
 ```ts
 abstract class NoteHandler {
   constructor(protected next?: NoteHandler, protected value = 0, protected count = 0) {}
@@ -1175,6 +1833,64 @@ abstract class NoteHandler {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+
+class NoteHandler {
+    protected final NoteHandler next;
+    protected final int value;
+    protected int count;
+
+    NoteHandler(NoteHandler next, int value, int count) { this.next = next; this.value = value; this.count = count; }
+
+    void dispense(int amount, Map<Integer, Integer> out) {
+        int n = Math.min(amount / value, count);
+        if (n > 0) { out.put(value, n); count -= n; }
+        if (next != null) next.dispense(amount - n * value, out);
+    }
+}
+```
+:::
+
+:::go
+```go
+type NoteHandler struct {
+	next  *NoteHandler
+	value int
+	count int
+}
+
+func (h *NoteHandler) Dispense(amount int, out map[int]int) {
+	n := min(amount/h.value, h.count)
+	if n > 0 {
+		out[h.value] = n
+		h.count -= n
+	}
+	if h.next != nil {
+		h.next.Dispense(amount-n*h.value, out)
+	}
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+
+struct NoteHandler { next: Option<Box<NoteHandler>>, value: u32, count: u32 }
+
+impl NoteHandler {
+    fn dispense(&mut self, amount: u32, out: &mut BTreeMap<u32, u32>) {
+        let n = (amount / self.value).min(self.count);
+        if n > 0 { out.insert(self.value, n); self.count -= n; }
+        if let Some(next) = self.next.as_mut() { next.dispense(amount - n * self.value, out); }
+    }
+}
+```
+:::
 
 Check the remainder at the end; if it is not zero, roll back the counts and reject. Greedy works for standard denominations, but say that arbitrary denominations may need dynamic programming.
 
@@ -1224,9 +1940,109 @@ minutes: 40
 
 ### Change making
 
+:::nodejs
 ```ts
 makeChange(amount: number, stock: Map<number, number>): Map<number, number> | null
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+final class ChangeMaker {
+    // returns denomination -> count, or null when the exact amount can't be made from the stock
+    static Map<Integer, Integer> makeChange(int amount, Map<Integer, Integer> stock) {
+        List<Integer> denoms = new ArrayList<>(stock.keySet());
+        denoms.sort(java.util.Comparator.reverseOrder());
+        Map<Integer, Integer> out = new TreeMap<>(java.util.Comparator.reverseOrder());
+        return pick(amount, denoms, 0, stock, out) ? out : null;
+    }
+
+    // largest coins first, but backtrack: greedy alone fails for 6 from {5, 2, 2, 2}
+    private static boolean pick(int left, List<Integer> denoms, int i, Map<Integer, Integer> stock, Map<Integer, Integer> out) {
+        if (left == 0) return true;
+        if (i == denoms.size()) return false;
+        int d = denoms.get(i);
+        for (int n = Math.min(stock.get(d), left / d); n >= 0; n--) {
+            if (n > 0) out.put(d, n);
+            if (pick(left - n * d, denoms, i + 1, stock, out)) return true;
+            out.remove(d);
+        }
+        return false;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+// MakeChange returns denomination -> count, or ok=false when the exact amount can't be made from the stock.
+func MakeChange(amount int, stock map[int]int) (out map[int]int, ok bool) {
+	denoms := make([]int, 0, len(stock))
+	for d := range stock {
+		denoms = append(denoms, d)
+	}
+	slices.SortFunc(denoms, func(a, b int) int { return b - a })
+	out = map[int]int{}
+	if pick(amount, denoms, stock, out) {
+		return out, true
+	}
+	return nil, false
+}
+
+// largest coins first, but backtrack: greedy alone fails for 6 from {5, 2, 2, 2}
+func pick(left int, denoms []int, stock, out map[int]int) bool {
+	if left == 0 {
+		return true
+	}
+	if len(denoms) == 0 {
+		return false
+	}
+	d := denoms[0]
+	for n := min(stock[d], left/d); n >= 0; n-- {
+		if n > 0 {
+			out[d] = n
+		}
+		if pick(left-n*d, denoms[1:], stock, out) {
+			return true
+		}
+		delete(out, d)
+	}
+	return false
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+
+/// denomination -> count, or None when the exact amount can't be made from the stock
+fn make_change(amount: u32, stock: &BTreeMap<u32, u32>) -> Option<BTreeMap<u32, u32>> {
+    let denoms: Vec<u32> = stock.keys().rev().copied().collect();     // largest first
+    let mut out = BTreeMap::new();
+    pick(amount, &denoms, stock, &mut out).then_some(out)
+}
+
+// largest coins first, but backtrack: greedy alone fails for 6 from {5, 2, 2, 2}
+fn pick(left: u32, denoms: &[u32], stock: &BTreeMap<u32, u32>, out: &mut BTreeMap<u32, u32>) -> bool {
+    if left == 0 { return true; }
+    let Some((&d, rest)) = denoms.split_first() else { return false };
+    for n in (0..=stock[&d].min(left / d)).rev() {
+        if n > 0 { out.insert(d, n); }
+        if pick(left - n * d, rest, stock, out) { return true; }
+        out.remove(&d);
+    }
+    false
+}
+```
+:::
 
 Try the largest denominations first, respecting stock; if the remainder is not zero return `null` and refuse the sale before taking the product (or ask for exact change). Mention that greedy is correct for canonical coin systems.
 
