@@ -14397,6 +14397,7 @@ minutes: 24
 
 ### The basic operations
 
+:::nodejs
 ```ts
 const getBit = (x: number, i: number) => (x >>> i) & 1;
 const setBit = (x: number, i: number) => x | (1 << i);
@@ -14415,11 +14416,77 @@ function popCount(x: number): number {                                 // Brian 
   return count;
 }
 ```
+:::
+
+:::java
+```java
+final class Bits {
+    static int getBit(int x, int i) { return (x >>> i) & 1; }
+    static int setBit(int x, int i) { return x | (1 << i); }
+    static int clearBit(int x, int i) { return x & ~(1 << i); }
+    static int toggleBit(int x, int i) { return x ^ (1 << i); }
+    static boolean isPowerOfTwo(int x) { return x > 0 && (x & (x - 1)) == 0; }   // exactly one bit set
+    static int lowestSetBit(int x) { return x & -x; }                           // 0b10110 -> 0b00010
+
+    static int popCount(int x) {                                                // Brian Kernighan: one iteration per set bit
+        int count = 0;
+        while (x != 0) {
+            x &= x - 1;                                                         // clears the lowest set bit
+            count++;
+        }
+        return count;
+    }
+}
+```
+:::
+
+:::go
+```go
+// uint32 gives the same 32-bit semantics as the JavaScript original, with no sign-bit surprises.
+func getBit(x uint32, i uint) uint32    { return (x >> i) & 1 }
+func setBit(x uint32, i uint) uint32    { return x | (1 << i) }
+func clearBit(x uint32, i uint) uint32  { return x &^ (1 << i) } // &^ is "and not"
+func toggleBit(x uint32, i uint) uint32 { return x ^ (1 << i) }
+func isPowerOfTwo(x uint32) bool        { return x > 0 && x&(x-1) == 0 } // exactly one bit set
+func lowestSetBit(x uint32) uint32      { return x & -x }                // 0b10110 -> 0b00010 (negation wraps on unsigned)
+
+func popCount(x uint32) int { // Brian Kernighan: one iteration per set bit
+	count := 0
+	for x != 0 {
+		x &= x - 1 // clears the lowest set bit
+		count++
+	}
+	return count
+}
+```
+:::
+
+:::rust
+```rust
+// u32 gives the same 32-bit semantics as the JavaScript original, with no sign-bit surprises.
+fn get_bit(x: u32, i: u32) -> u32 { (x >> i) & 1 }
+fn set_bit(x: u32, i: u32) -> u32 { x | (1 << i) }
+fn clear_bit(x: u32, i: u32) -> u32 { x & !(1 << i) }
+fn toggle_bit(x: u32, i: u32) -> u32 { x ^ (1 << i) }
+fn is_power_of_two(x: u32) -> bool { x > 0 && x & (x - 1) == 0 }       // exactly one bit set
+fn lowest_set_bit(x: u32) -> u32 { x & x.wrapping_neg() }               // 0b10110 -> 0b00010 (plain negation of an unsigned value would not compile)
+
+fn pop_count(mut x: u32) -> u32 {                                       // Brian Kernighan: one iteration per set bit
+    let mut count = 0;
+    while x != 0 {
+        x &= x - 1;                                                     // clears the lowest set bit
+        count += 1;
+    }
+    count
+}
+```
+:::
 
 Why `x & (x - 1)` clears the lowest set bit: subtracting 1 flips the lowest set bit to 0 and all the zeros below it to 1, so the AND removes exactly that bit and leaves everything above untouched. The same expression is zero precisely for powers of two (and for zero, hence the `x > 0` guard).
 
 ### XOR problems
 
+:::nodejs
 ```ts
 function singleNumber(nums: number[]): number {                        // every value twice except one
   let acc = 0;
@@ -14442,11 +14509,100 @@ function missingNumber(nums: number[]): number {                       // 0..n w
   return acc;
 }
 ```
+:::
+
+:::java
+```java
+final class Singles {
+    static int singleNumber(int[] nums) {                                       // every value twice except one
+        int acc = 0;
+        for (int x : nums) acc ^= x;                                            // pairs cancel, order does not matter
+        return acc;
+    }
+
+    static int[] twoSingles(int[] nums) {                                       // two values once, every other twice
+        int xor = 0;
+        for (int x : nums) xor ^= x;                                            // = a ^ b, nonzero because a != b
+        int bit = xor & -xor;                                                   // a bit where a and b differ
+        int a = 0, b = 0;
+        for (int x : nums) { if ((x & bit) != 0) a ^= x; else b ^= x; }         // split into two groups; each holds one single
+        return a < b ? new int[]{a, b} : new int[]{b, a};
+    }
+
+    static int missingNumber(int[] nums) {                                      // 0..n with one missing
+        int acc = nums.length;
+        for (int i = 0; i < nums.length; i++) acc ^= i ^ nums[i];
+        return acc;
+    }
+}
+```
+:::
+
+:::go
+```go
+func singleNumber(nums []int32) int32 { // every value twice except one
+	var acc int32
+	for _, x := range nums {
+		acc ^= x // pairs cancel, order does not matter
+	}
+	return acc
+}
+
+func twoSingles(nums []int32) [2]int32 { // two values once, every other twice
+	var xor int32
+	for _, x := range nums {
+		xor ^= x // = a ^ b, nonzero because a != b
+	}
+	bit := xor & -xor // a bit where a and b differ
+	var a, b int32
+	for _, x := range nums {
+		if x&bit != 0 { // split into two groups; each holds one single
+			a ^= x
+		} else {
+			b ^= x
+		}
+	}
+	if a < b {
+		return [2]int32{a, b}
+	}
+	return [2]int32{b, a}
+}
+
+func missingNumber(nums []int) int { // 0..n with one missing
+	acc := len(nums)
+	for i, x := range nums {
+		acc ^= i ^ x
+	}
+	return acc
+}
+```
+:::
+
+:::rust
+```rust
+fn single_number(nums: &[i32]) -> i32 {                                 // every value twice except one
+    nums.iter().fold(0, |acc, &x| acc ^ x)                              // pairs cancel, order does not matter
+}
+
+fn two_singles(nums: &[i32]) -> (i32, i32) {                            // two values once, every other twice
+    let xor = nums.iter().fold(0, |acc, &x| acc ^ x);                   // = a ^ b, nonzero because a != b
+    let bit = xor & xor.wrapping_neg();                                 // a bit where a and b differ
+    let (mut a, mut b) = (0, 0);
+    for &x in nums { if x & bit != 0 { a ^= x; } else { b ^= x; } }     // split into two groups; each holds one single
+    if a < b { (a, b) } else { (b, a) }
+}
+
+fn missing_number(nums: &[usize]) -> usize {                            // 0..n with one missing
+    nums.iter().enumerate().fold(nums.len(), |acc, (i, &x)| acc ^ i ^ x)
+}
+```
+:::
 
 If a value appears three times except one, XOR no longer cancels; count each bit position modulo 3 (`ones` and `twos` accumulators, or a loop over 32 bit positions).
 
 ### Masks and subsets
 
+:::nodejs
 ```ts
 function subsetsByMask<T>(items: T[]): T[][] {
   const n = items.length;                                              // keep n small: 2^n subsets
@@ -14463,11 +14619,85 @@ function* submasks(mask: number): Generator<number> {                  // all no
   for (let sub = mask; sub > 0; sub = (sub - 1) & mask) yield sub;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class Masks {
+    static <T> List<List<T>> subsetsByMask(List<T> items) {
+        int n = items.size();                                                   // keep n small: 2^n subsets
+        List<List<T>> out = new ArrayList<>();
+        for (int mask = 0; mask < 1 << n; mask++) {
+            List<T> subset = new ArrayList<>();
+            for (int i = 0; i < n; i++) if ((mask & (1 << i)) != 0) subset.add(items.get(i));
+            out.add(subset);
+        }
+        return out;
+    }
+
+    static List<Integer> submasks(int mask) {                                   // all non-empty submasks of mask, in O(2^popcount)
+        List<Integer> out = new ArrayList<>();
+        for (int sub = mask; sub > 0; sub = (sub - 1) & mask) out.add(sub);
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "iter"
+
+func subsetsByMask[T any](items []T) [][]T {
+	n := len(items) // keep n small: 2^n subsets
+	out := make([][]T, 0, 1<<n)
+	for mask := 0; mask < 1<<n; mask++ {
+		subset := []T{}
+		for i := 0; i < n; i++ {
+			if mask&(1<<i) != 0 {
+				subset = append(subset, items[i])
+			}
+		}
+		out = append(out, subset)
+	}
+	return out
+}
+
+// submasks yields all non-empty submasks of mask, in O(2^popcount).
+func submasks(mask int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for sub := mask; sub > 0; sub = (sub - 1) & mask {
+			if !yield(sub) {
+				return
+			}
+		}
+	}
+}
+```
+:::
+
+:::rust
+```rust
+fn subsets_by_mask<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let n = items.len();                                                // keep n small: 2^n subsets
+    (0..1u32 << n).map(|mask| (0..n).filter(|&i| mask & (1 << i) != 0).map(|i| items[i].clone()).collect()).collect()
+}
+
+// All non-empty submasks of mask, in O(2^popcount).
+fn submasks(mask: u32) -> impl Iterator<Item = u32> {
+    std::iter::successors(Some(mask).filter(|&m| m > 0), move |&sub| Some((sub - 1) & mask).filter(|&next| next > 0))
+}
+```
+:::
 
 A mask doubles as a compact set (a visited set in bitmask dynamic programming such as travelling salesman over up to about 20 cities) and an array index. `(sub - 1) & mask` steps to the next smaller submask, so the loop visits exactly the subsets of the set bits and not every number below `mask`.
 
 ### Reversing bits and the signed pitfall
 
+:::nodejs
 ```ts
 function reverseBits(x: number): number {                              // reverse the 32 bits of an unsigned integer
   let result = 0;
@@ -14478,9 +14708,54 @@ function reverseBits(x: number): number {                              // revers
   return result >>> 0;                                                 // without >>> 0 the answer may be negative
 }
 ```
+:::
+
+:::java
+```java
+final class Reverse {
+    static long reverseBits(int x) {                                            // reverse the 32 bits of an unsigned integer
+        int result = 0;
+        for (int i = 0; i < 32; i++) {
+            result = (result << 1) | (x & 1);
+            x >>>= 1;
+        }
+        return Integer.toUnsignedLong(result);                                  // an int would print negative when the top bit is set
+    }
+}
+```
+:::
+
+:::go
+```go
+// reverseBits reverses the 32 bits of an unsigned integer. With uint32 the result can never come out negative.
+func reverseBits(x uint32) uint32 {
+	var result uint32
+	for i := 0; i < 32; i++ {
+		result = result<<1 | x&1
+		x >>= 1
+	}
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+// Reverse the 32 bits of an unsigned integer. With u32 the result can never come out negative.
+fn reverse_bits(mut x: u32) -> u32 {
+    let mut result = 0u32;
+    for _ in 0..32 {
+        result = (result << 1) | (x & 1);
+        x >>= 1;
+    }
+    result
+}
+```
+:::
 
 ### JavaScript specifics
 
+:::nodejs
 ```ts
 console.log(1 << 31);        // -2147483648: the 32nd bit is the sign bit
 console.log((1 << 31) >>> 0); // 2147483648: >>> 0 reinterprets as unsigned
@@ -14490,6 +14765,64 @@ console.log(2 ** 32 | 0);    // 0: values above 32 bits are truncated
 console.log(1 << 32);        // 1: the shift count is taken modulo 32
 console.log(5n << 40n);      // 5497558138880n: BigInt for wide integers
 ```
+:::
+
+:::java
+```java
+import java.math.BigInteger;
+
+final class Pitfalls {
+    static void demo() {
+        System.out.println(1 << 31);                                            // -2147483648: the 32nd bit is the sign bit
+        System.out.println(Integer.toUnsignedLong(1 << 31));                    // 2147483648: reinterpret as unsigned
+        System.out.println(-1 >> 1);                                            // -1: arithmetic shift keeps the sign
+        System.out.println(-1 >>> 1);                                           // 2147483647: logical shift fills with zeros
+        System.out.println((int) (1L << 32));                                   // 0: narrowing keeps only the low 32 bits
+        System.out.println(1 << 32);                                            // 1: the shift count is masked to 5 bits (32 & 31 = 0)
+        System.out.println(Integer.MAX_VALUE + 1);                              // -2147483648: overflow wraps silently
+        System.out.println(BigInteger.valueOf(5).shiftLeft(40));                // 5497558138880: BigInteger for wide integers
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"math/big"
+)
+
+func pitfalls() {
+	var one uint32 = 1
+	var half int32 = 1 << 30
+	var neg int32 = -1
+	var all uint32 = 0xFFFFFFFF
+	var width uint = 32
+	fmt.Println(one << 31)                           // 2147483648: a uint32 keeps the 32nd bit as a value
+	fmt.Println(int32(one << 31))                    // -2147483648: reinterpreted as signed it is the sign bit
+	fmt.Println(neg >> 1)                            // -1: arithmetic shift on a signed type keeps the sign
+	fmt.Println(all >> 1)                            // 2147483647: shifting an unsigned type fills with zeros
+	fmt.Println(one << width)                        // 0: no masking, shifting by the width or more gives 0 (Java and JavaScript give 1)
+	fmt.Println(half << 1)                           // -2147483648: signed overflow wraps silently, no panic
+	fmt.Println(new(big.Int).Lsh(big.NewInt(5), 40)) // 5497558138880: math/big for wide integers
+}
+```
+:::
+
+:::rust
+```rust
+fn pitfalls() {
+    println!("{}", 1i32 << 31);                                         // -2147483648: shifting into the 32nd bit of an i32 sets the sign bit
+    println!("{}", (1i32 << 31) as u32);                                // 2147483648: reinterpret as unsigned
+    println!("{}", -1i32 >> 1);                                         // -1: arithmetic shift on a signed type keeps the sign
+    println!("{}", (-1i32 as u32) >> 1);                                // 2147483647: shifting an unsigned type fills with zeros
+    println!("{:?} {}", 1u32.checked_shl(32), 1u32.wrapping_shl(32));   // None 1: a plain `1u32 << 32` panics in debug builds; wrapping_shl masks the count
+    println!("{:?} {}", i32::MAX.checked_add(1), i32::MAX.wrapping_add(1));   // None -2147483648: plain + panics in debug builds and wraps in release
+    println!("{}", 5u128 << 40);                                        // 5497558138880: a wider type (or the num-bigint crate) for wide integers
+}
+```
+:::
 
 Bitwise operators coerce `Number` to a 32-bit signed integer first, so a value such as `2 ** 40` loses its high bits, and a shift by 32 or more wraps around. Use `BigInt` (`1n << 40n`) when you need 64 bits, and remember that `BigInt` cannot be mixed with `Number` in one expression. Also note that `~x` is `-x - 1`, so `~x === -1` only when `x === 0`.
 
@@ -14536,6 +14869,7 @@ minutes: 28
 
 ### A reusable neighbor helper and the islands count
 
+:::nodejs
 ```ts
 const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 
@@ -14587,11 +14921,200 @@ function maxAreaOfIsland(grid: number[][]): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+
+final class Islands {
+    static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+    // Counts connected groups of '1's (4-directional). Uses an explicit stack, and sinks visited land by writing '0'.
+    static int numIslands(char[][] grid) {
+        int rows = grid.length, cols = rows > 0 ? grid[0].length : 0;
+        int islands = 0;
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (grid[r][c] != '1') continue;
+                islands++;
+                grid[r][c] = '0';                              // mark visited when pushed, not when popped: no duplicates
+                Deque<int[]> stack = new ArrayDeque<>();
+                stack.push(new int[]{r, c});
+                while (!stack.isEmpty()) {
+                    int[] cur = stack.pop();
+                    for (int[] d : DIRS) {
+                        int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == '1') {
+                            grid[nr][nc] = '0';
+                            stack.push(new int[]{nr, nc});
+                        }
+                    }
+                }
+            }
+        }
+        return islands;
+    }
+
+    static int maxAreaOfIsland(int[][] grid) {
+        int rows = grid.length, cols = rows > 0 ? grid[0].length : 0;
+        int best = 0;
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (grid[r][c] != 1) continue;
+                int area = 0;
+                grid[r][c] = 0;
+                Deque<int[]> stack = new ArrayDeque<>();
+                stack.push(new int[]{r, c});
+                while (!stack.isEmpty()) {
+                    int[] cur = stack.pop();
+                    area++;
+                    for (int[] d : DIRS) {
+                        int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == 1) { grid[nr][nc] = 0; stack.push(new int[]{nr, nc}); }
+                    }
+                }
+                best = Math.max(best, area);
+            }
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+var dirs = [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+
+// numIslands counts connected groups of '1's (4-directional). It uses an explicit stack, and sinks visited land by writing '0'.
+func numIslands(grid [][]byte) int {
+	rows, cols := len(grid), 0
+	if rows > 0 {
+		cols = len(grid[0])
+	}
+	islands := 0
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if grid[r][c] != '1' {
+				continue
+			}
+			islands++
+			grid[r][c] = '0' // mark visited when pushed, not when popped: no duplicates
+			stack := [][2]int{{r, c}}
+			for len(stack) > 0 {
+				cur := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				for _, d := range dirs {
+					nr, nc := cur[0]+d[0], cur[1]+d[1]
+					if nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == '1' {
+						grid[nr][nc] = '0'
+						stack = append(stack, [2]int{nr, nc})
+					}
+				}
+			}
+		}
+	}
+	return islands
+}
+
+func maxAreaOfIsland(grid [][]int) int {
+	rows, cols := len(grid), 0
+	if rows > 0 {
+		cols = len(grid[0])
+	}
+	best := 0
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if grid[r][c] != 1 {
+				continue
+			}
+			area := 0
+			grid[r][c] = 0
+			stack := [][2]int{{r, c}}
+			for len(stack) > 0 {
+				cur := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				area++
+				for _, d := range dirs {
+					nr, nc := cur[0]+d[0], cur[1]+d[1]
+					if nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == 1 {
+						grid[nr][nc] = 0
+						stack = append(stack, [2]int{nr, nc})
+					}
+				}
+			}
+			best = max(best, area)
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+// The in-bounds neighbors of a cell, so the loops below do not repeat the bounds check.
+fn neighbors(r: usize, c: usize, rows: usize, cols: usize) -> impl Iterator<Item = (usize, usize)> {
+    DIRS.iter().filter_map(move |&(dr, dc)| {
+        let (nr, nc) = (r as i32 + dr, c as i32 + dc);
+        (nr >= 0 && nc >= 0 && (nr as usize) < rows && (nc as usize) < cols).then_some((nr as usize, nc as usize))
+    })
+}
+
+// Counts connected groups of '1's (4-directional). Uses an explicit stack, and sinks visited land by writing '0'.
+fn num_islands(grid: &mut Vec<Vec<char>>) -> usize {
+    let (rows, cols) = (grid.len(), grid.first().map_or(0, |row| row.len()));
+    let mut islands = 0;
+    for r in 0..rows {
+        for c in 0..cols {
+            if grid[r][c] != '1' { continue; }
+            islands += 1;
+            grid[r][c] = '0';                             // mark visited when pushed, not when popped: no duplicates
+            let mut stack = vec![(r, c)];
+            while let Some((cr, cc)) = stack.pop() {
+                for (nr, nc) in neighbors(cr, cc, rows, cols) {
+                    if grid[nr][nc] == '1' { grid[nr][nc] = '0'; stack.push((nr, nc)); }
+                }
+            }
+        }
+    }
+    islands
+}
+
+fn max_area_of_island(grid: &mut Vec<Vec<u8>>) -> usize {
+    let (rows, cols) = (grid.len(), grid.first().map_or(0, |row| row.len()));
+    let mut best = 0;
+    for r in 0..rows {
+        for c in 0..cols {
+            if grid[r][c] != 1 { continue; }
+            let mut area = 0;
+            grid[r][c] = 0;
+            let mut stack = vec![(r, c)];
+            while let Some((cr, cc)) = stack.pop() {
+                area += 1;
+                for (nr, nc) in neighbors(cr, cc, rows, cols) {
+                    if grid[nr][nc] == 1 { grid[nr][nc] = 0; stack.push((nr, nc)); }
+                }
+            }
+            best = best.max(area);
+        }
+    }
+    best
+}
+```
+:::
 
 Marking when pushing (not when popping) matters: otherwise the same cell can be pushed several times by different neighbors, and the work grows. Mutating the input is convenient in an interview, but say so, and mention that you would copy the grid or use a `visited` array if the caller needs the original. A recursive DFS is two lines shorter, and fine for small grids, but a 1000 by 1000 grid of land can recurse a million frames deep.
 
 ### Flood fill
 
+:::nodejs
 ```ts
 function floodFill(image: number[][], sr: number, sc: number, color: number): number[][] {
   const original = image[sr][sc];
@@ -14609,11 +15132,79 @@ function floodFill(image: number[][], sr: number, sc: number, color: number): nu
   return image;
 }
 ```
+:::
+
+:::java
+```java
+final class Fill {
+    static int[][] floodFill(int[][] image, int sr, int sc, int color) {
+        int original = image[sr][sc];
+        if (original == color) return image;                   // already the target color: filling would loop forever
+        int rows = image.length, cols = image[0].length;
+        Deque<int[]> stack = new ArrayDeque<>();
+        stack.push(new int[]{sr, sc});
+        image[sr][sc] = color;
+        while (!stack.isEmpty()) {
+            int[] cur = stack.pop();
+            for (int[] d : Islands.DIRS) {
+                int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && image[nr][nc] == original) { image[nr][nc] = color; stack.push(new int[]{nr, nc}); }
+            }
+        }
+        return image;
+    }
+}
+```
+:::
+
+:::go
+```go
+func floodFill(image [][]int, sr, sc, color int) [][]int {
+	original := image[sr][sc]
+	if original == color { // already the target color: filling would loop forever
+		return image
+	}
+	rows, cols := len(image), len(image[0])
+	stack := [][2]int{{sr, sc}}
+	image[sr][sc] = color
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, d := range dirs {
+			nr, nc := cur[0]+d[0], cur[1]+d[1]
+			if nr >= 0 && nr < rows && nc >= 0 && nc < cols && image[nr][nc] == original {
+				image[nr][nc] = color
+				stack = append(stack, [2]int{nr, nc})
+			}
+		}
+	}
+	return image
+}
+```
+:::
+
+:::rust
+```rust
+fn flood_fill(image: &mut Vec<Vec<u8>>, sr: usize, sc: usize, color: u8) {
+    let original = image[sr][sc];
+    if original == color { return; }                      // already the target color: filling would loop forever
+    let (rows, cols) = (image.len(), image[0].len());
+    let mut stack = vec![(sr, sc)];
+    image[sr][sc] = color;
+    while let Some((r, c)) = stack.pop() {
+        for (nr, nc) in neighbors(r, c, rows, cols) {
+            if image[nr][nc] == original { image[nr][nc] = color; stack.push((nr, nc)); }
+        }
+    }
+}
+```
+:::
 
 The early return is the classic bug: if the new color equals the old one, the "visited" marker never changes and a naive recursion never terminates.
 
 ### Surrounded regions: start from the border
 
+:::nodejs
 ```ts
 // Flip every 'O' region that is not connected to the border into 'X'.
 function solveSurrounded(board: string[][]): void {
@@ -14632,11 +15223,109 @@ function solveSurrounded(board: string[][]): void {
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) board[r][c] = board[r][c] === 'S' ? 'O' : board[r][c] === 'O' ? 'X' : board[r][c];
 }
 ```
+:::
+
+:::java
+```java
+final class Surrounded {
+    // Flip every 'O' region that is not connected to the border into 'X'.
+    static void solveSurrounded(char[][] board) {
+        int rows = board.length, cols = rows > 0 ? board[0].length : 0;
+        Deque<int[]> stack = new ArrayDeque<>();
+        for (int r = 0; r < rows; r++) { keep(board, stack, r, 0); keep(board, stack, r, cols - 1); }
+        for (int c = 0; c < cols; c++) { keep(board, stack, 0, c); keep(board, stack, rows - 1, c); }
+        while (!stack.isEmpty()) {
+            int[] cur = stack.pop();
+            for (int[] d : Islands.DIRS) {
+                int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) keep(board, stack, nr, nc);
+            }
+        }
+        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) board[r][c] = board[r][c] == 'S' ? 'O' : board[r][c] == 'O' ? 'X' : board[r][c];
+    }
+
+    private static void keep(char[][] board, Deque<int[]> stack, int r, int c) {
+        if (board[r][c] == 'O') { board[r][c] = 'S'; stack.push(new int[]{r, c}); }   // 'S' = safe, connected to the border
+    }
+}
+```
+:::
+
+:::go
+```go
+// solveSurrounded flips every 'O' region that is not connected to the border into 'X'.
+func solveSurrounded(board [][]byte) {
+	rows, cols := len(board), 0
+	if rows > 0 {
+		cols = len(board[0])
+	}
+	var stack [][2]int
+	keep := func(r, c int) {
+		if board[r][c] == 'O' {
+			board[r][c] = 'S' // 'S' = safe, connected to the border
+			stack = append(stack, [2]int{r, c})
+		}
+	}
+	for r := 0; r < rows; r++ {
+		keep(r, 0)
+		keep(r, cols-1)
+	}
+	for c := 0; c < cols; c++ {
+		keep(0, c)
+		keep(rows-1, c)
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, d := range dirs {
+			nr, nc := cur[0]+d[0], cur[1]+d[1]
+			if nr >= 0 && nr < rows && nc >= 0 && nc < cols {
+				keep(nr, nc)
+			}
+		}
+	}
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			switch board[r][c] {
+			case 'S':
+				board[r][c] = 'O'
+			case 'O':
+				board[r][c] = 'X'
+			}
+		}
+	}
+}
+```
+:::
+
+:::rust
+```rust
+// Flip every 'O' region that is not connected to the border into 'X'.
+fn solve_surrounded(board: &mut Vec<Vec<char>>) {
+    let (rows, cols) = (board.len(), board.first().map_or(0, |row| row.len()));
+    let mut stack: Vec<(usize, usize)> = vec![];
+    fn keep(board: &mut Vec<Vec<char>>, stack: &mut Vec<(usize, usize)>, r: usize, c: usize) {
+        if board[r][c] == 'O' { board[r][c] = 'S'; stack.push((r, c)); }   // 'S' = safe, connected to the border
+    }
+    for r in 0..rows { keep(board, &mut stack, r, 0); keep(board, &mut stack, r, cols - 1); }
+    for c in 0..cols { keep(board, &mut stack, 0, c); keep(board, &mut stack, rows - 1, c); }
+    while let Some((r, c)) = stack.pop() {
+        for (nr, nc) in neighbors(r, c, rows, cols) { keep(board, &mut stack, nr, nc); }
+    }
+    for row in board.iter_mut() {
+        for cell in row.iter_mut() {
+            *cell = match *cell { 'S' => 'O', 'O' => 'X', other => other };
+        }
+    }
+}
+```
+:::
 
 Instead of asking, for every region, whether it touches the border, mark everything reachable from the border as safe in one pass; what remains is surrounded. The temporary letter `S` avoids a separate visited array.
 
 ### Multi-source BFS: rotting oranges
 
+:::nodejs
 ```ts
 // 0 empty, 1 fresh, 2 rotten. Minutes until no fresh orange remains, or -1 if impossible.
 function orangesRotting(grid: number[][]): number {
@@ -14662,11 +15351,118 @@ function orangesRotting(grid: number[][]): number {
   return fresh === 0 ? minutes : -1;                     // unreachable fresh oranges remain
 }
 ```
+:::
+
+:::java
+```java
+final class Oranges {
+    // 0 empty, 1 fresh, 2 rotten. Minutes until no fresh orange remains, or -1 if impossible.
+    static int orangesRotting(int[][] grid) {
+        int rows = grid.length, cols = rows > 0 ? grid[0].length : 0;
+        List<int[]> queue = new ArrayList<>();
+        int fresh = 0;
+        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) {
+            if (grid[r][c] == 2) queue.add(new int[]{r, c});   // every rotten orange starts at distance 0
+            else if (grid[r][c] == 1) fresh++;
+        }
+        int minutes = 0;
+        while (!queue.isEmpty() && fresh > 0) {
+            List<int[]> next = new ArrayList<>();
+            for (int[] cur : queue) {
+                for (int[] d : Islands.DIRS) {
+                    int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                    if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == 1) { grid[nr][nc] = 2; fresh--; next.add(new int[]{nr, nc}); }
+                }
+            }
+            queue = next;
+            minutes++;                                         // one full layer = one minute
+        }
+        return fresh == 0 ? minutes : -1;                      // unreachable fresh oranges remain
+    }
+}
+```
+:::
+
+:::go
+```go
+// orangesRotting: 0 empty, 1 fresh, 2 rotten. It returns the minutes until no fresh orange remains, or -1 if impossible.
+func orangesRotting(grid [][]int) int {
+	rows, cols := len(grid), 0
+	if rows > 0 {
+		cols = len(grid[0])
+	}
+	var queue [][2]int
+	fresh := 0
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if grid[r][c] == 2 { // every rotten orange starts at distance 0
+				queue = append(queue, [2]int{r, c})
+			} else if grid[r][c] == 1 {
+				fresh++
+			}
+		}
+	}
+	minutes := 0
+	for len(queue) > 0 && fresh > 0 {
+		var next [][2]int
+		for _, cur := range queue {
+			for _, d := range dirs {
+				nr, nc := cur[0]+d[0], cur[1]+d[1]
+				if nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc] == 1 {
+					grid[nr][nc] = 2
+					fresh--
+					next = append(next, [2]int{nr, nc})
+				}
+			}
+		}
+		queue = next
+		minutes++ // one full layer = one minute
+	}
+	if fresh != 0 { // unreachable fresh oranges remain
+		return -1
+	}
+	return minutes
+}
+```
+:::
+
+:::rust
+```rust
+// 0 empty, 1 fresh, 2 rotten. Minutes until no fresh orange remains, or None if impossible.
+fn oranges_rotting(grid: &mut Vec<Vec<u8>>) -> Option<usize> {
+    let (rows, cols) = (grid.len(), grid.first().map_or(0, |row| row.len()));
+    let mut queue: Vec<(usize, usize)> = vec![];
+    let mut fresh = 0;
+    for r in 0..rows {
+        for c in 0..cols {
+            match grid[r][c] {
+                2 => queue.push((r, c)),                  // every rotten orange starts at distance 0
+                1 => fresh += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut minutes = 0;
+    while !queue.is_empty() && fresh > 0 {
+        let mut next = vec![];
+        for &(r, c) in &queue {
+            for (nr, nc) in neighbors(r, c, rows, cols) {
+                if grid[nr][nc] == 1 { grid[nr][nc] = 2; fresh -= 1; next.push((nr, nc)); }
+            }
+        }
+        queue = next;
+        minutes += 1;                                     // one full layer = one minute
+    }
+    (fresh == 0).then_some(minutes)                       // None: unreachable fresh oranges remain
+}
+```
+:::
 
 Starting all sources together makes the layers equal to "distance to the nearest source". Running a separate BFS from each rotten orange would be much slower and would still have to combine the results. The same shape solves "walls and gates" and the nearest-0 distance matrix.
 
 ### Pacific Atlantic: reverse the flow
 
+:::nodejs
 ```ts
 // Cells from which water can flow (to equal or lower neighbors) to both the top-left edges (Pacific) and bottom-right edges (Atlantic).
 function pacificAtlantic(h: number[][]): [number, number][] {
@@ -14693,6 +15489,120 @@ function pacificAtlantic(h: number[][]): [number, number][] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class Oceans {
+    // Cells from which water can flow (to equal or lower neighbors) to both the top-left edges (Pacific) and bottom-right edges (Atlantic).
+    static List<int[]> pacificAtlantic(int[][] h) {
+        int rows = h.length, cols = rows > 0 ? h[0].length : 0;
+        List<int[]> pac = new ArrayList<>(), atl = new ArrayList<>();
+        for (int r = 0; r < rows; r++) { pac.add(new int[]{r, 0}); atl.add(new int[]{r, cols - 1}); }
+        for (int c = 0; c < cols; c++) { pac.add(new int[]{0, c}); atl.add(new int[]{rows - 1, c}); }
+        boolean[][] p = reach(h, pac), a = reach(h, atl);
+        List<int[]> out = new ArrayList<>();
+        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) if (p[r][c] && a[r][c]) out.add(new int[]{r, c});
+        return out;
+    }
+
+    private static boolean[][] reach(int[][] h, List<int[]> starts) {
+        int rows = h.length, cols = h[0].length;
+        boolean[][] seen = new boolean[rows][cols];
+        Deque<int[]> stack = new ArrayDeque<>(starts);
+        for (int[] s : starts) seen[s[0]][s[1]] = true;
+        while (!stack.isEmpty()) {
+            int[] cur = stack.pop();
+            for (int[] d : Islands.DIRS) {
+                int nr = cur[0] + d[0], nc = cur[1] + d[1];
+                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !seen[nr][nc] && h[nr][nc] >= h[cur[0]][cur[1]]) { seen[nr][nc] = true; stack.push(new int[]{nr, nc}); }   // climb uphill = reverse of flowing downhill
+            }
+        }
+        return seen;
+    }
+}
+```
+:::
+
+:::go
+```go
+// pacificAtlantic returns the cells from which water can flow (to equal or lower neighbors) to both the
+// top-left edges (Pacific) and bottom-right edges (Atlantic).
+func pacificAtlantic(h [][]int) [][2]int {
+	rows, cols := len(h), 0
+	if rows > 0 {
+		cols = len(h[0])
+	}
+	reach := func(starts [][2]int) [][]bool {
+		seen := make([][]bool, rows)
+		for i := range seen {
+			seen[i] = make([]bool, cols)
+		}
+		stack := append([][2]int(nil), starts...)
+		for _, s := range starts {
+			seen[s[0]][s[1]] = true
+		}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, d := range dirs {
+				nr, nc := cur[0]+d[0], cur[1]+d[1]
+				if nr >= 0 && nr < rows && nc >= 0 && nc < cols && !seen[nr][nc] && h[nr][nc] >= h[cur[0]][cur[1]] { // climb uphill = reverse of flowing downhill
+					seen[nr][nc] = true
+					stack = append(stack, [2]int{nr, nc})
+				}
+			}
+		}
+		return seen
+	}
+	var pac, atl [][2]int
+	for r := 0; r < rows; r++ {
+		pac = append(pac, [2]int{r, 0})
+		atl = append(atl, [2]int{r, cols - 1})
+	}
+	for c := 0; c < cols; c++ {
+		pac = append(pac, [2]int{0, c})
+		atl = append(atl, [2]int{rows - 1, c})
+	}
+	p, a := reach(pac), reach(atl)
+	var out [][2]int
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if p[r][c] && a[r][c] {
+				out = append(out, [2]int{r, c})
+			}
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+// Cells from which water can flow (to equal or lower neighbors) to both the top-left edges (Pacific) and bottom-right edges (Atlantic).
+fn pacific_atlantic(h: &[Vec<i32>]) -> Vec<(usize, usize)> {
+    let (rows, cols) = (h.len(), h.first().map_or(0, |row| row.len()));
+    let reach = |starts: Vec<(usize, usize)>| -> Vec<Vec<bool>> {
+        let mut seen = vec![vec![false; cols]; rows];
+        for &(r, c) in &starts { seen[r][c] = true; }
+        let mut stack = starts;
+        while let Some((r, c)) = stack.pop() {
+            for (nr, nc) in neighbors(r, c, rows, cols) {
+                if !seen[nr][nc] && h[nr][nc] >= h[r][c] { seen[nr][nc] = true; stack.push((nr, nc)); }   // climb uphill = reverse of flowing downhill
+            }
+        }
+        seen
+    };
+    let mut pac = vec![];
+    let mut atl = vec![];
+    for r in 0..rows { pac.push((r, 0)); atl.push((r, cols - 1)); }
+    for c in 0..cols { pac.push((0, c)); atl.push((rows - 1, c)); }
+    let (p, a) = (reach(pac), reach(atl));
+    (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))).filter(|&(r, c)| p[r][c] && a[r][c]).collect()
+}
+```
+:::
 
 Flowing downhill from every cell would repeat work; climbing uphill from each ocean's border finds, in two traversals, every cell that can reach that ocean. The answer is the intersection.
 
