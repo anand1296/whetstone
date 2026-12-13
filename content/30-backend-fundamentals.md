@@ -64,6 +64,7 @@ Returning `200` with `{ "error": "..." }` in the body breaks clients, monitoring
 
 ### A server that uses them
 
+:::nodejs
 ```ts
 import http from 'node:http';
 import { createHash } from 'node:crypto';
@@ -131,6 +132,340 @@ const server = http.createServer(async (req, res) => {
   }
 });
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.regex.*;
+
+/** The framework (Spring, Javalin, Helidon) decodes the body: jsonOk is false for malformed JSON, name is null unless the body has a string "name". */
+record Request(String method, String path, Map<String, String> headers, boolean jsonOk, String name) {}
+
+record Response(int status, String body, Map<String, String> headers) {}
+
+record Item(int id, String name, int version) {
+    String json() { return "{\"id\":" + id + ",\"name\":" + Items.quote(name) + ",\"version\":" + version + "}"; }
+}
+
+final class Items {
+    private static final Pattern ROUTE = Pattern.compile("^/items(?:/(\\d+))?$");
+    private final Map<Integer, Item> items = new LinkedHashMap<>();
+    private int nextId = 1;
+
+    static String quote(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+            else b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
+    static String etagOf(Item item) {
+        try {
+            byte[] sha = MessageDigest.getInstance("SHA-1").digest(item.json().getBytes(StandardCharsets.UTF_8));
+            return "\"" + HexFormat.of().formatHex(sha).substring(0, 16) + "\"";
+        } catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    private static Response send(int status, String body, String... headerPairs) {
+        Map<String, String> h = new LinkedHashMap<>();
+        if (body != null) h.put("Content-Type", "application/json");
+        for (int i = 0; i < headerPairs.length; i += 2) h.put(headerPairs[i], headerPairs[i + 1]);
+        return new Response(status, body, h);
+    }
+
+    private static Response error(int status, String message, String... headerPairs) { return send(status, "{\"error\":" + quote(message) + "}", headerPairs); }
+
+    synchronized Response handle(Request req) {
+        try {
+            Matcher m = ROUTE.matcher(req.path());
+            if (!m.matches()) return error(404, "not found");
+            Integer id = m.group(1) == null ? null : Integer.valueOf(m.group(1));
+
+            if (id == null) {                                                    // collection: /items
+                if (req.method().equals("GET")) return send(200, "[" + String.join(",", items.values().stream().map(Item::json).toList()) + "]");
+                if (req.method().equals("POST")) {
+                    String type = req.headers().get("content-type");
+                    if (type == null || !type.startsWith("application/json")) return error(415, "send application/json");
+                    if (!req.jsonOk()) return error(400, "malformed JSON");
+                    if (req.name() == null || req.name().isBlank()) return error(422, "name is required");
+                    if (items.values().stream().anyMatch(i -> i.name().equals(req.name()))) return error(409, "name already exists");
+                    Item item = new Item(nextId++, req.name(), 1);
+                    items.put(item.id(), item);
+                    return send(201, item.json(), "Location", "/items/" + item.id(), "ETag", etagOf(item));
+                }
+                return error(405, "method not allowed", "Allow", "GET, POST");
+            }
+
+            Item item = items.get(id);                                           // single item: /items/:id
+            if (item == null) return error(404, "not found");
+            switch (req.method()) {
+                case "GET": {
+                    String tag = etagOf(item);
+                    if (tag.equals(req.headers().get("if-none-match"))) return send(304, null, "ETag", tag);   // no body: the client already has it
+                    return send(200, item.json(), "ETag", tag, "Cache-Control", "private, max-age=0, must-revalidate");
+                }
+                case "PUT": {
+                    String expected = req.headers().get("if-match");
+                    if (expected != null && !expected.equals(etagOf(item))) return error(412, "item changed since you read it");
+                    if (!req.jsonOk()) return error(400, "malformed JSON");
+                    if (req.name() == null || req.name().isBlank()) return error(422, "name is required");
+                    Item updated = new Item(id, req.name(), item.version() + 1);
+                    items.put(id, updated);
+                    return send(200, updated.json(), "ETag", etagOf(updated));
+                }
+                case "DELETE": items.remove(id); return send(204, null);
+                default: return error(405, "method not allowed", "Allow", "GET, PUT, DELETE");
+            }
+        } catch (RuntimeException e) {
+            return error(500, "internal error");                                 // log the real error server-side; do not leak it
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Request is what the HTTP layer (net/http, chi, gin) hands over. It has already decoded the body:
+// JSONOK is false for malformed JSON, and Name is nil unless the body has a string "name".
+type Request struct {
+	Method, Path string
+	Headers      map[string]string // lower-case names
+	JSONOK       bool
+	Name         *string
+}
+
+type Response struct {
+	Status  int
+	Body    string
+	Headers map[string]string
+}
+
+type Item struct {
+	ID      int    `json:"id"`
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+}
+
+type Items struct {
+	mu     sync.Mutex
+	items  map[int]Item
+	nextID int
+}
+
+func NewItems() *Items { return &Items{items: map[int]Item{}, nextID: 1} }
+
+var route = regexp.MustCompile(`^/items(?:/(\d+))?$`)
+
+func jsonOf(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+func etagOf(item Item) string {
+	sum := sha1.Sum([]byte(jsonOf(item)))
+	return `"` + hex.EncodeToString(sum[:])[:16] + `"`
+}
+
+func send(status int, body string, headers ...string) Response {
+	h := map[string]string{}
+	if body != "" {
+		h["Content-Type"] = "application/json"
+	}
+	for i := 0; i < len(headers); i += 2 {
+		h[headers[i]] = headers[i+1]
+	}
+	return Response{status, body, h}
+}
+
+func fail(status int, message string, headers ...string) Response {
+	return send(status, jsonOf(map[string]string{"error": message}), headers...)
+}
+
+func (s *Items) Handle(req Request) Response {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := route.FindStringSubmatch(req.Path)
+	if m == nil {
+		return fail(404, "not found")
+	}
+	if m[1] == "" { // collection: /items
+		switch req.Method {
+		case "GET":
+			list := make([]Item, 0, len(s.items))
+			for _, it := range s.items {
+				list = append(list, it)
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+			return send(200, jsonOf(list))
+		case "POST":
+			if !strings.HasPrefix(req.Headers["content-type"], "application/json") {
+				return fail(415, "send application/json")
+			}
+			if !req.JSONOK {
+				return fail(400, "malformed JSON")
+			}
+			if req.Name == nil || strings.TrimSpace(*req.Name) == "" {
+				return fail(422, "name is required")
+			}
+			for _, it := range s.items {
+				if it.Name == *req.Name {
+					return fail(409, "name already exists")
+				}
+			}
+			item := Item{s.nextID, *req.Name, 1}
+			s.nextID++
+			s.items[item.ID] = item
+			return send(201, jsonOf(item), "Location", fmt.Sprintf("/items/%d", item.ID), "ETag", etagOf(item))
+		}
+		return fail(405, "method not allowed", "Allow", "GET, POST")
+	}
+
+	id, _ := strconv.Atoi(m[1]) // single item: /items/:id
+	item, ok := s.items[id]
+	if !ok {
+		return fail(404, "not found")
+	}
+	switch req.Method {
+	case "GET":
+		tag := etagOf(item)
+		if req.Headers["if-none-match"] == tag {
+			return send(304, "", "ETag", tag) // no body: the client already has it
+		}
+		return send(200, jsonOf(item), "ETag", tag, "Cache-Control", "private, max-age=0, must-revalidate")
+	case "PUT":
+		if expected, has := req.Headers["if-match"]; has && expected != etagOf(item) {
+			return fail(412, "item changed since you read it")
+		}
+		if !req.JSONOK {
+			return fail(400, "malformed JSON")
+		}
+		if req.Name == nil || strings.TrimSpace(*req.Name) == "" {
+			return fail(422, "name is required")
+		}
+		updated := Item{id, *req.Name, item.Version + 1}
+		s.items[id] = updated
+		return send(200, jsonOf(updated), "ETag", etagOf(updated))
+	case "DELETE":
+		delete(s.items, id)
+		return send(204, "")
+	}
+	return fail(405, "method not allowed", "Allow", "GET, PUT, DELETE")
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::{BTreeMap, HashMap};
+
+/// The HTTP layer (axum, actix, warp) decodes the body: json_ok is false for malformed JSON,
+/// and name is None unless the body has a string "name".
+struct Request<'a> { method: &'a str, path: &'a str, headers: HashMap<&'a str, &'a str>, json_ok: bool, name: Option<&'a str> }
+
+#[derive(Debug)]
+struct Response { status: u16, body: Option<String>, headers: HashMap<String, String> }
+
+#[derive(Clone)]
+struct Item { id: u32, name: String, version: u32 }
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c { '"' | '\\' => { out.push('\\'); out.push(c); } c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)), c => out.push(c) }
+    }
+    out + "\""
+}
+
+impl Item {
+    fn json(&self) -> String { format!("{{\"id\":{},\"name\":{},\"version\":{}}}", self.id, quote(&self.name), self.version) }
+
+    // std has no SHA-1, so the ETag is a stable 64-bit FNV-1a of the JSON; in production use a hash crate or a version counter.
+    fn etag(&self) -> String {
+        let h = self.json().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+        format!("\"{h:016x}\"")
+    }
+}
+
+fn send(status: u16, body: Option<String>, headers: &[(&str, &str)]) -> Response {
+    let mut h: HashMap<String, String> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    if body.is_some() { h.insert("Content-Type".into(), "application/json".into()); }
+    Response { status, body, headers: h }
+}
+
+fn error(status: u16, message: &str, headers: &[(&str, &str)]) -> Response { send(status, Some(format!("{{\"error\":{}}}", quote(message))), headers) }
+
+struct Items { items: BTreeMap<u32, Item>, next_id: u32 }
+
+impl Items {
+    fn new() -> Self { Self { items: BTreeMap::new(), next_id: 1 } }
+
+    fn handle(&mut self, req: &Request) -> Response {
+        let Some(rest) = req.path.strip_prefix("/items") else { return error(404, "not found", &[]) };
+        let id = match rest {
+            "" => None,
+            r => match r.strip_prefix('/').filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+                Some(d) => match d.parse::<u32>() { Ok(n) => Some(n), Err(_) => return error(404, "not found", &[]) },
+                None => return error(404, "not found", &[]),
+            },
+        };
+        let Some(id) = id else {                                                    // collection: /items
+            return match req.method {
+                "GET" => send(200, Some(format!("[{}]", self.items.values().map(Item::json).collect::<Vec<_>>().join(","))), &[]),
+                "POST" => {
+                    if !req.headers.get("content-type").is_some_and(|t| t.starts_with("application/json")) { return error(415, "send application/json", &[]); }
+                    if !req.json_ok { return error(400, "malformed JSON", &[]); }
+                    let Some(name) = req.name.filter(|n| !n.trim().is_empty()) else { return error(422, "name is required", &[]) };
+                    if self.items.values().any(|i| i.name == name) { return error(409, "name already exists", &[]); }
+                    let item = Item { id: self.next_id, name: name.to_string(), version: 1 };
+                    self.next_id += 1;
+                    let (location, etag) = (format!("/items/{}", item.id), item.etag());
+                    let response = send(201, Some(item.json()), &[("Location", &location), ("ETag", &etag)]);
+                    self.items.insert(item.id, item);
+                    response
+                }
+                _ => error(405, "method not allowed", &[("Allow", "GET, POST")]),
+            };
+        };
+        let Some(item) = self.items.get(&id).cloned() else { return error(404, "not found", &[]) };   // single item: /items/:id
+        match req.method {
+            "GET" => {
+                let tag = item.etag();
+                if req.headers.get("if-none-match") == Some(&tag.as_str()) { return send(304, None, &[("ETag", &tag)]); }   // no body: the client already has it
+                send(200, Some(item.json()), &[("ETag", &tag), ("Cache-Control", "private, max-age=0, must-revalidate")])
+            }
+            "PUT" => {
+                if req.headers.get("if-match").is_some_and(|expected| *expected != item.etag()) { return error(412, "item changed since you read it", &[]); }
+                if !req.json_ok { return error(400, "malformed JSON", &[]); }
+                let Some(name) = req.name.filter(|n| !n.trim().is_empty()) else { return error(422, "name is required", &[]) };
+                let updated = Item { id, name: name.to_string(), version: item.version + 1 };
+                let etag = updated.etag();
+                let response = send(200, Some(updated.json()), &[("ETag", &etag)]);
+                self.items.insert(id, updated);
+                response
+            }
+            "DELETE" => { self.items.remove(&id); send(204, None, &[]) }
+            _ => error(405, "method not allowed", &[("Allow", "GET, PUT, DELETE")]),
+        }
+    }
+}
+```
+:::
 
 Three details worth saying out loud. The `ETag` is a hash of the representation, so it changes exactly when the content does; strong validators are compared byte for byte. A `304` has no body, which is the saving: for a large JSON document the client sends a few hundred bytes and receives a few hundred bytes back. And `If-Match` on `PUT` is optimistic concurrency control over plain HTTP: two editors read version A, the first saves (`A` becomes `B`), and the second's `If-Match: A` now fails with `412`, so the second user is told to reload instead of overwriting the first user's work.
 
@@ -196,6 +531,7 @@ minutes: 30
 
 ### Cursor (keyset) pagination
 
+:::nodejs
 ```ts
 type Order = { id: number; createdAt: number; status: 'paid' | 'open' };
 
@@ -226,6 +562,194 @@ function listOrders(all: Order[], opts: { limit: number; cursor?: string }) {
   return { data, nextCursor: hasMore ? encodeCursor(data[data.length - 1]) : null };
 }
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.stream.*;
+
+record Order(long id, long createdAt, String status) {}
+
+record Page(List<Order> data, String nextCursor) {}
+
+final class Orders {
+    // A cursor is opaque to clients: base64 of the last seen sort key and id (never expose the raw shape in the contract).
+    static String encodeCursor(Order o) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(("[" + o.createdAt() + "," + o.id() + "]").getBytes(StandardCharsets.UTF_8));
+    }
+
+    static long[] decodeCursor(String c) {
+        try {
+            String v = new String(Base64.getUrlDecoder().decode(c), StandardCharsets.UTF_8);
+            if (!v.startsWith("[") || !v.endsWith("]")) throw new IllegalArgumentException();
+            String[] parts = v.substring(1, v.length() - 1).split(",");
+            if (parts.length != 2) throw new IllegalArgumentException();
+            return new long[]{Long.parseLong(parts[0]), Long.parseLong(parts[1])};
+        } catch (IllegalArgumentException e) { throw new IllegalArgumentException("bad cursor"); }
+    }
+
+    // Newest first. Equivalent SQL:
+    //   SELECT * FROM orders
+    //   WHERE (created_at, id) < ($1, $2)       -- row-value comparison, served by an index on (created_at, id)
+    //   ORDER BY created_at DESC, id DESC
+    //   LIMIT $3 + 1;                           -- fetch one extra row to learn whether there is a next page
+    static Page listOrders(List<Order> all, int limitRequested, String cursor) {
+        int limit = Math.min(Math.max(limitRequested, 1), 100);                      // always clamp the page size
+        Comparator<Order> newestFirst = Comparator.comparingLong(Order::createdAt).thenComparingLong(Order::id).reversed();
+        Stream<Order> rows = all.stream().sorted(newestFirst);
+        if (cursor != null) {
+            long[] c = decodeCursor(cursor);
+            rows = rows.filter(o -> o.createdAt() < c[0] || (o.createdAt() == c[0] && o.id() < c[1]));
+        }
+        List<Order> page = rows.limit(limit + 1L).toList();
+        boolean hasMore = page.size() > limit;
+        List<Order> data = page.subList(0, Math.min(limit, page.size()));
+        return new Page(data, hasMore ? encodeCursor(data.get(data.size() - 1)) : null);
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"sort"
+)
+
+type Order struct {
+	ID        int64  `json:"id"`
+	CreatedAt int64  `json:"createdAt"`
+	Status    string `json:"status"`
+}
+
+type Page struct {
+	Data       []Order `json:"data"`
+	NextCursor *string `json:"nextCursor"`
+}
+
+// A cursor is opaque to clients: base64 of the last seen sort key and id (never expose the raw shape in the contract).
+func encodeCursor(o Order) string {
+	b, _ := json.Marshal([]int64{o.CreatedAt, o.ID})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeCursor(c string) (createdAt, id int64, err error) {
+	raw, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil {
+		return 0, 0, errors.New("bad cursor")
+	}
+	var v []int64
+	if err := json.Unmarshal(raw, &v); err != nil || len(v) != 2 {
+		return 0, 0, errors.New("bad cursor")
+	}
+	return v[0], v[1], nil
+}
+
+// ListOrders returns newest first. Equivalent SQL:
+//
+//	SELECT * FROM orders
+//	WHERE (created_at, id) < ($1, $2)       -- row-value comparison, served by an index on (created_at, id)
+//	ORDER BY created_at DESC, id DESC
+//	LIMIT $3 + 1;                           -- fetch one extra row to learn whether there is a next page
+func ListOrders(all []Order, limit int, cursor string) (Page, error) {
+	limit = min(max(limit, 1), 100) // always clamp the page size
+	sorted := append([]Order(nil), all...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].CreatedAt > sorted[j].CreatedAt || (sorted[i].CreatedAt == sorted[j].CreatedAt && sorted[i].ID > sorted[j].ID)
+	})
+	rows := sorted
+	if cursor != "" {
+		ts, id, err := decodeCursor(cursor)
+		if err != nil {
+			return Page{}, err
+		}
+		rows = nil
+		for _, o := range sorted {
+			if o.CreatedAt < ts || (o.CreatedAt == ts && o.ID < id) {
+				rows = append(rows, o)
+			}
+		}
+	}
+	page := rows[:min(len(rows), limit+1)]
+	hasMore := len(page) > limit
+	data := page[:min(len(page), limit)]
+	out := Page{Data: data}
+	if hasMore {
+		next := encodeCursor(data[len(data)-1])
+		out.NextCursor = &next
+	}
+	return out, nil
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Clone, Debug, PartialEq)]
+struct Order { id: i64, created_at: i64, status: &'static str }
+
+struct Page { data: Vec<Order>, next_cursor: Option<String> }
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+// Base64url without padding, by hand because std has no base64. In production use the `base64` crate.
+fn b64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() { out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char); }
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        acc = (acc << 6) | B64.iter().position(|&x| x == c)? as u32;
+        bits += 6;
+        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); acc &= (1 << bits) - 1; }
+    }
+    Some(out)
+}
+
+// A cursor is opaque to clients: base64 of the last seen sort key and id (never expose the raw shape in the contract).
+fn encode_cursor(o: &Order) -> String { b64_encode(format!("[{},{}]", o.created_at, o.id).as_bytes()) }
+
+fn decode_cursor(c: &str) -> Result<(i64, i64), String> {
+    let bad = || "bad cursor".to_string();
+    let text = String::from_utf8(b64_decode(c).ok_or_else(bad)?).map_err(|_| bad())?;
+    let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).ok_or_else(bad)?;
+    let (a, b) = inner.split_once(',').ok_or_else(bad)?;
+    Ok((a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?))
+}
+
+// Newest first. Equivalent SQL:
+//   SELECT * FROM orders
+//   WHERE (created_at, id) < ($1, $2)       -- row-value comparison, served by an index on (created_at, id)
+//   ORDER BY created_at DESC, id DESC
+//   LIMIT $3 + 1;                           -- fetch one extra row to learn whether there is a next page
+fn list_orders(all: &[Order], limit: usize, cursor: Option<&str>) -> Result<Page, String> {
+    let limit = limit.clamp(1, 100);                                              // always clamp the page size
+    let mut rows: Vec<Order> = all.to_vec();
+    rows.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+    if let Some(c) = cursor {
+        let (ts, id) = decode_cursor(c)?;
+        rows.retain(|o| o.created_at < ts || (o.created_at == ts && o.id < id));
+    }
+    rows.truncate(limit + 1);
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_cursor = has_more.then(|| encode_cursor(rows.last().unwrap()));
+    Ok(Page { data: rows, next_cursor })
+}
+```
+:::
 
 The tie-breaker (`id`) is essential: `created_at` alone is not unique, and rows with equal timestamps would be skipped or repeated across page boundaries. Because the query is "everything after this key", inserts at the head and deletions elsewhere do not disturb the pages already read, and the database seeks directly to the key through the index, so every page costs about the same. The price is that you can only go forward and back, not jump to an arbitrary page, and the sort order must be deterministic and match an index. A typical response is `{ "data": [...], "next_cursor": "..." }`, with a `Link: <...>; rel="next"` header as an optional extra.
 
@@ -242,6 +766,7 @@ Prefer evolving without breaking: add fields, never rename or remove, tolerate u
 
 ### One error shape
 
+:::nodejs
 ```ts
 type ApiError = {
   error: {
@@ -256,6 +781,66 @@ function validationError(requestId: string, details: { field: string; issue: str
   return { status: 422, body: { error: { code: 'validation_failed', message: 'The request body is invalid.', details, requestId } } };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+record Detail(String field, String issue) {}
+
+/** code is stable and machine-readable; message is human-readable and safe to show (never a stack trace). */
+record ApiError(String code, String message, List<Detail> details, String requestId) {}
+
+record Failure(int status, ApiError error) {}
+
+final class Errors {
+    static Failure validationError(String requestId, List<Detail> details) {
+        return new Failure(422, new ApiError("validation_failed", "The request body is invalid.", details, requestId));
+    }
+}
+```
+:::
+
+:::go
+```go
+type Detail struct {
+	Field string `json:"field"`
+	Issue string `json:"issue"`
+}
+
+// APIError: Code is stable and machine-readable; Message is human-readable and safe to show (never a stack trace).
+type APIError struct {
+	Code      string   `json:"code"`
+	Message   string   `json:"message"`
+	Details   []Detail `json:"details,omitempty"`
+	RequestID string   `json:"requestId"`
+}
+
+type ErrorEnvelope struct {
+	Error APIError `json:"error"`
+}
+
+func ValidationError(requestID string, details []Detail) (status int, body ErrorEnvelope) {
+	return 422, ErrorEnvelope{APIError{"validation_failed", "The request body is invalid.", details, requestID}}
+}
+```
+:::
+
+:::rust
+```rust
+struct Detail { field: String, issue: String }
+
+/// code is stable and machine-readable; message is human-readable and safe to show (never a stack trace).
+struct ApiError { code: &'static str, message: &'static str, details: Vec<Detail>, request_id: String }
+
+struct Failure { status: u16, error: ApiError }
+
+fn validation_error(request_id: &str, details: Vec<Detail>) -> Failure {
+    Failure { status: 422, error: ApiError { code: "validation_failed", message: "The request body is invalid.", details, request_id: request_id.to_string() } }
+}
+```
+:::
 
 Clients branch on `code`, not on `message` text or on the status alone. The same shape for 4xx and 5xx (a `500` returns the code `internal_error` and the request id, and the details go only to the logs) lets one error handler cover the whole SDK. The standard `application/problem+json` format (RFC 9457) defines a similar structure if you prefer an existing convention.
 
@@ -321,6 +906,7 @@ A salt is not secret; it only has to be unique and random (16 bytes or more). It
 
 ### A working implementation with Node's built-in scrypt
 
+:::nodejs
 ```ts
 import { randomBytes, scrypt as scryptCb, timingSafeEqual, type BinaryLike } from 'node:crypto';
 
@@ -349,11 +935,164 @@ export async function verifyPassword(password: string, stored: string): Promise<
 // Raise the cost over time: if the stored parameters are weaker than today's, rehash after a successful login.
 export const needsRehash = (stored: string) => Number(stored.split('$')[1]) < PARAMS.N;
 ```
+:::
+
+:::java
+```java
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.text.Normalizer;
+import java.util.Base64;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
+// scrypt and Argon2id need a third-party library on the JVM (Bouncy Castle, Spring Security's Argon2PasswordEncoder);
+// PBKDF2 is built in, and 600,000 iterations of HMAC-SHA256 is OWASP's minimum for it.
+final class Passwords {
+    static final int ITERATIONS = 600_000;
+    private static final int KEY_BITS = 256;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static byte[] pbkdf2(String password, byte[] salt, int iterations, int bits) {
+        char[] chars = Normalizer.normalize(password, Normalizer.Form.NFKC).toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(chars, salt, iterations, bits);
+        try { return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded(); }
+        catch (java.security.GeneralSecurityException e) { throw new IllegalStateException(e); }
+        finally { spec.clearPassword(); }
+    }
+
+    // Stored format: pbkdf2-sha256$iterations$salt(base64)$hash(base64); everything needed to verify is in the string.
+    static String hashPassword(String password, int iterations) {
+        byte[] salt = new byte[16];
+        RANDOM.nextBytes(salt);                                              // unique per password, from a CSPRNG
+        byte[] key = pbkdf2(password, salt, iterations, KEY_BITS);
+        return String.join("$", "pbkdf2-sha256", String.valueOf(iterations), Base64.getEncoder().encodeToString(salt), Base64.getEncoder().encodeToString(key));
+    }
+
+    static String hashPassword(String password) { return hashPassword(password, ITERATIONS); }
+
+    static boolean verifyPassword(String password, String stored) {
+        String[] p = stored.split("\\$");
+        if (p.length != 4 || !p[0].equals("pbkdf2-sha256")) return false;
+        try {
+            byte[] expected = Base64.getDecoder().decode(p[3]);
+            byte[] actual = pbkdf2(password, Base64.getDecoder().decode(p[2]), Integer.parseInt(p[1]), expected.length * 8);
+            return MessageDigest.isEqual(actual, expected);                  // constant-time compare
+        } catch (IllegalArgumentException e) { return false; }
+    }
+
+    // Raise the cost over time: if the stored parameters are weaker than today's, rehash after a successful login.
+    static boolean needsRehash(String stored) { return Integer.parseInt(stored.split("\\$")[1]) < ITERATIONS; }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"strconv"
+	"strings"
+)
+
+// scrypt and Argon2id live in golang.org/x/crypto; PBKDF2 is in the standard library (Go 1.24+), and
+// 600,000 iterations of HMAC-SHA256 is OWASP's minimum for it.
+const Iterations = 600_000
+const keyLen = 32
+
+// normalize should apply NFKC with golang.org/x/text/unicode/norm (norm.NFKC.String), which is not in the standard library.
+func normalize(s string) string { return s }
+
+// HashPassword's stored format is pbkdf2-sha256$iterations$salt(base64)$hash(base64); everything needed to verify is in the string.
+func HashPassword(password string, iterations int) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil { // unique per password, from a CSPRNG
+		return "", err
+	}
+	key, err := pbkdf2.Key(sha256.New, normalize(password), salt, iterations, keyLen)
+	if err != nil {
+		return "", err
+	}
+	enc := base64.StdEncoding.EncodeToString
+	return strings.Join([]string{"pbkdf2-sha256", strconv.Itoa(iterations), enc(salt), enc(key)}, "$"), nil
+}
+
+func VerifyPassword(password, stored string) bool {
+	p := strings.Split(stored, "$")
+	if len(p) != 4 || p[0] != "pbkdf2-sha256" {
+		return false
+	}
+	iterations, err1 := strconv.Atoi(p[1])
+	salt, err2 := base64.StdEncoding.DecodeString(p[2])
+	expected, err3 := base64.StdEncoding.DecodeString(p[3])
+	if err1 != nil || err2 != nil || err3 != nil || iterations < 1 || len(expected) == 0 {
+		return false
+	}
+	actual, err := pbkdf2.Key(sha256.New, normalize(password), salt, iterations, len(expected))
+	return err == nil && subtle.ConstantTimeCompare(actual, expected) == 1 // constant-time compare
+}
+
+// NeedsRehash: raise the cost over time. If the stored parameters are weaker than today's, rehash after a successful login.
+func NeedsRehash(stored string) bool {
+	n, err := strconv.Atoi(strings.Split(stored, "$")[1])
+	return err != nil || n < Iterations
+}
+```
+:::
+
+:::rust
+```rust
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use subtle::ConstantTimeEq;
+use unicode_normalization::UnicodeNormalization;
+
+const LOG_N: u8 = 15;   // N = 2^15: about 32 MiB of memory per hash; tune it to ~100 ms
+const R: u32 = 8;
+const P: u32 = 1;
+const KEY_LEN: usize = 32;
+
+fn derive(password: &str, salt: &[u8], log_n: u8, r: u32, p: u32, len: usize) -> Result<Vec<u8>, String> {
+    let params = scrypt::Params::new(log_n, r, p, len).map_err(|e| e.to_string())?;
+    let mut key = vec![0u8; len];
+    let normalized: String = password.nfkc().collect();
+    scrypt::scrypt(normalized.as_bytes(), salt, &params, &mut key).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+// Stored format: scrypt$N$r$p$salt(base64)$hash(base64); everything needed to verify is in the string.
+fn hash_password(password: &str, log_n: u8) -> String {
+    let mut salt = [0u8; 16];
+    getrandom::getrandom(&mut salt).expect("the OS random source is available");   // unique per password, from a CSPRNG
+    let key = derive(password, &salt, log_n, R, P, KEY_LEN).expect("valid scrypt parameters");
+    format!("scrypt${}${R}${P}${}${}", 1u64 << log_n, B64.encode(salt), B64.encode(key))
+}
+
+fn verify_password(password: &str, stored: &str) -> bool {
+    let p: Vec<&str> = stored.split('$').collect();
+    let [alg, n, r, par, salt, hash] = p[..] else { return false };
+    if alg != "scrypt" { return false; }
+    let (Ok(n), Ok(r), Ok(par), Ok(salt), Ok(expected)) = (n.parse::<u64>(), r.parse::<u32>(), par.parse::<u32>(), B64.decode(salt), B64.decode(hash)) else { return false };
+    if !n.is_power_of_two() || n < 2 || expected.is_empty() { return false; }
+    let Ok(actual) = derive(password, &salt, n.trailing_zeros() as u8, r, par, expected.len()) else { return false };
+    actual.ct_eq(&expected).into()   // constant-time compare
+}
+
+// Raise the cost over time: if the stored parameters are weaker than today's, rehash after a successful login.
+fn needs_rehash(stored: &str) -> bool {
+    stored.split('$').nth(1).and_then(|n| n.parse::<u64>().ok()).is_none_or(|n| n < 1u64 << LOG_N)
+}
+```
+:::
 
 Notes on the choices: `scrypt` is built into Node, so there is nothing to install; bcrypt (a native or pure-JS package) and Argon2id (the current recommendation of the OWASP guidance, via an `argon2` package) work the same way and store their parameters and salt inside the encoded string. `timingSafeEqual` takes the same time whether the first or the last byte differs, which removes the signal that `===` leaks (it returns at the first differing byte); it requires equal lengths, hence the length check. Normalizing Unicode (`NFKC`) makes the same visible password hash identically across keyboards. Bcrypt silently ignores everything after 72 bytes, so with bcrypt pre-hash or limit the length; with any scheme, cap the maximum accepted length (for example 1,024 characters) so nobody can send a megabyte password to burn CPU.
 
 ### The login endpoint around the hash
 
+:::nodejs
 ```ts
 type User = { id: string; email: string; passwordHash: string };
 
@@ -367,6 +1106,88 @@ export async function login(findUser: (email: string) => Promise<User | undefine
   return { ok: true as const, userId: user.id };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.function.Function;
+
+record User(String id, String email, String passwordHash) {}
+
+record LoginResult(boolean ok, String error, String userId) {}
+
+final class Login {
+    // A dummy hash for unknown emails, so that "no such user" takes about as long as "wrong password".
+    private static final String DUMMY_HASH = Passwords.hashPassword("dummy-password-for-timing");   // computed once, at class load
+
+    static LoginResult login(Function<String, User> findUser, String email, String password) {
+        User user = findUser.apply(email.trim().toLowerCase());
+        boolean ok = Passwords.verifyPassword(password, user != null ? user.passwordHash() : DUMMY_HASH);
+        if (user == null || !ok) return new LoginResult(false, "Invalid email or password", null);   // one message for both cases
+        return new LoginResult(true, null, user.id());
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"strings"
+	"sync"
+)
+
+type User struct{ ID, Email, PasswordHash string }
+
+type LoginResult struct {
+	OK     bool
+	Error  string
+	UserID string
+}
+
+// A dummy hash for unknown emails, so that "no such user" takes about as long as "wrong password".
+var dummyHash = sync.OnceValue(func() string {
+	h, _ := HashPassword("dummy-password-for-timing", Iterations) // computed once, on first use
+	return h
+})
+
+func Login(findUser func(email string) *User, email, password string) LoginResult {
+	user := findUser(strings.ToLower(strings.TrimSpace(email)))
+	stored := dummyHash()
+	if user != nil {
+		stored = user.PasswordHash
+	}
+	ok := VerifyPassword(password, stored)
+	if user == nil || !ok {
+		return LoginResult{Error: "Invalid email or password"} // one message for both cases
+	}
+	return LoginResult{OK: true, UserID: user.ID}
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::LazyLock;
+
+struct User { id: String, password_hash: String }
+
+#[derive(Debug, PartialEq)]
+struct LoginResult { ok: bool, error: Option<&'static str>, user_id: Option<String> }
+
+// A dummy hash for unknown emails, so that "no such user" takes about as long as "wrong password".
+static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| hash_password("dummy-password-for-timing", LOG_N));   // computed once, on first use
+
+fn login(find_user: impl Fn(&str) -> Option<User>, email: &str, password: &str) -> LoginResult {
+    let user = find_user(&email.trim().to_lowercase());
+    let ok = verify_password(password, user.as_ref().map_or(DUMMY_HASH.as_str(), |u| u.password_hash.as_str()));
+    match user {
+        Some(u) if ok => LoginResult { ok: true, error: None, user_id: Some(u.id) },
+        _ => LoginResult { ok: false, error: Some("Invalid email or password"), user_id: None },   // one message for both cases
+    }
+}
+```
+:::
 
 Without the dummy hash, an unknown email returns in a millisecond and a known one in about 100 ms, so an attacker can list which emails have accounts. A single generic message (the same status, body and timing) is the same idea on the wire.
 
@@ -431,6 +1252,7 @@ On login the server creates a random, unguessable session id (128 bits or more f
 
 A JWT is three base64url parts: a header (`{"alg":"HS256","typ":"JWT"}`), a payload of claims (`sub` subject, `iat` issued at, `exp` expiry, `iss` issuer, `aud` audience, plus your own such as `role`) and a signature over `header.payload`. The payload is encoded, not encrypted: anyone can read it, so keep secrets out. The signature proves it was issued by a holder of the key and not changed.
 
+:::nodejs
 ```ts
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
@@ -461,6 +1283,219 @@ export function verifyJwt(token: string, secret: string, expected: { iss: string
   return claims;
 }
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+record Claims(String sub, String role, long exp, long iat, String iss, String aud) {}
+
+record Expected(String iss, String aud) {}
+
+final class JwtException extends Exception {
+    JwtException(String message) { super(message); }
+}
+
+final class Jwt {
+    private static final Base64.Encoder ENC = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder DEC = Base64.getUrlDecoder();
+
+    private static String b64(byte[] data) { return ENC.encodeToString(data); }
+    private static String b64(String text) { return b64(text.getBytes(StandardCharsets.UTF_8)); }
+
+    private static byte[] sign(String input, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return mac.doFinal(input.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException e) { throw new IllegalStateException(e); }
+    }
+
+    static String signJwt(String sub, String role, String iss, String aud, String secret, long ttlSeconds, long nowMs) {
+        long iat = nowMs / 1000;
+        String header = b64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        String payload = b64("{\"sub\":" + Json.quote(sub) + ",\"role\":" + Json.quote(role) + ",\"iss\":" + Json.quote(iss) + ",\"aud\":" + Json.quote(aud)
+            + ",\"iat\":" + iat + ",\"exp\":" + (iat + ttlSeconds) + "}");
+        return header + "." + payload + "." + b64(sign(header + "." + payload, secret));
+    }
+
+    static Claims verifyJwt(String token, String secret, Expected expected, long nowMs) throws JwtException {
+        String[] parts = token.split("\\.", -1);
+        if (parts.length != 3) throw new JwtException("malformed token");
+        try {
+            Map<String, Object> header = Json.parseFlat(new String(DEC.decode(parts[0]), StandardCharsets.UTF_8));
+            if (!"HS256".equals(header.get("alg"))) throw new JwtException("unexpected algorithm");   // pin it; never trust the token to choose ("none" dies here)
+            byte[] good = sign(parts[0] + "." + parts[1], secret);
+            byte[] given = DEC.decode(parts[2]);
+            if (!MessageDigest.isEqual(given, good)) throw new JwtException("bad signature");        // constant-time compare
+            Map<String, Object> c = Json.parseFlat(new String(DEC.decode(parts[1]), StandardCharsets.UTF_8));
+            if (!(c.get("exp") instanceof Long exp) || exp <= nowMs / 1000) throw new JwtException("token expired");
+            if (!expected.iss().equals(c.get("iss")) || !expected.aud().equals(c.get("aud"))) throw new JwtException("wrong issuer or audience");
+            return new Claims((String) c.get("sub"), (String) c.get("role"), exp, (Long) c.get("iat"), (String) c.get("iss"), (String) c.get("aud"));
+        } catch (IllegalArgumentException e) { throw new JwtException("malformed token"); }
+    }
+}
+
+/** A deliberately tiny reader for flat JSON objects of strings and integers, enough for JWT claims. Use Jackson or Nimbus in production. */
+final class Json {
+    static String quote(String s) { return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""; }
+
+    static Map<String, Object> parseFlat(String s) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        int[] i = {0};
+        expect(s, i, '{');
+        while (peek(s, i) != '}') {
+            String key = string(s, i);
+            expect(s, i, ':');
+            out.put(key, peek(s, i) == '"' ? string(s, i) : number(s, i));
+            if (peek(s, i) == ',') i[0]++;
+        }
+        expect(s, i, '}');
+        return out;
+    }
+
+    private static char peek(String s, int[] i) { while (i[0] < s.length() && s.charAt(i[0]) == ' ') i[0]++; if (i[0] >= s.length()) throw new IllegalArgumentException("unexpected end"); return s.charAt(i[0]); }
+    private static void expect(String s, int[] i, char c) { if (peek(s, i) != c) throw new IllegalArgumentException("expected " + c); i[0]++; }
+    private static String string(String s, int[] i) {
+        expect(s, i, '"');
+        StringBuilder b = new StringBuilder();
+        while (s.charAt(i[0]) != '"') { char c = s.charAt(i[0]++); b.append(c == '\\' ? s.charAt(i[0]++) : c); }
+        i[0]++;
+        return b.toString();
+    }
+    private static Long number(String s, int[] i) {
+        int start = i[0];
+        while (i[0] < s.length() && (Character.isDigit(s.charAt(i[0])) || s.charAt(i[0]) == '-')) i[0]++;
+        return Long.parseLong(s.substring(start, i[0]));
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+type Claims struct {
+	Sub  string `json:"sub"`
+	Role string `json:"role"`
+	Iss  string `json:"iss"`
+	Aud  string `json:"aud"`
+	Iat  int64  `json:"iat"`
+	Exp  *int64 `json:"exp"`
+}
+
+type Expected struct{ Iss, Aud string }
+
+var b64 = base64.RawURLEncoding
+
+func sign(input, secret string) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(input))
+	return mac.Sum(nil)
+}
+
+func SignJWT(sub, role, iss, aud, secret string, ttlSeconds, nowMs int64) string {
+	iat := nowMs / 1000
+	exp := iat + ttlSeconds
+	header := b64.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload, _ := json.Marshal(Claims{sub, role, iss, aud, iat, &exp})
+	body := header + "." + b64.EncodeToString(payload)
+	return body + "." + b64.EncodeToString(sign(body, secret))
+}
+
+func VerifyJWT(token, secret string, expected Expected, nowMs int64) (Claims, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return Claims{}, errors.New("malformed token")
+	}
+	rawHeader, err1 := b64.DecodeString(parts[0])
+	given, err2 := b64.DecodeString(parts[2])
+	rawClaims, err3 := b64.DecodeString(parts[1])
+	var header struct{ Alg string }
+	if err1 != nil || err2 != nil || err3 != nil || json.Unmarshal(rawHeader, &header) != nil {
+		return Claims{}, errors.New("malformed token")
+	}
+	if header.Alg != "HS256" { // pin it; never trust the token to choose ("none" dies here)
+		return Claims{}, errors.New("unexpected algorithm")
+	}
+	if !hmac.Equal(given, sign(parts[0]+"."+parts[1], secret)) { // constant-time compare
+		return Claims{}, errors.New("bad signature")
+	}
+	var claims Claims
+	if err := json.Unmarshal(rawClaims, &claims); err != nil {
+		return Claims{}, errors.New("malformed token")
+	}
+	if claims.Exp == nil || *claims.Exp <= nowMs/1000 {
+		return Claims{}, errors.New("token expired")
+	}
+	if claims.Iss != expected.Iss || claims.Aud != expected.Aud {
+		return Claims{}, errors.New("wrong issuer or audience")
+	}
+	return claims, nil
+}
+```
+:::
+
+:::rust
+```rust
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct Claims { sub: String, role: String, iss: String, aud: String, iat: i64, exp: Option<i64> }
+
+struct Expected<'a> { iss: &'a str, aud: &'a str }
+
+#[derive(Serialize)]
+struct Header { alg: &'static str, typ: &'static str }
+
+#[derive(Deserialize)]
+struct HeaderIn { alg: String }
+
+fn mac(input: &str, secret: &str) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(input.as_bytes());
+    mac
+}
+
+fn sign_jwt(sub: &str, role: &str, iss: &str, aud: &str, secret: &str, ttl_seconds: i64, now_ms: i64) -> String {
+    let iat = now_ms / 1000;
+    let header = B64.encode(serde_json::to_vec(&Header { alg: "HS256", typ: "JWT" }).unwrap());
+    let claims = Claims { sub: sub.into(), role: role.into(), iss: iss.into(), aud: aud.into(), iat, exp: Some(iat + ttl_seconds) };
+    let body = format!("{header}.{}", B64.encode(serde_json::to_vec(&claims).unwrap()));
+    format!("{body}.{}", B64.encode(mac(&body, secret).finalize().into_bytes()))
+}
+
+fn verify_jwt(token: &str, secret: &str, expected: &Expected, now_ms: i64) -> Result<Claims, &'static str> {
+    let parts: Vec<&str> = token.split('.').collect();
+    let [h, p, s] = parts[..] else { return Err("malformed token") };
+    let (Ok(raw_header), Ok(raw_claims), Ok(given)) = (B64.decode(h), B64.decode(p), B64.decode(s)) else { return Err("malformed token") };
+    let header: HeaderIn = serde_json::from_slice(&raw_header).map_err(|_| "malformed token")?;
+    if header.alg != "HS256" { return Err("unexpected algorithm"); }          // pin it; never trust the token to choose ("none" dies here)
+    if mac(&format!("{h}.{p}"), secret).verify_slice(&given).is_err() { return Err("bad signature"); }   // constant-time compare
+    let claims: Claims = serde_json::from_slice(&raw_claims).map_err(|_| "malformed token")?;
+    if claims.exp.is_none_or(|exp| exp <= now_ms / 1000) { return Err("token expired"); }
+    if claims.iss != expected.iss || claims.aud != expected.aud { return Err("wrong issuer or audience"); }
+    Ok(claims)
+}
+```
+:::
 
 The classic verification bugs: honoring `alg: none` (an unsigned token that the library accepts); accepting HS256 for a service that expects RS256, so the attacker signs with the public key used as an HMAC secret ("algorithm confusion"); skipping `exp`, `iss` or `aud` (a token meant for another service gets accepted); a weak or hard-coded secret (use 32 random bytes or more); and trusting `kid` or `jku` headers that point somewhere the attacker controls. In production use a maintained library (`jose`) and keep the same rules. For multiple services, sign with an asymmetric key (RS256, ES256 or EdDSA) so that only the auth service holds the private key and others verify with the public key (published at a JWKS endpoint, with rotation by `kid`).
 
@@ -479,6 +1514,7 @@ A single-server web app with a browser front end is usually best served by sessi
 
 ### Access token plus rotating refresh token
 
+:::nodejs
 ```ts
 import { createHash, randomBytes } from 'node:crypto';
 
@@ -510,6 +1546,194 @@ export class RefreshStore {
   logout(token: string) { const rec = this.byHash.get(sha256(token)); if (rec) this.revokedFamilies.add(rec.family); }
 }
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.*;
+
+final class RefreshStore {
+    private record RefreshRecord(String userId, String family, boolean used, long expiresAt) {}
+    record Rotated(String userId, String token) {}
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final Map<String, RefreshRecord> byHash = new HashMap<>();      // store only a hash, so a leaked table cannot be replayed
+    private final Set<String> revokedFamilies = new HashSet<>();
+
+    private static String sha256(String v) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(v.getBytes(StandardCharsets.UTF_8))); }
+        catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    private static String random(int bytes) {
+        byte[] b = new byte[bytes];
+        RANDOM.nextBytes(b);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
+    }
+
+    synchronized String issue(String userId, String family, long nowMs) {
+        String token = random(32);                                          // opaque: not a JWT, nothing to decode
+        byHash.put(sha256(token), new RefreshRecord(userId, family != null ? family : random(8), false, nowMs + 30L * 24 * 3600 * 1000));
+        return token;
+    }
+
+    // One use per token. Returns a new token in the same family, or throws.
+    synchronized Rotated rotate(String token, long nowMs) {
+        String key = sha256(token);
+        RefreshRecord rec = byHash.get(key);
+        if (rec == null || rec.expiresAt() <= nowMs || revokedFamilies.contains(rec.family())) throw new SecurityException("invalid refresh token");
+        if (rec.used()) {                                                   // an old token came back: someone has a copy
+            revokedFamilies.add(rec.family());                              // kill the whole chain; both parties must log in again
+            throw new SecurityException("refresh token reuse detected");
+        }
+        byHash.put(key, new RefreshRecord(rec.userId(), rec.family(), true, rec.expiresAt()));
+        return new Rotated(rec.userId(), issue(rec.userId(), rec.family(), nowMs));
+    }
+
+    synchronized void logout(String token) {
+        RefreshRecord rec = byHash.get(sha256(token));
+        if (rec != null) revokedFamilies.add(rec.family());
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"sync"
+)
+
+type refreshRecord struct {
+	userID, family string
+	used           bool
+	expiresAt      int64
+}
+
+type RefreshStore struct {
+	mu              sync.Mutex
+	byHash          map[string]*refreshRecord // store only a hash, so a leaked table cannot be replayed
+	revokedFamilies map[string]bool
+}
+
+func NewRefreshStore() *RefreshStore {
+	return &RefreshStore{byHash: map[string]*refreshRecord{}, revokedFamilies: map[string]bool{}}
+}
+
+func sha256Hex(v string) string { sum := sha256.Sum256([]byte(v)); return hex.EncodeToString(sum[:]) }
+
+func randomToken(n int) string {
+	b := make([]byte, n)
+	rand.Read(b) // crypto/rand: never math/rand for secrets
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// Issue starts a new family when family is empty.
+func (s *RefreshStore) Issue(userID, family string, nowMs int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.issue(userID, family, nowMs)
+}
+
+func (s *RefreshStore) issue(userID, family string, nowMs int64) string {
+	if family == "" {
+		family = randomToken(8)
+	}
+	token := randomToken(32) // opaque: not a JWT, nothing to decode
+	s.byHash[sha256Hex(token)] = &refreshRecord{userID, family, false, nowMs + 30*24*3600*1000}
+	return token
+}
+
+var (
+	ErrInvalidRefresh = errors.New("invalid refresh token")
+	ErrReuse          = errors.New("refresh token reuse detected")
+)
+
+// Rotate allows one use per token. It returns a new token in the same family, or an error.
+func (s *RefreshStore) Rotate(token string, nowMs int64) (userID, newToken string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byHash[sha256Hex(token)]
+	if !ok || rec.expiresAt <= nowMs || s.revokedFamilies[rec.family] {
+		return "", "", ErrInvalidRefresh
+	}
+	if rec.used { // an old token came back: someone has a copy
+		s.revokedFamilies[rec.family] = true // kill the whole chain; both parties must log in again
+		return "", "", ErrReuse
+	}
+	rec.used = true
+	return rec.userID, s.issue(rec.userID, rec.family, nowMs), nil
+}
+
+func (s *RefreshStore) Logout(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.byHash[sha256Hex(token)]; ok {
+		s.revokedFamilies[rec.family] = true
+	}
+}
+```
+:::
+
+:::rust
+```rust
+use sha2::Digest;
+use std::collections::{HashMap, HashSet};
+
+struct RefreshRecord { user_id: String, family: String, used: bool, expires_at: i64 }
+
+#[derive(Default)]
+struct RefreshStore {
+    by_hash: HashMap<String, RefreshRecord>,   // store only a hash, so a leaked table cannot be replayed
+    revoked_families: HashSet<String>,
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).expect("the OS random source is available");   // never a seeded PRNG for secrets
+    B64.encode(buf)
+}
+
+impl RefreshStore {
+    // Pass None to start a new family.
+    fn issue(&mut self, user_id: &str, family: Option<&str>, now_ms: i64) -> String {
+        let token = random_token(32);   // opaque: not a JWT, nothing to decode
+        let family = family.map_or_else(|| random_token(8), str::to_string);
+        let key = format!("{:x}", sha2::Sha256::digest(&token));
+        self.by_hash.insert(key, RefreshRecord { user_id: user_id.into(), family, used: false, expires_at: now_ms + 30 * 24 * 3600 * 1000 });
+        token
+    }
+
+    // One use per token. Returns the user and a new token in the same family, or an error.
+    fn rotate(&mut self, token: &str, now_ms: i64) -> Result<(String, String), &'static str> {
+        let key = format!("{:x}", sha2::Sha256::digest(token));
+        let rec = self.by_hash.get_mut(&key).ok_or("invalid refresh token")?;
+        if rec.expires_at <= now_ms || self.revoked_families.contains(&rec.family) { return Err("invalid refresh token"); }
+        if rec.used {                                          // an old token came back: someone has a copy
+            self.revoked_families.insert(rec.family.clone());  // kill the whole chain; both parties must log in again
+            return Err("refresh token reuse detected");
+        }
+        rec.used = true;
+        let (user, family) = (rec.user_id.clone(), rec.family.clone());
+        let next = self.issue(&user, Some(&family), now_ms);
+        Ok((user, next))
+    }
+
+    fn logout(&mut self, token: &str) {
+        let key = format!("{:x}", sha2::Sha256::digest(token));
+        if let Some(rec) = self.by_hash.get(&key) { self.revoked_families.insert(rec.family.clone()); }
+    }
+}
+```
+:::
 
 Why rotation matters: a refresh token that never changes is a 30-day password if it is stolen. With rotation, each use invalidates the old one. If the attacker refreshes first, the real user's next refresh presents an already-used token; if the user refreshes first, the attacker's copy is the stale one. Either way the reuse is visible, and revoking the family limits the damage to one access-token lifetime. Real clients also need a short grace window or request de-duplication, because two browser tabs can race to refresh at once and look like reuse.
 
@@ -521,6 +1745,7 @@ Why rotation matters: a refresh token that never changes is a 30-day password if
 
 ### Authorization: roles and permissions
 
+:::nodejs
 ```ts
 type Role = 'viewer' | 'editor' | 'admin';
 const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
@@ -539,6 +1764,102 @@ export function authorize(token: string | undefined, secret: string, permission:
   return can(claims.role as Role, permission) ? { status: 200, userId: claims.sub } : { status: 403 };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+
+final class Rbac {
+    enum Role { VIEWER, EDITOR, ADMIN }
+    record Decision(int status, String userId) {}   // 200, 401 or 403
+
+    private static final Map<Role, Set<String>> PERMISSIONS = Map.of(
+        Role.VIEWER, Set.of("article:read"),
+        Role.EDITOR, Set.of("article:read", "article:write"),
+        Role.ADMIN, Set.of("article:read", "article:write", "article:delete", "user:manage"));
+
+    static boolean can(Role role, String permission) { return PERMISSIONS.getOrDefault(role, Set.of()).contains(permission); }
+
+    // Authentication answers "who are you" (401 if unknown); authorization answers "may you" (403 if not).
+    static Decision authorize(String token, String secret, String permission, long nowMs) {
+        if (token == null || token.isEmpty()) return new Decision(401, null);
+        Claims claims;
+        try { claims = Jwt.verifyJwt(token, secret, new Expected("auth.example.com", "api.example.com"), nowMs); }
+        catch (JwtException e) { return new Decision(401, null); }
+        Role role;
+        try { role = Role.valueOf(claims.role().toUpperCase()); } catch (IllegalArgumentException e) { return new Decision(403, null); }   // an unknown role has no permissions
+        return can(role, permission) ? new Decision(200, claims.sub()) : new Decision(403, null);
+    }
+}
+```
+:::
+
+:::go
+```go
+type Role string
+
+var permissions = map[Role]map[string]bool{
+	"viewer": {"article:read": true},
+	"editor": {"article:read": true, "article:write": true},
+	"admin":  {"article:read": true, "article:write": true, "article:delete": true, "user:manage": true},
+}
+
+func Can(role Role, permission string) bool { return permissions[role][permission] } // an unknown role has no permissions
+
+type Decision struct {
+	Status int // 200, 401 or 403
+	UserID string
+}
+
+// Authorize: authentication answers "who are you" (401 if unknown); authorization answers "may you" (403 if not).
+func Authorize(token, secret, permission string, nowMs int64) Decision {
+	if token == "" {
+		return Decision{Status: 401}
+	}
+	claims, err := VerifyJWT(token, secret, Expected{"auth.example.com", "api.example.com"}, nowMs)
+	if err != nil {
+		return Decision{Status: 401}
+	}
+	if Can(Role(claims.Role), permission) {
+		return Decision{200, claims.Sub}
+	}
+	return Decision{Status: 403}
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role { Viewer, Editor, Admin }
+
+impl Role {
+    fn parse(s: &str) -> Option<Role> { match s { "viewer" => Some(Role::Viewer), "editor" => Some(Role::Editor), "admin" => Some(Role::Admin), _ => None } }
+
+    fn can(self, permission: &str) -> bool {
+        match self {
+            Role::Viewer => matches!(permission, "article:read"),
+            Role::Editor => matches!(permission, "article:read" | "article:write"),
+            Role::Admin => matches!(permission, "article:read" | "article:write" | "article:delete" | "user:manage"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Decision { status: u16, user_id: Option<String> }   // 200, 401 or 403
+
+// Authentication answers "who are you" (401 if unknown); authorization answers "may you" (403 if not).
+fn authorize(token: Option<&str>, secret: &str, permission: &str, now_ms: i64) -> Decision {
+    let Some(token) = token.filter(|t| !t.is_empty()) else { return Decision { status: 401, user_id: None } };
+    let Ok(claims) = verify_jwt(token, secret, &Expected { iss: "auth.example.com", aud: "api.example.com" }, now_ms) else { return Decision { status: 401, user_id: None } };
+    match Role::parse(&claims.role) {   // an unknown role has no permissions
+        Some(role) if role.can(permission) => Decision { status: 200, user_id: Some(claims.sub) },
+        _ => Decision { status: 403, user_id: None },
+    }
+}
+```
+:::
 
 Check permissions on the server for every request, close to the data, and deny by default (an unknown role has no permissions). Roles are coarse; add ownership checks for object-level rules ("an editor may change only their own articles"), because the most common real vulnerability is broken object-level authorization: `GET /orders/42` returning someone else's order because only authentication was checked. For finer needs, move to permissions or policy-based models (ABAC, relationship-based access control as in Zanzibar-style systems).
 
