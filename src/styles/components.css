@@ -1422,7 +1422,7 @@ button.action-card:hover {
   background: var(--due-soft);
 }
 
-/* ---------- Framework variants (React / Angular / Vue) ---------- */
+/* ---------- Variants (React / Angular / Vue, Node.js / Java / Go / Rust) ---------- */
 .fw-switch {
   display: flex;
   flex-wrap: wrap;
@@ -1471,7 +1471,11 @@ button.action-card:hover {
 
 .fw-scope[data-fw-active='react'] .fw[data-fw='react'],
 .fw-scope[data-fw-active='angular'] .fw[data-fw='angular'],
-.fw-scope[data-fw-active='vue'] .fw[data-fw='vue'] {
+.fw-scope[data-fw-active='vue'] .fw[data-fw='vue'],
+.fw-scope[data-fw-active='nodejs'] .fw[data-fw='nodejs'],
+.fw-scope[data-fw-active='java'] .fw[data-fw='java'],
+.fw-scope[data-fw-active='go'] .fw[data-fw='go'],
+.fw-scope[data-fw-active='rust'] .fw[data-fw='rust'] {
   display: block;
 }
 

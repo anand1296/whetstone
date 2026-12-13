@@ -244,6 +244,8 @@ func TestToolArgumentErrorsAreResultsTheModelCanRead(t *testing.T) {
 		{"get_question", `{}`, "id is required"},
 		{"get_question", `{"id":"missing"}`, "No question with id"},
 		{"get_question", `{"id":"debounce-search","framework":"svelte"}`, "framework must be"},
+		{"get_question", `{"id":"debounce-search","language":"python"}`, "language must be"},
+		{"get_question", `{"id":"debounce-search","framework":"react","language":"go"}`, "either framework or language"},
 	} {
 		text, isErr := resultText(t, call(t, srv, tc.tool, tc.args))
 		if !isErr || !strings.Contains(text, tc.want) {

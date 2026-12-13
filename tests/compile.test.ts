@@ -56,6 +56,16 @@ describe('compileContent', () => {
     assert.equal((html.match(/<section/g) ?? []).length, 2);
   });
 
+  it('supports backend language containers and refuses to mix them with framework containers', () => {
+    const source = answer() + '\n\n:::nodejs\n### Node.js\n\n```ts\nconst x = 1;\n```\n:::\n\n:::rust\n```rust\nlet x = 1;\n```\n:::\n';
+    const { answers } = compileContent([file(`## What is it?\n${source}`)]);
+    const html = answers.sec?.['q-one'] ?? '';
+    assert.match(html, /<section class="fw" data-fw="nodejs">/);
+    assert.match(html, /<section class="fw" data-fw="rust">[\s\S]*Rust/);
+    const mixed = answer() + '\n\n:::go\ntext\n:::\n\n:::react\ntext\n:::\n';
+    assert.throws(() => compileContent([file(`## What is it?\n${mixed}`)]), /cannot mix framework containers/);
+  });
+
   it('ignores ::: inside code fences and rejects misuse', () => {
     const fenced = answer() + '\n\n```text\n:::angular\n```\n';
     const html = compileContent([file(`## What is it?\n${fenced}`)]).answers.sec?.['q-one'] ?? '';

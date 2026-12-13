@@ -41,6 +41,8 @@ var Languages = map[string]Language{
 	// Backend, cloud and data (for full-stack topics).
 	"go":         {"go", "Go"},
 	"golang":     {"go", "Go"},
+	"rust":       {"rust", "Rust"},
+	"rs":         {"rust", "Rust"},
 	"java":       {"java", "Java"},
 	"sql":        {"sql", "SQL"},
 	"python":     {"python", "Python"},
