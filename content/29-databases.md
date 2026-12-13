@@ -134,6 +134,7 @@ I measured the hot spot: with four range shards, the newest 1,000 inserts (ids 9
 
 ### Consistent hashing
 
+:::nodejs
 ```js
 import { createHash } from 'node:crypto';
 const h32 = (s) => createHash('md5').update(s).digest().readUInt32BE(0);
@@ -152,6 +153,140 @@ class Ring {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.*;
+
+final class Ring {
+    private record Point(long pos, String node) {}
+
+    private final List<Point> ring = new ArrayList<>();
+    private final int vnodes;
+
+    Ring(List<String> nodes, int vnodes) {
+        this.vnodes = vnodes;
+        nodes.forEach(this::add);
+    }
+
+    static long h32(String s) {                                   // the first 4 bytes of MD5, as an unsigned big-endian number
+        try {
+            byte[] d = MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8));
+            return ((d[0] & 0xffL) << 24) | ((d[1] & 0xffL) << 16) | ((d[2] & 0xffL) << 8) | (d[3] & 0xffL);
+        } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+
+    synchronized void add(String node) {
+        for (int v = 0; v < vnodes; v++) ring.add(new Point(h32(node + "#" + v), node));
+        ring.sort(Comparator.comparingLong(Point::pos));
+    }
+
+    synchronized String get(String key) {                         // first node clockwise from the key's position
+        long p = h32(key);
+        int lo = 0, hi = ring.size();
+        while (lo < hi) { int mid = (lo + hi) >>> 1; if (ring.get(mid).pos() < p) lo = mid + 1; else hi = mid; }
+        return ring.get(lo % ring.size()).node();
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"fmt"
+	"sort"
+	"sync"
+)
+
+type point struct {
+	pos  uint32
+	node string
+}
+
+type Ring struct {
+	mu     sync.RWMutex
+	vnodes int
+	ring   []point
+}
+
+func h32(s string) uint32 { // the first 4 bytes of MD5, as an unsigned big-endian number
+	sum := md5.Sum([]byte(s))
+	return binary.BigEndian.Uint32(sum[:4])
+}
+
+func NewRing(nodes []string, vnodes int) *Ring {
+	r := &Ring{vnodes: vnodes}
+	for _, n := range nodes {
+		r.Add(n)
+	}
+	return r
+}
+
+func (r *Ring) Add(node string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for v := 0; v < r.vnodes; v++ {
+		r.ring = append(r.ring, point{h32(fmt.Sprintf("%s#%d", node, v)), node})
+	}
+	sort.Slice(r.ring, func(i, j int) bool { return r.ring[i].pos < r.ring[j].pos })
+}
+
+// Get returns the first node clockwise from the key's position.
+func (r *Ring) Get(key string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p := h32(key)
+	i := sort.Search(len(r.ring), func(i int) bool { return r.ring[i].pos >= p })
+	return r.ring[i%len(r.ring)].node
+}
+```
+:::
+
+:::rust
+```rust
+// std has no MD5, so this uses FNV-1a with a final mix: stable across runs and machines, unlike DefaultHasher.
+// In production use a well-tested hash (murmur3, xxhash) from a crate.
+fn h32(s: &str) -> u32 {
+    let mut h = s.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619));
+    h ^= h >> 16; h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13; h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
+
+struct Point { pos: u32, node: String }
+
+struct Ring { vnodes: usize, ring: Vec<Point> }
+
+impl Ring {
+    fn new(nodes: &[&str], vnodes: usize) -> Self {
+        let mut r = Ring { vnodes, ring: Vec::new() };
+        for n in nodes { r.add(n); }
+        r
+    }
+
+    fn add(&mut self, node: &str) {
+        for v in 0..self.vnodes {
+            self.ring.push(Point { pos: h32(&format!("{node}#{v}")), node: node.to_string() });
+        }
+        self.ring.sort_by_key(|p| p.pos);
+    }
+
+    // First node clockwise from the key's position.
+    fn get(&self, key: &str) -> &str {
+        let p = h32(key);
+        let i = self.ring.partition_point(|point| point.pos < p);   // binary search for the first position >= p
+        &self.ring[i % self.ring.len()].node
+    }
+}
+```
+:::
 
 Results for 10,000 keys, 4 shards to 5:
 

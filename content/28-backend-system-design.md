@@ -234,6 +234,7 @@ minutes: 16
 
 ### A working balancer in Node
 
+:::nodejs
 ```js
 import http from 'node:http';
 
@@ -267,6 +268,239 @@ function createBalancer(targets, strategy = 'round-robin') {
   return { server, check, pick };
 }
 ```
+:::
+
+:::java
+```java
+import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+enum Strategy { ROUND_ROBIN, LEAST_CONNECTIONS }
+
+final class Target {
+    final int port;
+    volatile boolean healthy = true;
+    final AtomicInteger active = new AtomicInteger();   // in-flight requests, for least-connections
+    Target(int port) { this.port = port; }
+}
+
+record Response(int status, String body) {}
+
+/** The network is injected so the policy can be tested: in production this wraps an HTTP client. */
+interface Upstream {
+    String forward(Target t, String path) throws IOException;
+    boolean healthCheck(Target t);
+}
+
+final class Balancer {
+    private final List<Target> targets;
+    private final Strategy strategy;
+    private final Upstream upstream;
+    private final AtomicInteger rr = new AtomicInteger();
+
+    Balancer(List<Target> targets, Strategy strategy, Upstream upstream) { this.targets = targets; this.strategy = strategy; this.upstream = upstream; }
+
+    Target pick() {
+        List<Target> live = targets.stream().filter(t -> t.healthy).toList();
+        if (live.isEmpty()) return null;
+        if (strategy == Strategy.LEAST_CONNECTIONS) {
+            Target best = live.get(0);
+            for (Target t : live) if (t.active.get() < best.active.get()) best = t;
+            return best;
+        }
+        return live.get(Math.floorMod(rr.getAndIncrement(), live.size()));
+    }
+
+    Response handle(String path) {
+        Target t = pick();
+        if (t == null) return new Response(503, "no healthy backend");
+        t.active.incrementAndGet();
+        try {
+            return new Response(200, upstream.forward(t, path));
+        } catch (IOException e) {
+            t.healthy = false;                                   // passive check: a failed request marks the target down
+            return new Response(502, "bad gateway");
+        } finally {
+            t.active.decrementAndGet();
+        }
+    }
+
+    /** Active check: run this on a timer, so a recovered target comes back without waiting for traffic. */
+    void check() { for (Target t : targets) t.healthy = upstream.healthCheck(t); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"sync"
+	"sync/atomic"
+)
+
+type Strategy int
+
+const (
+	RoundRobin Strategy = iota
+	LeastConnections
+)
+
+type Target struct {
+	Port    int
+	healthy atomic.Bool
+	Active  atomic.Int32 // in-flight requests, for least-connections
+}
+
+func NewTarget(port int) *Target {
+	t := &Target{Port: port}
+	t.healthy.Store(true)
+	return t
+}
+
+type Response struct {
+	Status int
+	Body   string
+}
+
+// Upstream is injected so the policy can be tested: in production it wraps an HTTP client.
+type Upstream interface {
+	Forward(t *Target, path string) (string, error)
+	HealthCheck(t *Target) bool
+}
+
+type Balancer struct {
+	targets  []*Target
+	strategy Strategy
+	upstream Upstream
+	rr       atomic.Uint64
+}
+
+func NewBalancer(targets []*Target, s Strategy, up Upstream) *Balancer {
+	return &Balancer{targets: targets, strategy: s, upstream: up}
+}
+
+func (b *Balancer) Pick() *Target {
+	var live []*Target
+	for _, t := range b.targets {
+		if t.healthy.Load() {
+			live = append(live, t)
+		}
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	if b.strategy == LeastConnections {
+		best := live[0]
+		for _, t := range live {
+			if t.Active.Load() < best.Active.Load() {
+				best = t
+			}
+		}
+		return best
+	}
+	return live[(b.rr.Add(1)-1)%uint64(len(live))]
+}
+
+func (b *Balancer) Handle(path string) Response {
+	t := b.Pick()
+	if t == nil {
+		return Response{503, "no healthy backend"}
+	}
+	t.Active.Add(1)
+	defer t.Active.Add(-1)
+	body, err := b.upstream.Forward(t, path)
+	if err != nil {
+		t.healthy.Store(false) // passive check: a failed request marks the target down
+		return Response{502, "bad gateway"}
+	}
+	return Response{200, body}
+}
+
+// Check is the active check: run it on a timer, so a recovered target comes back without waiting for traffic.
+func (b *Balancer) Check() {
+	var wg sync.WaitGroup
+	for _, t := range b.targets {
+		wg.Add(1)
+		go func() { defer wg.Done(); t.healthy.Store(b.upstream.HealthCheck(t)) }()
+	}
+	wg.Wait()
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Strategy { RoundRobin, LeastConnections }
+
+struct Target {
+    port: u16,
+    healthy: AtomicBool,
+    active: AtomicUsize, // in-flight requests, for least-connections
+}
+
+impl Target {
+    fn new(port: u16) -> Self { Self { port, healthy: AtomicBool::new(true), active: AtomicUsize::new(0) } }
+}
+
+#[derive(Debug, PartialEq)]
+struct Response { status: u16, body: String }
+
+/// The network is injected so the policy can be tested: in production this wraps an HTTP client.
+trait Upstream {
+    fn forward(&self, t: &Target, path: &str) -> Result<String, String>;
+    fn health_check(&self, t: &Target) -> bool;
+}
+
+struct Balancer<U: Upstream> {
+    targets: Vec<Target>,
+    strategy: Strategy,
+    upstream: U,
+    rr: AtomicUsize,
+}
+
+impl<U: Upstream> Balancer<U> {
+    fn new(targets: Vec<Target>, strategy: Strategy, upstream: U) -> Self {
+        Self { targets, strategy, upstream, rr: AtomicUsize::new(0) }
+    }
+
+    fn pick(&self) -> Option<&Target> {
+        let live: Vec<&Target> = self.targets.iter().filter(|t| t.healthy.load(Ordering::SeqCst)).collect();
+        if live.is_empty() {
+            return None;
+        }
+        if self.strategy == Strategy::LeastConnections {
+            return live.into_iter().min_by_key(|t| t.active.load(Ordering::SeqCst));
+        }
+        Some(live[self.rr.fetch_add(1, Ordering::SeqCst) % live.len()])
+    }
+
+    fn handle(&self, path: &str) -> Response {
+        let Some(t) = self.pick() else { return Response { status: 503, body: "no healthy backend".into() } };
+        t.active.fetch_add(1, Ordering::SeqCst);
+        let result = self.upstream.forward(t, path);
+        t.active.fetch_sub(1, Ordering::SeqCst);
+        match result {
+            Ok(body) => Response { status: 200, body },
+            Err(_) => {
+                t.healthy.store(false, Ordering::SeqCst); // passive check: a failed request marks the target down
+                Response { status: 502, body: "bad gateway".into() }
+            }
+        }
+    }
+
+    /// Active check: run this on a timer, so a recovered target comes back without waiting for traffic.
+    fn check(&self) {
+        for t in &self.targets {
+            t.healthy.store(self.upstream.health_check(t), Ordering::SeqCst);
+        }
+    }
+}
+```
+:::
 
 Run `setInterval(check, 5000)` in real use. I tested it with three backends: six requests were served `a b c a b c`; after backend `b` started returning `503` on `/health` and a check ran, traffic went `a c a c`; after it recovered, all three received traffic again; when I stopped backend `c` entirely, exactly one request failed with `502` (the passive check) and the following ones were served by the remaining backends. The least-connections picker chose a server with 1 active request over one with 5.
 
@@ -358,6 +592,7 @@ Authenticated users own their links; anonymous creation is possible but needs st
 
 Pick the number of characters from the base. Base62 (`0-9a-zA-Z`) gives `62^6` = 56.8 billion codes with 6 characters and `62^7` = 3.5 trillion with 7. Avoid base64's `+` and `/` in a path, and consider dropping look-alike characters (`0`, `O`, `l`, `1`) if people read codes aloud.
 
+:::nodejs
 ```ts
 const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
@@ -379,6 +614,102 @@ export function decodeBase62(s: string): bigint {
   return n;
 }
 ```
+:::
+
+:::java
+```java
+final class Base62 {
+    private static final String ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    static String encode(long n) {
+        if (n < 0) throw new IllegalArgumentException("negative id");
+        if (n == 0) return String.valueOf(ALPHABET.charAt(0));
+        StringBuilder out = new StringBuilder();
+        while (n > 0) { out.append(ALPHABET.charAt((int) (n % 62))); n /= 62; }
+        return out.reverse().toString();
+    }
+
+    static long decode(String s) {
+        long n = 0;
+        for (char ch : s.toCharArray()) {
+            int d = ALPHABET.indexOf(ch);
+            if (d < 0) throw new IllegalArgumentException("invalid character " + ch);
+            n = Math.addExact(Math.multiplyExact(n, 62L), d);   // throws instead of silently wrapping
+        }
+        return n;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"strings"
+)
+
+const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+func EncodeBase62(n uint64) string {
+	if n == 0 {
+		return string(alphabet[0])
+	}
+	var out []byte
+	for n > 0 {
+		out = append(out, alphabet[n%62])
+		n /= 62
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
+}
+
+func DecodeBase62(s string) (uint64, error) {
+	var n uint64
+	for _, ch := range s {
+		d := strings.IndexRune(alphabet, ch)
+		if d < 0 {
+			return 0, fmt.Errorf("invalid character %q", ch)
+		}
+		if n > (^uint64(0)-uint64(d))/62 { // would overflow 64 bits
+			return 0, fmt.Errorf("%q does not fit in 64 bits", s)
+		}
+		n = n*62 + uint64(d)
+	}
+	return n, nil
+}
+```
+:::
+
+:::rust
+```rust
+const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn encode_base62(mut n: u64) -> String {
+    if n == 0 {
+        return (ALPHABET[0] as char).to_string();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(ALPHABET[(n % 62) as usize]);
+        n /= 62;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}
+
+fn decode_base62(s: &str) -> Result<u64, String> {
+    let mut n: u64 = 0;
+    for ch in s.bytes() {
+        let d = ALPHABET.iter().position(|&c| c == ch).ok_or_else(|| format!("invalid character {}", ch as char))?;
+        n = n.checked_mul(62).and_then(|v| v.checked_add(d as u64)).ok_or_else(|| format!("{s} does not fit in 64 bits"))?;
+    }
+    Ok(n)
+}
+```
+:::
 
 Three strategies, and what each costs:
 
@@ -388,6 +719,7 @@ Three strategies, and what each costs:
 
 How to run the counter without a bottleneck: each application server asks a small coordinator (a database sequence, ZooKeeper, or Redis `INCRBY`) for a block of, say, 10,000 ids, then hands them out from memory. A crashed server wastes its unused block, which is irrelevant in a space of trillions, and the coordinator is touched once per 10,000 links.
 
+:::nodejs
 ```ts
 export class BlockAllocator {
   private next = 0n;
@@ -402,6 +734,88 @@ export class BlockAllocator {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.function.LongUnaryOperator;
+
+final class BlockAllocator {
+    private final LongUnaryOperator reserveBlock;   // atomically bumps the shared counter and returns the start of the block
+    private final long size;
+    private long next = 0, end = 0;
+
+    BlockAllocator(LongUnaryOperator reserveBlock, long size) { this.reserveBlock = reserveBlock; this.size = size; }
+
+    synchronized long nextId() {
+        if (next >= end) {                       // block exhausted: reserve another one from the shared counter
+            next = reserveBlock.applyAsLong(size);
+            end = next + size;
+        }
+        return next++;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sync"
+
+type BlockAllocator struct {
+	mu           sync.Mutex
+	reserveBlock func(size uint64) uint64 // atomically bumps the shared counter and returns the start of the block
+	size         uint64
+	next, end    uint64
+}
+
+func NewBlockAllocator(reserveBlock func(size uint64) uint64, size uint64) *BlockAllocator {
+	return &BlockAllocator{reserveBlock: reserveBlock, size: size}
+}
+
+func (a *BlockAllocator) NextID() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.next >= a.end { // block exhausted: reserve another one from the shared counter
+		a.next = a.reserveBlock(a.size)
+		a.end = a.next + a.size
+	}
+	id := a.next
+	a.next++
+	return id
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::Mutex;
+
+struct BlockAllocator<F: Fn(u64) -> u64> {
+    reserve_block: F, // atomically bumps the shared counter and returns the start of the block
+    size: u64,
+    range: Mutex<(u64, u64)>, // (next, end)
+}
+
+impl<F: Fn(u64) -> u64> BlockAllocator<F> {
+    fn new(reserve_block: F, size: u64) -> Self {
+        Self { reserve_block, size, range: Mutex::new((0, 0)) }
+    }
+
+    fn next_id(&self) -> u64 {
+        let mut r = self.range.lock().unwrap();
+        if r.0 >= r.1 {
+            // block exhausted: reserve another one from the shared counter
+            r.0 = (self.reserve_block)(self.size);
+            r.1 = r.0 + self.size;
+        }
+        let id = r.0;
+        r.0 += 1;
+        id
+    }
+}
+```
+:::
 
 ### Data model
 
@@ -505,6 +919,7 @@ Latency numbers move with hardware, but the ratios hold: memory is about 1,000 t
 
 Assumptions (always state them, and let the interviewer correct them): 50 million daily active users; each views 20 photos and uploads 0.1 photos on average per day; an uploaded photo averages 2 MB after compression, plus 200 KB of derived thumbnails and metadata; data is kept 5 years; every object is stored in 3 copies.
 
+:::nodejs
 ```ts
 const SECONDS_PER_DAY = 86_400;
 
@@ -524,6 +939,102 @@ export function estimate(a: {
   return { readQps, writeQps, peakReadQps, bytesPerDay, storageBytes, egressBitsPerSec, cacheBytes, servers };
 }
 ```
+:::
+
+:::java
+```java
+record Assumptions(double dau, double viewsPerUser, double uploadsPerUser,
+                   double photoBytes, double derivedBytes, double retentionYears,
+                   double replicas, double peakFactor, double perServerQps, double hotFraction) {}
+
+record Estimate(double readQps, double writeQps, double peakReadQps, double bytesPerDay, double storageBytes,
+                double egressBitsPerSec, double cacheBytes, long servers) {}
+
+final class Capacity {
+    private static final double SECONDS_PER_DAY = 86_400;
+
+    static Estimate estimate(Assumptions a) {
+        double readQps = a.dau() * a.viewsPerUser() / SECONDS_PER_DAY;
+        double writeQps = a.dau() * a.uploadsPerUser() / SECONDS_PER_DAY;
+        double peakReadQps = readQps * a.peakFactor();
+        double bytesPerDay = a.dau() * a.uploadsPerUser() * (a.photoBytes() + a.derivedBytes());
+        double storageBytes = bytesPerDay * 365 * a.retentionYears() * a.replicas();
+        double egressBitsPerSec = peakReadQps * a.derivedBytes() * 8;                      // a view usually serves the smaller derived image
+        double cacheBytes = a.dau() * a.viewsPerUser() * a.derivedBytes() * a.hotFraction(); // the hot slice of one day of views
+        long servers = (long) Math.ceil(peakReadQps / a.perServerQps());
+        return new Estimate(readQps, writeQps, peakReadQps, bytesPerDay, storageBytes, egressBitsPerSec, cacheBytes, servers);
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type Assumptions struct {
+	DAU, ViewsPerUser, UploadsPerUser float64
+	PhotoBytes, DerivedBytes          float64
+	RetentionYears, Replicas          float64
+	PeakFactor, PerServerQPS          float64
+	HotFraction                       float64
+}
+
+type Estimate struct {
+	ReadQPS, WriteQPS, PeakReadQPS, BytesPerDay float64
+	StorageBytes, EgressBitsPerSec, CacheBytes  float64
+	Servers                                     int
+}
+
+const secondsPerDay = 86_400
+
+func Estimates(a Assumptions) Estimate {
+	readQPS := a.DAU * a.ViewsPerUser / secondsPerDay
+	writeQPS := a.DAU * a.UploadsPerUser / secondsPerDay
+	peakReadQPS := readQPS * a.PeakFactor
+	bytesPerDay := a.DAU * a.UploadsPerUser * (a.PhotoBytes + a.DerivedBytes)
+	return Estimate{
+		ReadQPS: readQPS, WriteQPS: writeQPS, PeakReadQPS: peakReadQPS, BytesPerDay: bytesPerDay,
+		StorageBytes:     bytesPerDay * 365 * a.RetentionYears * a.Replicas,
+		EgressBitsPerSec: peakReadQPS * a.DerivedBytes * 8,                      // a view usually serves the smaller derived image
+		CacheBytes:       a.DAU * a.ViewsPerUser * a.DerivedBytes * a.HotFraction, // the hot slice of one day of views
+		Servers:          int(math.Ceil(peakReadQPS / a.PerServerQPS)),
+	}
+}
+```
+:::
+
+:::rust
+```rust
+const SECONDS_PER_DAY: f64 = 86_400.0;
+
+struct Assumptions {
+    dau: f64, views_per_user: f64, uploads_per_user: f64,
+    photo_bytes: f64, derived_bytes: f64, retention_years: f64,
+    replicas: f64, peak_factor: f64, per_server_qps: f64, hot_fraction: f64,
+}
+
+#[derive(Debug)]
+struct Estimate {
+    read_qps: f64, write_qps: f64, peak_read_qps: f64, bytes_per_day: f64,
+    storage_bytes: f64, egress_bits_per_sec: f64, cache_bytes: f64, servers: u64,
+}
+
+fn estimate(a: &Assumptions) -> Estimate {
+    let read_qps = a.dau * a.views_per_user / SECONDS_PER_DAY;
+    let write_qps = a.dau * a.uploads_per_user / SECONDS_PER_DAY;
+    let peak_read_qps = read_qps * a.peak_factor;
+    let bytes_per_day = a.dau * a.uploads_per_user * (a.photo_bytes + a.derived_bytes);
+    Estimate {
+        read_qps, write_qps, peak_read_qps, bytes_per_day,
+        storage_bytes: bytes_per_day * 365.0 * a.retention_years * a.replicas,
+        egress_bits_per_sec: peak_read_qps * a.derived_bytes * 8.0,               // a view usually serves the smaller derived image
+        cache_bytes: a.dau * a.views_per_user * a.derived_bytes * a.hot_fraction, // the hot slice of one day of views
+        servers: (peak_read_qps / a.per_server_qps).ceil() as u64,
+    }
+}
+```
+:::
 
 With the assumptions above and a peak factor of 3, a hot fraction of 20 percent, and 2,000 read requests per second per server:
 
@@ -614,6 +1125,7 @@ Then a load balancer (see the load balancer question) spreads requests, health c
 
 Target tracking, as used by Kubernetes' Horizontal Pod Autoscaler and AWS target tracking policies, scales proportionally: if the average CPU is 80 percent against a target of 50 percent, you need about 1.6 times as many instances.
 
+:::nodejs
 ```ts
 export type ScalerState = { instances: number; lastScaleOutAt: number; lastScaleInAt: number };
 
@@ -635,6 +1147,106 @@ export function step(
   return s;
 }
 ```
+:::
+
+:::java
+```java
+record ScalerState(int instances, long lastScaleOutAt, long lastScaleInAt) {}
+
+record ScalerConfig(double target, int min, int max, long scaleOutCooldownMs, long scaleInCooldownMs, double tolerance) {}
+
+final class Autoscaler {
+    static int desiredInstances(int current, double observed, double target, int min, int max) {
+        int raw = (int) Math.ceil(current * (observed / target));   // proportional control: the ceiling avoids undershooting
+        return Math.min(max, Math.max(min, raw));
+    }
+
+    // One decision per evaluation period, with asymmetric cooldowns: scale out quickly, scale in slowly.
+    static ScalerState step(ScalerState s, long now, double observedPerInstanceLoad, ScalerConfig cfg) {
+        double ratio = observedPerInstanceLoad / cfg.target();
+        if (Math.abs(1 - ratio) <= cfg.tolerance()) return s;       // within the dead band: do nothing (prevents flapping)
+        int desired = desiredInstances(s.instances(), observedPerInstanceLoad, cfg.target(), cfg.min(), cfg.max());
+        if (desired > s.instances() && now - s.lastScaleOutAt() >= cfg.scaleOutCooldownMs())
+            return new ScalerState(desired, now, s.lastScaleInAt());
+        if (desired < s.instances() && now - s.lastScaleInAt() >= cfg.scaleInCooldownMs() && now - s.lastScaleOutAt() >= cfg.scaleInCooldownMs())
+            return new ScalerState(desired, s.lastScaleOutAt(), now);
+        return s;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type ScalerState struct {
+	Instances      int
+	LastScaleOutAt int64
+	LastScaleInAt  int64
+}
+
+type ScalerConfig struct {
+	Target                               float64
+	Min, Max                             int
+	ScaleOutCooldownMs, ScaleInCooldownMs int64
+	Tolerance                            float64
+}
+
+func DesiredInstances(current int, observed, target float64, min, max int) int {
+	raw := int(math.Ceil(float64(current) * (observed / target))) // proportional control: the ceiling avoids undershooting
+	return int(math.Min(float64(max), math.Max(float64(min), float64(raw))))
+}
+
+// Step makes one decision per evaluation period, with asymmetric cooldowns: scale out quickly, scale in slowly.
+func Step(s ScalerState, now int64, observedPerInstanceLoad float64, cfg ScalerConfig) ScalerState {
+	ratio := observedPerInstanceLoad / cfg.Target
+	if math.Abs(1-ratio) <= cfg.Tolerance { // within the dead band: do nothing (prevents flapping)
+		return s
+	}
+	desired := DesiredInstances(s.Instances, observedPerInstanceLoad, cfg.Target, cfg.Min, cfg.Max)
+	if desired > s.Instances && now-s.LastScaleOutAt >= cfg.ScaleOutCooldownMs {
+		s.Instances, s.LastScaleOutAt = desired, now
+		return s
+	}
+	if desired < s.Instances && now-s.LastScaleInAt >= cfg.ScaleInCooldownMs && now-s.LastScaleOutAt >= cfg.ScaleInCooldownMs {
+		s.Instances, s.LastScaleInAt = desired, now
+		return s
+	}
+	return s
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScalerState { instances: u32, last_scale_out_at: i64, last_scale_in_at: i64 }
+
+struct ScalerConfig { target: f64, min: u32, max: u32, scale_out_cooldown_ms: i64, scale_in_cooldown_ms: i64, tolerance: f64 }
+
+fn desired_instances(current: u32, observed: f64, target: f64, min: u32, max: u32) -> u32 {
+    let raw = (current as f64 * (observed / target)).ceil() as u32; // proportional control: the ceiling avoids undershooting
+    raw.max(min).min(max)
+}
+
+// One decision per evaluation period, with asymmetric cooldowns: scale out quickly, scale in slowly.
+fn step(s: ScalerState, now: i64, observed_per_instance_load: f64, cfg: &ScalerConfig) -> ScalerState {
+    let ratio = observed_per_instance_load / cfg.target;
+    if (1.0 - ratio).abs() <= cfg.tolerance {
+        return s; // within the dead band: do nothing (prevents flapping)
+    }
+    let desired = desired_instances(s.instances, observed_per_instance_load, cfg.target, cfg.min, cfg.max);
+    if desired > s.instances && now - s.last_scale_out_at >= cfg.scale_out_cooldown_ms {
+        return ScalerState { instances: desired, last_scale_out_at: now, ..s };
+    }
+    if desired < s.instances && now - s.last_scale_in_at >= cfg.scale_in_cooldown_ms && now - s.last_scale_out_at >= cfg.scale_in_cooldown_ms {
+        return ScalerState { instances: desired, last_scale_in_at: now, ..s };
+    }
+    s
+}
+```
+:::
 
 Practical rules that the code reflects: use a dead band (the HPA default tolerance is 10 percent) so small oscillations do nothing; scale out fast and scale in slowly (a stabilization window, commonly several minutes), because the cost of too few instances is an outage and the cost of too many is a bit of money; clamp between a minimum (for availability, at least two across zones) and a maximum (to cap cost and protect downstreams, which also have limits).
 
@@ -730,6 +1342,7 @@ At read time, look up everyone the user follows, fetch each one's latest posts (
 
 ### The hybrid
 
+:::nodejs
 ```ts
 type Post = { id: number; authorId: number; at: number };
 
@@ -781,6 +1394,284 @@ export class FeedService {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.stream.*;
+
+record Post(long id, int authorId, long at) {}
+
+record Cursor(long at, long id) {}
+
+/** Not thread-safe on purpose: in production each user's timeline is a row in Redis or a wide-column store. */
+final class FeedService {
+    private static final Comparator<Post> NEWEST_FIRST = Comparator.comparingLong(Post::at).thenComparingLong(Post::id).reversed();
+
+    private final List<Post> posts = new ArrayList<>();                        // stands in for the posts store
+    private final Map<Integer, Set<Integer>> followers = new HashMap<>();      // author -> followers
+    private final Map<Integer, Set<Integer>> following = new HashMap<>();      // user -> followed authors
+    private final Map<Integer, List<Post>> timelines = new HashMap<>();        // pushed timelines (newest first), capped
+    private final Map<Integer, List<Post>> byAuthor = new HashMap<>();         // per-author recent posts (newest first)
+    private final int celebrityThreshold, timelineCap;
+    int pushWrites = 0;                                                        // counts timeline writes, to see the write amplification
+
+    FeedService(int celebrityThreshold, int timelineCap) { this.celebrityThreshold = celebrityThreshold; this.timelineCap = timelineCap; }
+
+    void follow(int user, int author) {
+        followers.computeIfAbsent(author, k -> new HashSet<>()).add(user);
+        following.computeIfAbsent(user, k -> new HashSet<>()).add(author);
+        if (!isCelebrity(author)) {                                            // backfill: the new follower should see the author's recent posts now
+            List<Post> mine = timelines.computeIfAbsent(user, k -> new ArrayList<>());
+            Set<Long> seen = mine.stream().map(Post::id).collect(Collectors.toSet());
+            for (Post p : byAuthor.getOrDefault(author, List.of())) if (!seen.contains(p.id())) mine.add(p);
+            mine.sort(NEWEST_FIRST);
+            trim(mine);
+        }
+    }
+
+    boolean isCelebrity(int author) { return followers.getOrDefault(author, Set.of()).size() >= celebrityThreshold; }
+
+    void publish(Post post) {
+        posts.add(post);
+        List<Post> own = byAuthor.computeIfAbsent(post.authorId(), k -> new ArrayList<>());
+        own.add(0, post);
+        trim(own);
+        if (isCelebrity(post.authorId())) return;                              // celebrities are merged at read time: no fan-out
+        for (int f : followers.getOrDefault(post.authorId(), Set.of())) {      // normal authors: push to every follower's timeline
+            List<Post> tl = timelines.computeIfAbsent(f, k -> new ArrayList<>());
+            tl.add(0, post);
+            trim(tl);
+            pushWrites++;
+        }
+    }
+
+    // Newest first. Cursor = the (at, id) of the last item already shown.
+    List<Post> feed(int user, int limit, Cursor cursor) {
+        Map<Long, Post> unique = new HashMap<>();                              // an author who became a celebrity may appear in both lists
+        for (Post p : timelines.getOrDefault(user, List.of())) unique.put(p.id(), p);
+        for (int a : following.getOrDefault(user, Set.of()))
+            if (isCelebrity(a)) for (Post p : byAuthor.getOrDefault(a, List.of())) unique.put(p.id(), p);
+        return unique.values().stream().sorted(NEWEST_FIRST)
+            .filter(p -> cursor == null || p.at() < cursor.at() || (p.at() == cursor.at() && p.id() < cursor.id()))
+            .limit(limit).collect(Collectors.toList());
+    }
+
+    int storedPosts() { return posts.size(); }
+
+    private void trim(List<Post> list) { while (list.size() > timelineCap) list.remove(list.size() - 1); }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+type Post struct {
+	ID       int64
+	AuthorID int
+	At       int64
+}
+
+type Cursor struct{ At, ID int64 }
+
+type set map[int]struct{}
+
+// FeedService is not thread-safe on purpose: in production each user's timeline is a row in Redis or a wide-column store.
+type FeedService struct {
+	celebrityThreshold, timelineCap int
+	posts                           []Post         // stands in for the posts store
+	followers                       map[int]set    // author -> followers
+	following                       map[int]set    // user -> followed authors
+	timelines                       map[int][]Post // pushed timelines (newest first), capped
+	byAuthor                        map[int][]Post // per-author recent posts (newest first)
+	PushWrites                      int            // counts timeline writes, to see the write amplification
+}
+
+func NewFeedService(celebrityThreshold, timelineCap int) *FeedService {
+	return &FeedService{celebrityThreshold: celebrityThreshold, timelineCap: timelineCap,
+		followers: map[int]set{}, following: map[int]set{}, timelines: map[int][]Post{}, byAuthor: map[int][]Post{}}
+}
+
+func newestFirst(ps []Post) {
+	sort.Slice(ps, func(i, j int) bool { return ps[i].At > ps[j].At || (ps[i].At == ps[j].At && ps[i].ID > ps[j].ID) })
+}
+
+func (s *FeedService) capped(ps []Post) []Post {
+	if len(ps) > s.timelineCap {
+		return ps[:s.timelineCap]
+	}
+	return ps
+}
+
+func (s *FeedService) Follow(user, author int) {
+	if s.followers[author] == nil {
+		s.followers[author] = set{}
+	}
+	if s.following[user] == nil {
+		s.following[user] = set{}
+	}
+	s.followers[author][user] = struct{}{}
+	s.following[user][author] = struct{}{}
+	if !s.IsCelebrity(author) { // backfill: the new follower should see the author's recent posts now
+		mine := s.timelines[user]
+		seen := map[int64]bool{}
+		for _, p := range mine {
+			seen[p.ID] = true
+		}
+		for _, p := range s.byAuthor[author] {
+			if !seen[p.ID] {
+				mine = append(mine, p)
+			}
+		}
+		newestFirst(mine)
+		s.timelines[user] = s.capped(mine)
+	}
+}
+
+func (s *FeedService) IsCelebrity(author int) bool { return len(s.followers[author]) >= s.celebrityThreshold }
+
+func (s *FeedService) Publish(post Post) {
+	s.posts = append(s.posts, post)
+	s.byAuthor[post.AuthorID] = s.capped(append([]Post{post}, s.byAuthor[post.AuthorID]...))
+	if s.IsCelebrity(post.AuthorID) { // celebrities are merged at read time: no fan-out
+		return
+	}
+	for f := range s.followers[post.AuthorID] { // normal authors: push to every follower's timeline
+		s.timelines[f] = s.capped(append([]Post{post}, s.timelines[f]...))
+		s.PushWrites++
+	}
+}
+
+// Feed returns newest first. Cursor = the (at, id) of the last item already shown; nil means the first page.
+func (s *FeedService) Feed(user, limit int, cursor *Cursor) []Post {
+	unique := map[int64]Post{} // an author who became a celebrity may appear in both lists
+	for _, p := range s.timelines[user] {
+		unique[p.ID] = p
+	}
+	for a := range s.following[user] {
+		if s.IsCelebrity(a) {
+			for _, p := range s.byAuthor[a] {
+				unique[p.ID] = p
+			}
+		}
+	}
+	merged := make([]Post, 0, len(unique))
+	for _, p := range unique {
+		merged = append(merged, p)
+	}
+	newestFirst(merged)
+	var page []Post
+	for _, p := range merged {
+		if cursor != nil && !(p.At < cursor.At || (p.At == cursor.At && p.ID < cursor.ID)) {
+			continue
+		}
+		if len(page) == limit {
+			break
+		}
+		page = append(page, p)
+	}
+	return page
+}
+
+func (s *FeedService) StoredPosts() int { return len(s.posts) }
+```
+:::
+
+:::rust
+```rust
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Post { id: u64, author_id: u32, at: u64 }
+
+#[derive(Clone, Copy)]
+struct Cursor { at: u64, id: u64 }
+
+fn newest_first(ps: &mut [Post]) {
+    ps.sort_by(|x, y| (y.at, y.id).cmp(&(x.at, x.id)));
+}
+
+/// Not thread-safe on purpose: in production each user's timeline is a row in Redis or a wide-column store.
+struct FeedService {
+    posts: Vec<Post>,                          // stands in for the posts store
+    followers: HashMap<u32, HashSet<u32>>,     // author -> followers
+    following: HashMap<u32, HashSet<u32>>,     // user -> followed authors
+    timelines: HashMap<u32, Vec<Post>>,        // pushed timelines (newest first), capped
+    by_author: HashMap<u32, Vec<Post>>,        // per-author recent posts (newest first)
+    celebrity_threshold: usize,
+    timeline_cap: usize,
+    push_writes: usize,                        // counts timeline writes, to see the write amplification
+}
+
+impl FeedService {
+    fn new(celebrity_threshold: usize, timeline_cap: usize) -> Self {
+        Self { posts: vec![], followers: HashMap::new(), following: HashMap::new(), timelines: HashMap::new(),
+               by_author: HashMap::new(), celebrity_threshold, timeline_cap, push_writes: 0 }
+    }
+
+    fn follow(&mut self, user: u32, author: u32) {
+        self.followers.entry(author).or_default().insert(user);
+        self.following.entry(user).or_default().insert(author);
+        if !self.is_celebrity(author) {        // backfill: the new follower should see the author's recent posts now
+            let cap = self.timeline_cap;
+            let mine = self.timelines.entry(user).or_default();
+            let seen: HashSet<u64> = mine.iter().map(|p| p.id).collect();
+            if let Some(recent) = self.by_author.get(&author) {
+                mine.extend(recent.iter().filter(|p| !seen.contains(&p.id)));
+            }
+            newest_first(mine);
+            mine.truncate(cap);
+        }
+    }
+
+    fn is_celebrity(&self, author: u32) -> bool {
+        self.followers.get(&author).map_or(0, |f| f.len()) >= self.celebrity_threshold
+    }
+
+    fn publish(&mut self, post: Post) {
+        self.posts.push(post);
+        let cap = self.timeline_cap;
+        let own = self.by_author.entry(post.author_id).or_default();
+        own.insert(0, post);
+        own.truncate(cap);
+        if self.is_celebrity(post.author_id) {
+            return;                            // celebrities are merged at read time: no fan-out
+        }
+        if let Some(fans) = self.followers.get(&post.author_id) {
+            for f in fans {                    // normal authors: push to every follower's timeline
+                let tl = self.timelines.entry(*f).or_default();
+                tl.insert(0, post);
+                tl.truncate(cap);
+                self.push_writes += 1;
+            }
+        }
+    }
+
+    // Newest first. Cursor = the (at, id) of the last item already shown.
+    fn feed(&self, user: u32, limit: usize, cursor: Option<Cursor>) -> Vec<Post> {
+        let mut unique: HashMap<u64, Post> = HashMap::new(); // an author who became a celebrity may appear in both lists
+        for p in self.timelines.get(&user).into_iter().flatten() {
+            unique.insert(p.id, *p);
+        }
+        for a in self.following.get(&user).into_iter().flatten().filter(|a| self.is_celebrity(**a)) {
+            for p in self.by_author.get(a).into_iter().flatten() {
+                unique.insert(p.id, *p);
+            }
+        }
+        let mut merged: Vec<Post> = unique.into_values().collect();
+        newest_first(&mut merged);
+        merged.into_iter()
+            .filter(|p| cursor.map_or(true, |c| p.at < c.at || (p.at == c.at && p.id < c.id)))
+            .take(limit).collect()
+    }
+
+    fn stored_posts(&self) -> usize { self.posts.len() }
+}
+```
+:::
 
 Three details matter. On `follow`, a push-only design would show nothing from the new followee until they post again, so the follower's timeline is backfilled from the author's recent posts (celebrities are pulled anyway). In the merge, the pushed list and the celebrity posts are both sorted newest first, so a real implementation does a k-way merge with a heap and stops after `limit` items instead of sorting everything; and a user who becomes a celebrity (crosses the threshold) already has posts that were pushed to followers earlier, so the read path deduplicates by post id. The threshold (for example 1 million followers, or a posting-rate times follower-count budget) is a tunable, and some systems also push to "active" followers of a celebrity only.
 
@@ -891,6 +1782,7 @@ Ordering needs a clear definition: messages within one chat are totally ordered 
 
 The network gives at-least-once delivery at best (clients retry), so make the effect idempotent: the unique key `(chatId, senderId, clientMsgId)` turns a retry into a no-op that returns the original `seq`. On the receiving side the client ignores any `seq` it has already stored and detects gaps (it has 118, then receives 121: ask for 119 and 120). This is the standard combination: at-least-once transport plus idempotent processing gives exactly-once effects.
 
+:::nodejs
 ```ts
 type Message = { chatId: string; seq: number; senderId: string; clientMsgId: string; body: string };
 
@@ -929,6 +1821,201 @@ export class ClientInbox {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+
+record Message(String chatId, long seq, String senderId, String clientMsgId, String body) {}
+
+record Appended(long seq, boolean duplicate) {}
+
+final class ChatStore {
+    private final Map<String, List<Message>> bySeq = new HashMap<>();   // chatId -> messages in seq order
+    private final Map<String, Long> dedupe = new HashMap<>();           // "chat|sender|clientMsgId" -> seq
+
+    // Idempotent append: the same clientMsgId always returns the same seq and never stores a second copy.
+    synchronized Appended append(String chatId, String senderId, String clientMsgId, String body) {
+        String key = chatId + "|" + senderId + "|" + clientMsgId;
+        Long existing = dedupe.get(key);
+        if (existing != null) return new Appended(existing, true);
+        List<Message> list = bySeq.computeIfAbsent(chatId, k -> new ArrayList<>());
+        long seq = list.size() + 1;                                     // in a real store: an atomic increment owned by the chat's partition
+        list.add(new Message(chatId, seq, senderId, clientMsgId, body));
+        dedupe.put(key, seq);
+        return new Appended(seq, false);
+    }
+
+    // "Send me everything after what I have", used by reconnect and by new devices.
+    synchronized List<Message> since(String chatId, long afterSeq, int limit) {
+        List<Message> list = bySeq.getOrDefault(chatId, List.of());
+        int from = (int) Math.min(afterSeq, list.size());               // seq is 1-based, so index == seq - 1
+        return List.copyOf(list.subList(from, Math.min(list.size(), from + limit)));
+    }
+}
+
+record Gap(long from, long to) {}
+
+// What the client does with an incoming message: store it, ignore repeats, and report gaps to repair.
+final class ClientInbox {
+    private final Map<Long, Message> have = new HashMap<>();
+    long lastContiguous = 0;
+
+    Optional<Gap> receive(Message m) {
+        have.put(m.seq(), m);
+        while (have.containsKey(lastContiguous + 1)) lastContiguous++;
+        long highest = Collections.max(have.keySet());
+        return highest > lastContiguous ? Optional.of(new Gap(lastContiguous + 1, highest - 1)) : Optional.empty();
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"sync"
+)
+
+type Message struct {
+	ChatID      string
+	Seq         int
+	SenderID    string
+	ClientMsgID string
+	Body        string
+}
+
+type ChatStore struct {
+	mu     sync.Mutex
+	bySeq  map[string][]Message // chatID -> messages in seq order
+	dedupe map[string]int       // "chat|sender|clientMsgID" -> seq
+}
+
+func NewChatStore() *ChatStore {
+	return &ChatStore{bySeq: map[string][]Message{}, dedupe: map[string]int{}}
+}
+
+// Append is idempotent: the same clientMsgID always returns the same seq and never stores a second copy.
+func (s *ChatStore) Append(chatID, senderID, clientMsgID, body string) (seq int, duplicate bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := fmt.Sprintf("%s|%s|%s", chatID, senderID, clientMsgID)
+	if existing, ok := s.dedupe[key]; ok {
+		return existing, true
+	}
+	seq = len(s.bySeq[chatID]) + 1 // in a real store: an atomic increment owned by the chat's partition
+	s.bySeq[chatID] = append(s.bySeq[chatID], Message{chatID, seq, senderID, clientMsgID, body})
+	s.dedupe[key] = seq
+	return seq, false
+}
+
+// Since answers "send me everything after what I have", used by reconnect and by new devices.
+func (s *ChatStore) Since(chatID string, afterSeq, limit int) []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.bySeq[chatID]
+	if afterSeq > len(list) { // seq is 1-based, so index == seq - 1
+		afterSeq = len(list)
+	}
+	end := min(len(list), afterSeq+limit)
+	return append([]Message(nil), list[afterSeq:end]...)
+}
+
+type Gap struct{ From, To int }
+
+// ClientInbox is what the client does with an incoming message: store it, ignore repeats, and report gaps to repair.
+type ClientInbox struct {
+	have           map[int]Message
+	LastContiguous int
+}
+
+func NewClientInbox() *ClientInbox { return &ClientInbox{have: map[int]Message{}} }
+
+func (c *ClientInbox) Receive(m Message) *Gap {
+	c.have[m.Seq] = m
+	for {
+		if _, ok := c.have[c.LastContiguous+1]; !ok {
+			break
+		}
+		c.LastContiguous++
+	}
+	highest := 0
+	for seq := range c.have {
+		highest = max(highest, seq)
+	}
+	if highest > c.LastContiguous {
+		return &Gap{c.LastContiguous + 1, highest - 1}
+	}
+	return nil
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Message { chat_id: String, seq: u64, sender_id: String, client_msg_id: String, body: String }
+
+#[derive(Default)]
+struct StoreInner {
+    by_seq: HashMap<String, Vec<Message>>,   // chat_id -> messages in seq order
+    dedupe: HashMap<String, u64>,            // "chat|sender|client_msg_id" -> seq
+}
+
+#[derive(Default)]
+struct ChatStore { inner: Mutex<StoreInner> }
+
+impl ChatStore {
+    // Idempotent append: the same client_msg_id always returns the same seq and never stores a second copy.
+    fn append(&self, chat_id: &str, sender_id: &str, client_msg_id: &str, body: &str) -> (u64, bool) {
+        let mut s = self.inner.lock().unwrap();
+        let key = format!("{chat_id}|{sender_id}|{client_msg_id}");
+        if let Some(&existing) = s.dedupe.get(&key) {
+            return (existing, true);
+        }
+        let list = s.by_seq.entry(chat_id.to_string()).or_default();
+        let seq = list.len() as u64 + 1; // in a real store: an atomic increment owned by the chat's partition
+        list.push(Message { chat_id: chat_id.into(), seq, sender_id: sender_id.into(), client_msg_id: client_msg_id.into(), body: body.into() });
+        s.dedupe.insert(key, seq);
+        (seq, false)
+    }
+
+    // "Send me everything after what I have", used by reconnect and by new devices.
+    fn since(&self, chat_id: &str, after_seq: usize, limit: usize) -> Vec<Message> {
+        let s = self.inner.lock().unwrap();
+        let list = s.by_seq.get(chat_id).map(Vec::as_slice).unwrap_or(&[]);
+        let from = after_seq.min(list.len()); // seq is 1-based, so index == seq - 1
+        list[from..list.len().min(from + limit)].to_vec()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Gap { from: u64, to: u64 }
+
+// What the client does with an incoming message: store it, ignore repeats, and report gaps to repair.
+#[derive(Default)]
+struct ClientInbox {
+    have: HashMap<u64, Message>,
+    last_contiguous: u64,
+}
+
+impl ClientInbox {
+    fn receive(&mut self, m: Message) -> Option<Gap> {
+        self.have.insert(m.seq, m);
+        while self.have.contains_key(&(self.last_contiguous + 1)) {
+            self.last_contiguous += 1;
+        }
+        let highest = *self.have.keys().max().unwrap();
+        (highest > self.last_contiguous).then(|| Gap { from: self.last_contiguous + 1, to: highest - 1 })
+    }
+}
+```
+:::
 
 The `since` call is why a stable, dense sequence per chat is so useful: every catch-up (reconnect, a second device, a gap) is the same query, and the client can render a "syncing" state without guessing.
 
@@ -1023,6 +2110,7 @@ Failures are handled per task: workers are stateless and tasks idempotent, so a 
 
 The player loads the manifest, which lists each rendition with its bandwidth. For each next segment it picks a rendition that it expects to download faster than it plays, using a throughput estimate and the current buffer level.
 
+:::nodejs
 ```ts
 export type Rendition = { name: string; kbps: number };
 export const LADDER: Rendition[] = [
@@ -1043,6 +2131,100 @@ export function ewma(previous: number | undefined, sample: number, alpha = 0.3):
   return previous === undefined ? sample : alpha * sample + (1 - alpha) * previous;   // smooth the noisy per-segment throughput
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+record Rendition(String name, int kbps) {}
+
+final class Abr {
+    static final List<Rendition> LADDER = List.of(
+        new Rendition("240p", 300), new Rendition("480p", 1000), new Rendition("720p", 3000), new Rendition("1080p", 5000));
+
+    // A simple, widely used hybrid: smoothed throughput, a safety margin, and buffer-based guards.
+    static Rendition pickRendition(double throughputKbps, double bufferSeconds, Rendition current) {
+        double safe = throughputKbps * 0.8;                                      // leave 20% headroom for variance
+        if (bufferSeconds < 5) return LADDER.get(0);                             // about to stall: drop to the lowest quality immediately
+        Rendition best = LADDER.get(0);
+        for (Rendition r : LADDER) if (r.kbps() <= safe) best = r;
+        if (best.kbps() > current.kbps() && bufferSeconds < 15) return current;  // only switch up when the buffer is comfortable
+        return best;
+    }
+
+    static double ewma(Double previous, double sample, double alpha) {
+        return previous == null ? sample : alpha * sample + (1 - alpha) * previous;   // smooth the noisy per-segment throughput
+    }
+}
+```
+:::
+
+:::go
+```go
+type Rendition struct {
+	Name string
+	Kbps int
+}
+
+var Ladder = []Rendition{{"240p", 300}, {"480p", 1000}, {"720p", 3000}, {"1080p", 5000}}
+
+// PickRendition is a simple, widely used hybrid: smoothed throughput, a safety margin, and buffer-based guards.
+func PickRendition(throughputKbps, bufferSeconds float64, current Rendition) Rendition {
+	safe := throughputKbps * 0.8 // leave 20% headroom for variance
+	if bufferSeconds < 5 {
+		return Ladder[0] // about to stall: drop to the lowest quality immediately
+	}
+	best := Ladder[0]
+	for _, r := range Ladder {
+		if float64(r.Kbps) <= safe {
+			best = r
+		}
+	}
+	if best.Kbps > current.Kbps && bufferSeconds < 15 { // only switch up when the buffer is comfortable
+		return current
+	}
+	return best
+}
+
+// EWMA smooths the noisy per-segment throughput; pass nil for the first sample.
+func EWMA(previous *float64, sample, alpha float64) float64 {
+	if previous == nil {
+		return sample
+	}
+	return alpha*sample + (1-alpha)*(*previous)
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rendition { name: &'static str, kbps: u32 }
+
+const LADDER: [Rendition; 4] = [
+    Rendition { name: "240p", kbps: 300 }, Rendition { name: "480p", kbps: 1000 },
+    Rendition { name: "720p", kbps: 3000 }, Rendition { name: "1080p", kbps: 5000 },
+];
+
+// A simple, widely used hybrid: smoothed throughput, a safety margin, and buffer-based guards.
+fn pick_rendition(throughput_kbps: f64, buffer_seconds: f64, current: Rendition) -> Rendition {
+    let safe = throughput_kbps * 0.8;                                         // leave 20% headroom for variance
+    if buffer_seconds < 5.0 {
+        return LADDER[0];                                                     // about to stall: drop to the lowest quality immediately
+    }
+    let best = LADDER.iter().rev().find(|r| f64::from(r.kbps) <= safe).copied().unwrap_or(LADDER[0]);
+    if best.kbps > current.kbps && buffer_seconds < 15.0 {
+        return current;                                                       // only switch up when the buffer is comfortable
+    }
+    best
+}
+
+fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
+    previous.map_or(sample, |p| alpha * sample + (1.0 - alpha) * p)           // smooth the noisy per-segment throughput
+}
+```
+:::
 
 Real players (Shaka, hls.js, ExoPlayer, dash.js) implement refinements of the same ideas: throughput-based, buffer-based (BOLA) and hybrid rules, a fast start with a low rendition, avoiding oscillation (switch up slowly, down quickly) and prefetching a buffer of 20 to 60 seconds. Because the decision is on the client and uses ordinary HTTP, there is no streaming server and the CDN needs no special logic. The weak spot is an abrupt collapse in bandwidth: the segment already requested at a high bitrate may not finish before the buffer runs dry, so good players can abandon a slow in-flight request and re-request the segment at a lower rendition.
 
@@ -1144,6 +2326,7 @@ Latency has a floor set by distance and round trips: a TCP and TLS handshake plu
 
 ### A cache you can run
 
+:::nodejs
 ```ts
 type Entry = { body: string; storedAt: number; ttlMs: number; staleWhileRevalidateMs: number };
 
@@ -1179,6 +2362,237 @@ export class EdgeCache {
   purge(key: string) { this.store.delete(key); }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+
+record Entry(String body, long storedAt, long ttlMs, long staleWhileRevalidateMs) {}
+
+record OriginResponse(String body, long ttlMs, long swrMs) {}
+
+interface Origin { OriginResponse fetch(String key) throws Exception; }
+
+final class EdgeCache {
+    private final Map<String, Entry> store = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<String>> inflight = new ConcurrentHashMap<>();
+    final AtomicInteger hits = new AtomicInteger(), misses = new AtomicInteger(), originFetches = new AtomicInteger();
+    private final Origin origin;
+    private final LongSupplier now;
+
+    EdgeCache(Origin origin, LongSupplier now) { this.origin = origin; this.now = now; }
+
+    String get(String key) throws Exception {
+        Entry e = store.get(key);
+        long age = e == null ? Long.MAX_VALUE : now.getAsLong() - e.storedAt();
+        if (e != null && age < e.ttlMs()) { hits.incrementAndGet(); return e.body(); }                                      // fresh hit
+        if (e != null && age < e.ttlMs() + e.staleWhileRevalidateMs()) { hits.incrementAndGet(); fetch(key); return e.body(); } // stale: serve now, refresh in the background
+        misses.incrementAndGet();
+        try { return fetch(key).get(); }                                                                                   // miss: go to the origin (collapsed)
+        catch (ExecutionException ex) { throw (Exception) ex.getCause(); }
+    }
+
+    private CompletableFuture<String> fetch(String key) {
+        CompletableFuture<String> mine = new CompletableFuture<>();
+        CompletableFuture<String> existing = inflight.putIfAbsent(key, mine);
+        if (existing != null) return existing;                                                                             // request collapsing: join the fetch in progress
+        originFetches.incrementAndGet();
+        CompletableFuture.runAsync(() -> {
+            try {
+                OriginResponse r = origin.fetch(key);
+                store.put(key, new Entry(r.body(), now.getAsLong(), r.ttlMs(), r.swrMs()));
+                inflight.remove(key);
+                mine.complete(r.body());
+            } catch (Exception ex) {
+                inflight.remove(key);
+                mine.completeExceptionally(ex);
+            }
+        });
+        return mine;
+    }
+
+    void purge(String key) { store.remove(key); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"sync"
+	"sync/atomic"
+)
+
+type entry struct {
+	body                   string
+	storedAt, ttl, staleMs int64
+}
+
+type OriginResponse struct {
+	Body       string
+	TTLMs, SWR int64
+}
+
+type call struct {
+	done chan struct{}
+	body string
+	err  error
+}
+
+type EdgeCache struct {
+	mu                            sync.Mutex
+	store                         map[string]entry
+	inflight                      map[string]*call
+	origin                        func(key string) (OriginResponse, error)
+	now                           func() int64
+	Hits, Misses, OriginFetches   atomic.Int64
+}
+
+func NewEdgeCache(origin func(string) (OriginResponse, error), now func() int64) *EdgeCache {
+	return &EdgeCache{store: map[string]entry{}, inflight: map[string]*call{}, origin: origin, now: now}
+}
+
+func (c *EdgeCache) Get(key string) (string, error) {
+	c.mu.Lock()
+	e, ok := c.store[key]
+	age := c.now() - e.storedAt
+	c.mu.Unlock()
+	if ok && age < e.ttl { // fresh hit
+		c.Hits.Add(1)
+		return e.body, nil
+	}
+	if ok && age < e.ttl+e.staleMs { // stale: serve now, refresh in the background
+		c.Hits.Add(1)
+		go c.fetch(key)
+		return e.body, nil
+	}
+	c.Misses.Add(1)
+	return c.fetch(key) // miss: go to the origin (collapsed)
+}
+
+func (c *EdgeCache) fetch(key string) (string, error) {
+	c.mu.Lock()
+	if existing, ok := c.inflight[key]; ok { // request collapsing: join the fetch in progress
+		c.mu.Unlock()
+		<-existing.done
+		return existing.body, existing.err
+	}
+	cl := &call{done: make(chan struct{})}
+	c.inflight[key] = cl
+	c.mu.Unlock()
+
+	c.OriginFetches.Add(1)
+	r, err := c.origin(key)
+
+	c.mu.Lock()
+	if err == nil {
+		c.store[key] = entry{r.Body, c.now(), r.TTLMs, r.SWR}
+	}
+	delete(c.inflight, key)
+	c.mu.Unlock()
+	cl.body, cl.err = r.Body, err
+	close(cl.done)
+	return cl.body, cl.err
+}
+
+func (c *EdgeCache) Purge(key string) {
+	c.mu.Lock()
+	delete(c.store, key)
+	c.mu.Unlock()
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+#[derive(Clone)]
+struct Entry { body: String, stored_at: u64, ttl_ms: u64, stale_while_revalidate_ms: u64 }
+
+struct OriginResponse { body: String, ttl_ms: u64, swr_ms: u64 }
+
+type FlightResult = Result<String, String>;
+
+struct Flight { result: Mutex<Option<FlightResult>>, ready: Condvar }
+
+struct EdgeCache {
+    store: Mutex<HashMap<String, Entry>>,
+    inflight: Mutex<HashMap<String, Arc<Flight>>>,
+    origin: Box<dyn Fn(&str) -> Result<OriginResponse, String> + Send + Sync>,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+    origin_fetches: AtomicUsize,
+}
+
+impl EdgeCache {
+    fn new(origin: impl Fn(&str) -> Result<OriginResponse, String> + Send + Sync + 'static, now: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { store: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()), origin: Box::new(origin), now: Box::new(now),
+                        hits: AtomicUsize::new(0), misses: AtomicUsize::new(0), origin_fetches: AtomicUsize::new(0) })
+    }
+
+    fn get(self: &Arc<Self>, key: &str) -> FlightResult {
+        let entry = self.store.lock().unwrap().get(key).cloned();
+        if let Some(e) = entry {
+            let age = (self.now)() - e.stored_at;
+            if age < e.ttl_ms {                                                       // fresh hit
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                return Ok(e.body);
+            }
+            if age < e.ttl_ms + e.stale_while_revalidate_ms {                         // stale: serve now, refresh in the background
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                let (me, k) = (Arc::clone(self), key.to_string());
+                thread::spawn(move || { let _ = me.fetch(&k); });
+                return Ok(e.body);
+            }
+        }
+        self.misses.fetch_add(1, Ordering::SeqCst);
+        self.fetch(key)                                                               // miss: go to the origin (collapsed)
+    }
+
+    fn fetch(&self, key: &str) -> FlightResult {
+        let (flight, leader) = {
+            let mut inflight = self.inflight.lock().unwrap();
+            match inflight.get(key) {
+                Some(f) => (Arc::clone(f), false),                                    // request collapsing: join the fetch in progress
+                None => {
+                    let f = Arc::new(Flight { result: Mutex::new(None), ready: Condvar::new() });
+                    inflight.insert(key.to_string(), Arc::clone(&f));
+                    (f, true)
+                }
+            }
+        };
+        if !leader {
+            let mut slot = flight.result.lock().unwrap();
+            while slot.is_none() {
+                slot = flight.ready.wait(slot).unwrap();
+            }
+            return slot.clone().unwrap();
+        }
+        self.origin_fetches.fetch_add(1, Ordering::SeqCst);
+        let outcome = (self.origin)(key).map(|r| {
+            let entry = Entry { body: r.body.clone(), stored_at: (self.now)(), ttl_ms: r.ttl_ms, stale_while_revalidate_ms: r.swr_ms };
+            self.store.lock().unwrap().insert(key.to_string(), entry);
+            r.body
+        });
+        self.inflight.lock().unwrap().remove(key);
+        *flight.result.lock().unwrap() = Some(outcome.clone());
+        flight.ready.notify_all();
+        outcome
+    }
+
+    fn purge(&self, key: &str) { self.store.lock().unwrap().remove(key); }
+}
+```
+:::
 
 The popularity of web objects follows a heavy-tailed (Zipf-like) distribution, so a modest cache absorbs most requests: the few hot objects are almost always cached, while the long tail mostly misses. That is why hit ratio is the key metric, along with origin offload (bytes served from the edge divided by total bytes) and the 95th percentile of time to first byte.
 
@@ -1245,6 +2659,7 @@ minutes: 35
 
 ### Cache-aside with TTL, jitter and negative caching
 
+:::nodejs
 ```ts
 import Redis from 'ioredis';
 
@@ -1280,6 +2695,243 @@ export class CacheAside<T> {
   async invalidate(key: string) { await this.redis.del(key); }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Optional;
+import java.util.concurrent.*;
+import java.util.concurrent.ThreadLocalRandom;
+
+/** The slice of Redis the patterns need. In production this is Jedis or Lettuce; ttlMs of 0 means no expiry. */
+interface Kv {
+    Optional<String> get(String key);
+    void set(String key, String value, long ttlMs);
+    boolean setIfAbsent(String key, String value, long ttlMs);       // SET key value PX ttl NX: only one caller wins
+    void del(String key);
+    boolean deleteIfEquals(String key, String expected);             // the compare-and-delete Lua script
+}
+
+record CacheOptions(long ttlMs, double jitter, long negativeTtlMs) {
+    static final CacheOptions DEFAULT = new CacheOptions(60_000, 0.2, 5_000);
+}
+
+/** Values are strings (serialize your DTO to JSON at the edge); the loader returns null when the row does not exist. */
+final class CacheAside {
+    private static final String NONE = "__none__";
+    private final ConcurrentHashMap<String, CompletableFuture<Optional<String>>> inflight = new ConcurrentHashMap<>();   // single-flight inside this process
+    private final Kv kv;
+    private final Loader load;                                        // reads the source of truth
+    private final CacheOptions opts;
+
+    interface Loader { String load(String key) throws Exception; }
+
+    CacheAside(Kv kv, Loader load, CacheOptions opts) { this.kv = kv; this.load = load; this.opts = opts; }
+
+    private long ttl(long base) { return Math.round(base * (1 + (ThreadLocalRandom.current().nextDouble() * 2 - 1) * opts.jitter())); }   // spread expirations by +-20%
+
+    Optional<String> get(String key) throws Exception {
+        Optional<String> cached = kv.get(key);
+        if (cached.isPresent()) return NONE.equals(cached.get()) ? Optional.empty() : cached;   // a stored "does not exist" marker counts as a hit
+        CompletableFuture<Optional<String>> mine = new CompletableFuture<>();
+        CompletableFuture<Optional<String>> pending = inflight.putIfAbsent(key, mine);
+        if (pending != null) return join(pending);                    // another request in this process is already loading it
+        try {
+            String value = load.load(key);
+            if (value == null) kv.set(key, NONE, opts.negativeTtlMs());           // negative caching: unknown ids stop hammering the DB
+            else kv.set(key, value, ttl(opts.ttlMs()));
+            mine.complete(Optional.ofNullable(value));
+        } catch (Exception e) {
+            mine.completeExceptionally(e);
+        } finally {
+            inflight.remove(key);
+        }
+        return join(mine);
+    }
+
+    private static Optional<String> join(CompletableFuture<Optional<String>> f) throws Exception {
+        try { return f.get(); } catch (ExecutionException e) { throw (Exception) e.getCause(); }
+    }
+
+    // After the database write has committed: delete, do not update.
+    void invalidate(String key) { kv.del(key); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"math"
+	"math/rand/v2"
+	"sync"
+	"time"
+)
+
+// KV is the slice of Redis the patterns need. In production this is go-redis; a ttl of 0 means no expiry.
+type KV interface {
+	Get(key string) (string, bool)
+	Set(key, value string, ttl time.Duration)
+	SetNX(key, value string, ttl time.Duration) bool // SET key value PX ttl NX: only one caller wins
+	Del(key string)
+	DelIfEquals(key, expected string) bool // the compare-and-delete Lua script
+}
+
+type CacheOptions struct {
+	TTL, NegativeTTL time.Duration
+	Jitter           float64
+}
+
+var DefaultOptions = CacheOptions{TTL: 60 * time.Second, Jitter: 0.2, NegativeTTL: 5 * time.Second}
+
+const none = "__none__"
+
+type flight struct {
+	done  chan struct{}
+	value *string
+	err   error
+}
+
+// CacheAside stores strings (serialize your DTO to JSON at the edge); the loader returns nil when the row does not exist.
+type CacheAside struct {
+	kv   KV
+	load func(key string) (*string, error) // reads the source of truth
+	opts CacheOptions
+
+	mu       sync.Mutex
+	inflight map[string]*flight // single-flight inside this process
+}
+
+func NewCacheAside(kv KV, load func(string) (*string, error), opts CacheOptions) *CacheAside {
+	return &CacheAside{kv: kv, load: load, opts: opts, inflight: map[string]*flight{}}
+}
+
+func (c *CacheAside) ttl(base time.Duration) time.Duration { // spread expirations by +-20%
+	factor := 1 + (rand.Float64()*2-1)*c.opts.Jitter
+	return time.Duration(math.Round(float64(base) * factor))
+}
+
+func (c *CacheAside) Get(key string) (*string, error) {
+	if cached, ok := c.kv.Get(key); ok { // a stored "does not exist" marker counts as a hit
+		if cached == none {
+			return nil, nil
+		}
+		return &cached, nil
+	}
+	c.mu.Lock()
+	if f, ok := c.inflight[key]; ok { // another request in this process is already loading it
+		c.mu.Unlock()
+		<-f.done
+		return f.value, f.err
+	}
+	f := &flight{done: make(chan struct{})}
+	c.inflight[key] = f
+	c.mu.Unlock()
+
+	f.value, f.err = c.load(key)
+	if f.err == nil {
+		if f.value == nil {
+			c.kv.Set(key, none, c.opts.NegativeTTL) // negative caching: unknown ids stop hammering the DB
+		} else {
+			c.kv.Set(key, *f.value, c.ttl(c.opts.TTL))
+		}
+	}
+	c.mu.Lock()
+	delete(c.inflight, key)
+	c.mu.Unlock()
+	close(f.done)
+	return f.value, f.err
+}
+
+// Invalidate runs after the database write has committed: delete, do not update.
+func (c *CacheAside) Invalidate(key string) { c.kv.Del(key) }
+```
+:::
+
+:::rust
+```rust
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// The slice of Redis the patterns need. In production this is the redis crate; ttl_ms of 0 means no expiry.
+trait Kv: Send + Sync {
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, value: &str, ttl_ms: u64);
+    fn set_nx(&self, key: &str, value: &str, ttl_ms: u64) -> bool; // SET key value PX ttl NX: only one caller wins
+    fn del(&self, key: &str);
+    fn del_if_equals(&self, key: &str, expected: &str) -> bool;     // the compare-and-delete Lua script
+}
+
+fn random_u64() -> u64 { RandomState::new().build_hasher().finish() }          // std only: no rand crate needed here
+fn random_unit() -> f64 { (random_u64() >> 11) as f64 / (1u64 << 53) as f64 }  // uniform in [0, 1)
+
+struct CacheOptions { ttl_ms: u64, jitter: f64, negative_ttl_ms: u64 }
+
+const DEFAULT_OPTIONS: CacheOptions = CacheOptions { ttl_ms: 60_000, jitter: 0.2, negative_ttl_ms: 5_000 };
+const NONE: &str = "__none__";
+
+type Loaded = Result<Option<String>, String>; // Ok(None) means "the row does not exist"
+
+struct Flight { result: Mutex<Option<Loaded>>, ready: Condvar }
+
+/// Values are strings (serialize your DTO to JSON at the edge).
+struct CacheAside {
+    kv: Arc<dyn Kv>,
+    load: Box<dyn Fn(&str) -> Loaded + Send + Sync>,   // reads the source of truth
+    opts: CacheOptions,
+    inflight: Mutex<HashMap<String, Arc<Flight>>>,     // single-flight inside this process
+}
+
+impl CacheAside {
+    fn new(kv: Arc<dyn Kv>, load: impl Fn(&str) -> Loaded + Send + Sync + 'static, opts: CacheOptions) -> Self {
+        Self { kv, load: Box::new(load), opts, inflight: Mutex::new(HashMap::new()) }
+    }
+
+    fn ttl(&self, base: u64) -> u64 { // spread expirations by +-20%
+        (base as f64 * (1.0 + (random_unit() * 2.0 - 1.0) * self.opts.jitter)).round() as u64
+    }
+
+    fn get(&self, key: &str) -> Loaded {
+        if let Some(cached) = self.kv.get(key) {
+            return Ok((cached != NONE).then_some(cached)); // a stored "does not exist" marker counts as a hit
+        }
+        let (flight, leader) = {
+            let mut inflight = self.inflight.lock().unwrap();
+            match inflight.get(key) {
+                Some(f) => (Arc::clone(f), false),          // another request in this process is already loading it
+                None => {
+                    let f = Arc::new(Flight { result: Mutex::new(None), ready: Condvar::new() });
+                    inflight.insert(key.to_string(), Arc::clone(&f));
+                    (f, true)
+                }
+            }
+        };
+        if !leader {
+            let mut slot = flight.result.lock().unwrap();
+            while slot.is_none() {
+                slot = flight.ready.wait(slot).unwrap();
+            }
+            return slot.clone().unwrap();
+        }
+        let outcome = (self.load)(key);
+        match &outcome {
+            Ok(None) => self.kv.set(key, NONE, self.opts.negative_ttl_ms),         // negative caching: unknown ids stop hammering the DB
+            Ok(Some(value)) => self.kv.set(key, value, self.ttl(self.opts.ttl_ms)),
+            Err(_) => {}
+        }
+        self.inflight.lock().unwrap().remove(key);
+        *flight.result.lock().unwrap() = Some(outcome.clone());
+        flight.ready.notify_all();
+        outcome
+    }
+
+    // After the database write has committed: delete, do not update.
+    fn invalidate(&self, key: &str) { self.kv.del(key); }
+}
+```
+:::
 
 Why delete instead of update on a write: with two concurrent writers, A writes the DB (1), B writes the DB (2), B updates the cache (2), then A updates the cache (1): the database holds 2 and the cache holds 1 until the TTL. Deleting after the commit leaves only a short window; the next reader reloads the current row. Order matters: write the database first and invalidate second (if you invalidate first, a reader can reload the old row and repopulate the cache before your write commits). A small race remains (a reader loads the old row, a writer commits and deletes, then the reader stores the old value); the TTL is your safety net, and for stricter needs use versioned keys or a "delayed double delete".
 
@@ -1287,6 +2939,7 @@ Why delete instead of update on a write: with two concurrent writers, A writes t
 
 When a hot key expires, every request misses at once and all of them query the database. The `inflight` map above collapses concurrent misses inside one process into a single load. Across many processes, add a short distributed lock so one process reloads and the others wait briefly or serve a slightly stale value:
 
+:::nodejs
 ```ts
 export async function getWithLock<T>(redis: Redis, key: string, load: () => Promise<T>, ttlMs = 60_000): Promise<T> {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -1311,11 +2964,108 @@ export async function getWithLock<T>(redis: Redis, key: string, load: () => Prom
   throw new Error('cache load timed out');
 }
 ```
+:::
+
+:::java
+```java
+import java.util.UUID;
+import java.util.function.Supplier;
+
+final class LockedCache {
+    static String getWithLock(Kv kv, String key, Supplier<String> load, long ttlMs) throws InterruptedException {
+        for (int attempt = 0; attempt < 50; attempt++) {
+            var hit = kv.get(key);
+            if (hit.isPresent()) return hit.get();
+            String token = UUID.randomUUID().toString();
+            boolean locked = kv.setIfAbsent("lock:" + key, token, 5_000);   // only one caller wins; it expires so a crash cannot hold it forever
+            if (locked) {
+                try {
+                    var again = kv.get(key);                                // double-check: someone may have filled it meanwhile
+                    if (again.isPresent()) return again.get();
+                    String value = load.get();
+                    kv.set(key, value, ttlMs);
+                    return value;
+                } finally {
+                    kv.deleteIfEquals("lock:" + key, token);                // release only our own lock (compare the token), atomically
+                }
+            }
+            Thread.sleep(20);                                               // someone else is loading: wait and re-check the cache
+        }
+        throw new IllegalStateException("cache load timed out");
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"time"
+)
+
+func GetWithLock(kv KV, key string, load func() string, ttl time.Duration) (string, error) {
+	for attempt := 0; attempt < 50; attempt++ {
+		if hit, ok := kv.Get(key); ok {
+			return hit, nil
+		}
+		token := fmt.Sprintf("%x", rand.Uint64())
+		if kv.SetNX("lock:"+key, token, 5*time.Second) { // only one caller wins; it expires so a crash cannot hold it forever
+			return func() string {
+				defer kv.DelIfEquals("lock:"+key, token) // release only our own lock (compare the token), atomically
+				if again, ok := kv.Get(key); ok {        // double-check: someone may have filled it meanwhile
+					return again
+				}
+				value := load()
+				kv.Set(key, value, ttl)
+				return value
+			}(), nil
+		}
+		time.Sleep(20 * time.Millisecond) // someone else is loading: wait and re-check the cache
+	}
+	return "", errors.New("cache load timed out")
+}
+```
+:::
+
+:::rust
+```rust
+use std::thread;
+use std::time::Duration;
+
+fn get_with_lock(kv: &dyn Kv, key: &str, load: impl Fn() -> String, ttl_ms: u64) -> Result<String, String> {
+    let lock_key = format!("lock:{key}");
+    for _ in 0..50 {
+        if let Some(hit) = kv.get(key) {
+            return Ok(hit);
+        }
+        let token = format!("{:x}", random_u64());
+        if kv.set_nx(&lock_key, &token, 5_000) {            // only one caller wins; it expires so a crash cannot hold it forever
+            let value = match kv.get(key) {                  // double-check: someone may have filled it meanwhile
+                Some(again) => again,
+                None => {
+                    let value = load();
+                    kv.set(key, &value, ttl_ms);
+                    value
+                }
+            };
+            kv.del_if_equals(&lock_key, &token);             // release only our own lock (compare the token), atomically
+            return Ok(value);
+        }
+        thread::sleep(Duration::from_millis(20));            // someone else is loading: wait and re-check the cache
+    }
+    Err("cache load timed out".to_string())
+}
+```
+:::
 
 Other defenses: jittered TTLs (so a batch of keys loaded together does not expire together), serving stale data while one request refreshes in the background (`stale-while-revalidate`), refresh-ahead for known hot keys, and a rate limiter or circuit breaker in front of the database. A related problem is **cache penetration** (requests for keys that never exist, which always miss): fix with negative caching or a Bloom filter of valid ids. And **cache avalanche** is many keys expiring at once or the cache dying, which sends the whole load to the database; jitter and a replicated cache cluster mitigate it.
 
 ### Write-behind
 
+:::nodejs
 ```ts
 export class WriteBehind {
   private dirty = new Map<string, unknown>();                  // latest value per key: repeated writes to one key are coalesced
@@ -1340,6 +3090,170 @@ export class WriteBehind {
   async stop() { clearInterval(this.timer); await this.flush(); }   // flush on graceful shutdown
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+final class WriteBehind {
+    interface Sink { void flush(Map<String, String> batch) throws Exception; }
+
+    private final Kv kv;
+    private final Sink flushToDb;
+    private Map<String, String> dirty = new HashMap<>();                // latest value per key: repeated writes to one key are coalesced
+    private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+
+    WriteBehind(Kv kv, Sink flushToDb, long intervalMs) {
+        this.kv = kv;
+        this.flushToDb = flushToDb;
+        timer.scheduleWithFixedDelay(this::flush, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+    }
+
+    synchronized void set(String key, String value) {
+        kv.set(key, value, 0);                                          // the caller returns as soon as the cache has it
+        dirty.put(key, value);
+    }
+
+    void flush() {
+        Map<String, String> batch;
+        synchronized (this) {
+            if (dirty.isEmpty()) return;
+            batch = dirty;
+            dirty = new HashMap<>();
+        }
+        try { flushToDb.flush(batch); }
+        catch (Exception e) { synchronized (this) { batch.forEach(dirty::putIfAbsent); } }   // keep the data for the next attempt; newer writes win
+    }
+
+    void stop() { timer.shutdown(); flush(); }                          // flush on graceful shutdown
+}
+```
+:::
+
+:::go
+```go
+import (
+	"sync"
+	"time"
+)
+
+type WriteBehind struct {
+	kv        KV
+	flushToDB func(batch map[string]string) error
+
+	mu    sync.Mutex
+	dirty map[string]string // latest value per key: repeated writes to one key are coalesced
+	stop  chan struct{}
+	done  chan struct{}
+}
+
+func NewWriteBehind(kv KV, flushToDB func(map[string]string) error, interval time.Duration) *WriteBehind {
+	w := &WriteBehind{kv: kv, flushToDB: flushToDB, dirty: map[string]string{}, stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				w.Flush()
+			case <-w.stop:
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *WriteBehind) Set(key, value string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.kv.Set(key, value, 0) // the caller returns as soon as the cache has it
+	w.dirty[key] = value
+}
+
+func (w *WriteBehind) Flush() {
+	w.mu.Lock()
+	if len(w.dirty) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	batch := w.dirty
+	w.dirty = map[string]string{}
+	w.mu.Unlock()
+
+	if err := w.flushToDB(batch); err != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for k, v := range batch {
+			if _, newer := w.dirty[k]; !newer { // keep the data for the next attempt; newer writes win
+				w.dirty[k] = v
+			}
+		}
+	}
+}
+
+// Stop flushes on graceful shutdown.
+func (w *WriteBehind) Stop() {
+	close(w.stop)
+	<-w.done
+	w.Flush()
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+struct WriteBehind {
+    kv: Arc<dyn Kv>,
+    flush_to_db: Box<dyn Fn(&HashMap<String, String>) -> Result<(), String> + Send + Sync>,
+    dirty: Mutex<HashMap<String, String>>,   // latest value per key: repeated writes to one key are coalesced
+    stopped: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WriteBehind {
+    fn start(kv: Arc<dyn Kv>, flush_to_db: impl Fn(&HashMap<String, String>) -> Result<(), String> + Send + Sync + 'static, interval: Duration) -> Arc<Self> {
+        let wb = Arc::new(Self { kv, flush_to_db: Box::new(flush_to_db), dirty: Mutex::new(HashMap::new()), stopped: AtomicBool::new(false), worker: Mutex::new(None) });
+        let w = Arc::clone(&wb);
+        let handle = thread::spawn(move || {
+            while !w.stopped.load(Ordering::SeqCst) {
+                thread::park_timeout(interval);
+                if !w.stopped.load(Ordering::SeqCst) { w.flush(); }
+            }
+        });
+        *wb.worker.lock().unwrap() = Some(handle);
+        wb
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        let mut dirty = self.dirty.lock().unwrap();
+        self.kv.set(key, value, 0);                          // the caller returns as soon as the cache has it
+        dirty.insert(key.to_string(), value.to_string());
+    }
+
+    fn flush(&self) {
+        let batch = std::mem::take(&mut *self.dirty.lock().unwrap());
+        if batch.is_empty() { return; }
+        if (self.flush_to_db)(&batch).is_err() {
+            let mut dirty = self.dirty.lock().unwrap();
+            for (k, v) in batch { dirty.entry(k).or_insert(v); }   // keep the data for the next attempt; newer writes win
+        }
+    }
+
+    fn stop(&self) {                                          // flush on graceful shutdown
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(h) = self.worker.lock().unwrap().take() { h.thread().unpark(); h.join().unwrap(); }
+        self.flush();
+    }
+}
+```
+:::
 
 Coalescing turns 10,000 increments of a counter into one database write per interval, which is why write-behind suits counters, view counts and telemetry. The cost is a durability window: anything not yet flushed is lost if the process crashes, unless the dirty set is itself persisted (a Redis stream or list). Do not use it for money.
 
@@ -1421,6 +3335,7 @@ The **visibility timeout** (SQS) or **unacked redelivery** (RabbitMQ, Redis Stre
 
 ### A broker you can run, and a consumer that is safe
 
+:::nodejs
 ```ts
 type Msg<T> = { id: string; body: T; attempts: number; visibleAt: number };
 
@@ -1476,6 +3391,310 @@ export class IdempotentHandler<T> {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.function.*;
+
+final class Msg<T> {
+    final String id;
+    final T body;
+    int attempts;
+    long visibleAt;
+    Msg(String id, T body, long visibleAt) { this.id = id; this.body = body; this.visibleAt = visibleAt; }
+}
+
+final class MiniQueue<T> {
+    private final List<Msg<T>> ready = new ArrayList<>();
+    private final Map<String, Msg<T>> inflight = new LinkedHashMap<>();
+    private final List<Msg<T>> dlq = new ArrayList<>();
+    private final long visibilityMs;
+    private final int maxAttempts;
+    private final LongSupplier now;
+    private int seq = 0;
+
+    MiniQueue(long visibilityMs, int maxAttempts, LongSupplier now) { this.visibilityMs = visibilityMs; this.maxAttempts = maxAttempts; this.now = now; }
+
+    synchronized String send(T body, long delayMs) {
+        String id = "m" + (++seq);
+        ready.add(new Msg<>(id, body, now.getAsLong() + delayMs));
+        return id;
+    }
+
+    // Returns one visible message and hides it for the visibility timeout; a message past maxAttempts moves to the DLQ.
+    synchronized Optional<Msg<T>> receive() {
+        long t = now.getAsLong();
+        for (Iterator<Msg<T>> it = inflight.values().iterator(); it.hasNext(); ) {       // timeout: it becomes visible again
+            Msg<T> m = it.next();
+            if (m.visibleAt <= t) { it.remove(); ready.add(m); }
+        }
+        while (true) {
+            int i = 0;
+            while (i < ready.size() && ready.get(i).visibleAt > t) i++;
+            if (i == ready.size()) return Optional.empty();
+            Msg<T> m = ready.remove(i);
+            if (m.attempts >= maxAttempts) { dlq.add(m); continue; }                     // give up: park it for a human
+            m.attempts++;
+            m.visibleAt = t + visibilityMs;
+            inflight.put(m.id, m);
+            return Optional.of(m);
+        }
+    }
+
+    synchronized void ack(String id) { inflight.remove(id); }
+
+    synchronized void nack(String id, long delayMs) {                                    // explicit failure: retry after a backoff
+        Msg<T> m = inflight.remove(id);
+        if (m == null) return;
+        m.visibleAt = now.getAsLong() + delayMs;
+        ready.add(m);
+    }
+
+    synchronized int depth() { return ready.size() + inflight.size(); }
+    synchronized List<Msg<T>> dlq() { return List.copyOf(dlq); }
+}
+
+final class Backoff {
+    // Exponential backoff with full jitter: random between 0 and min(cap, base * 2^attempt).
+    static long backoffMs(int attempt, long baseMs, long capMs, DoubleSupplier rand) {
+        return (long) Math.floor(rand.getAsDouble() * Math.min(capMs, baseMs * Math.pow(2, attempt)));
+    }
+}
+
+// An idempotent consumer: the effect and the "I have processed this id" record happen together.
+final class IdempotentHandler<T> {
+    enum Result { DONE, DUPLICATE }
+
+    private final Set<String> processed = new HashSet<>();      // in production: a unique-key insert in the same DB transaction as the effect
+    private final Consumer<T> effect;
+
+    IdempotentHandler(Consumer<T> effect) { this.effect = effect; }
+
+    synchronized Result handle(String id, T body) {
+        if (processed.contains(id)) return Result.DUPLICATE;
+        effect.accept(body);
+        processed.add(id);
+        return Result.DONE;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"math"
+	"sync"
+)
+
+type Msg[T any] struct {
+	ID        string
+	Body      T
+	Attempts  int
+	visibleAt int64
+}
+
+type MiniQueue[T any] struct {
+	mu            sync.Mutex
+	ready         []*Msg[T]
+	inflight      map[string]*Msg[T]
+	order         []string // in-flight ids in the order they were delivered
+	dlq           []*Msg[T]
+	visibilityMs  int64
+	maxAttempts   int
+	now           func() int64
+	seq           int
+}
+
+func NewMiniQueue[T any](visibilityMs int64, maxAttempts int, now func() int64) *MiniQueue[T] {
+	return &MiniQueue[T]{inflight: map[string]*Msg[T]{}, visibilityMs: visibilityMs, maxAttempts: maxAttempts, now: now}
+}
+
+func (q *MiniQueue[T]) Send(body T, delayMs int64) string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.seq++
+	id := fmt.Sprintf("m%d", q.seq)
+	q.ready = append(q.ready, &Msg[T]{ID: id, Body: body, visibleAt: q.now() + delayMs})
+	return id
+}
+
+// Receive returns one visible message and hides it for the visibility timeout; a message past maxAttempts moves to the DLQ.
+func (q *MiniQueue[T]) Receive() (*Msg[T], bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t := q.now()
+	var still []string
+	for _, id := range q.order {
+		if m, ok := q.inflight[id]; ok && m.visibleAt <= t { // timeout: it becomes visible again
+			delete(q.inflight, id)
+			q.ready = append(q.ready, m)
+		} else if ok {
+			still = append(still, id)
+		}
+	}
+	q.order = still
+	for {
+		i := 0
+		for i < len(q.ready) && q.ready[i].visibleAt > t {
+			i++
+		}
+		if i == len(q.ready) {
+			return nil, false
+		}
+		m := q.ready[i]
+		q.ready = append(q.ready[:i], q.ready[i+1:]...)
+		if m.Attempts >= q.maxAttempts { // give up: park it for a human
+			q.dlq = append(q.dlq, m)
+			continue
+		}
+		m.Attempts++
+		m.visibleAt = t + q.visibilityMs
+		q.inflight[m.ID] = m
+		q.order = append(q.order, m.ID)
+		return m, true
+	}
+}
+
+func (q *MiniQueue[T]) Ack(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.inflight, id)
+}
+
+// Nack is an explicit failure: retry after a backoff.
+func (q *MiniQueue[T]) Nack(id string, delayMs int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	m, ok := q.inflight[id]
+	if !ok {
+		return
+	}
+	delete(q.inflight, id)
+	m.visibleAt = q.now() + delayMs
+	q.ready = append(q.ready, m)
+}
+
+func (q *MiniQueue[T]) Depth() int { q.mu.Lock(); defer q.mu.Unlock(); return len(q.ready) + len(q.inflight) }
+func (q *MiniQueue[T]) DLQ() []*Msg[T] { q.mu.Lock(); defer q.mu.Unlock(); return append([]*Msg[T](nil), q.dlq...) }
+
+// BackoffMs is exponential backoff with full jitter: random between 0 and min(cap, base * 2^attempt).
+func BackoffMs(attempt int, baseMs, capMs float64, rand func() float64) int64 {
+	return int64(math.Floor(rand() * math.Min(capMs, baseMs*math.Pow(2, float64(attempt)))))
+}
+
+// IdempotentHandler is a consumer where the effect and the "I have processed this id" record happen together.
+type IdempotentHandler[T any] struct {
+	mu        sync.Mutex
+	processed map[string]bool // in production: a unique-key insert in the same DB transaction as the effect
+	effect    func(T)
+}
+
+func NewIdempotentHandler[T any](effect func(T)) *IdempotentHandler[T] {
+	return &IdempotentHandler[T]{processed: map[string]bool{}, effect: effect}
+}
+
+func (h *IdempotentHandler[T]) Handle(id string, body T) (duplicate bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.processed[id] {
+		return true
+	}
+	h.effect(body)
+	h.processed[id] = true
+	return false
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+#[derive(Clone, Debug)]
+struct Msg<T> { id: String, body: T, attempts: u32, visible_at: u64 }
+
+struct MiniQueue<T, N: Fn() -> u64> {
+    ready: Vec<Msg<T>>,
+    inflight: Vec<Msg<T>>,   // in the order they were delivered
+    dlq: Vec<Msg<T>>,
+    visibility_ms: u64,
+    max_attempts: u32,
+    now: N,
+    seq: u32,
+}
+
+impl<T: Clone, N: Fn() -> u64> MiniQueue<T, N> {
+    fn new(visibility_ms: u64, max_attempts: u32, now: N) -> Self {
+        Self { ready: vec![], inflight: vec![], dlq: vec![], visibility_ms, max_attempts, now, seq: 0 }
+    }
+
+    fn send(&mut self, body: T, delay_ms: u64) -> String {
+        self.seq += 1;
+        let id = format!("m{}", self.seq);
+        self.ready.push(Msg { id: id.clone(), body, attempts: 0, visible_at: (self.now)() + delay_ms });
+        id
+    }
+
+    // Returns one visible message and hides it for the visibility timeout; a message past max_attempts moves to the DLQ.
+    fn receive(&mut self) -> Option<Msg<T>> {
+        let t = (self.now)();
+        let (expired, still): (Vec<_>, Vec<_>) = std::mem::take(&mut self.inflight).into_iter().partition(|m| m.visible_at <= t);
+        self.inflight = still;
+        self.ready.extend(expired);                                     // timeout: it becomes visible again
+        loop {
+            let i = self.ready.iter().position(|m| m.visible_at <= t)?;
+            let mut m = self.ready.remove(i);
+            if m.attempts >= self.max_attempts { self.dlq.push(m); continue; }   // give up: park it for a human
+            m.attempts += 1;
+            m.visible_at = t + self.visibility_ms;
+            self.inflight.push(m.clone());
+            return Some(m);
+        }
+    }
+
+    fn ack(&mut self, id: &str) { self.inflight.retain(|m| m.id != id); }
+
+    fn nack(&mut self, id: &str, delay_ms: u64) {                       // explicit failure: retry after a backoff
+        if let Some(i) = self.inflight.iter().position(|m| m.id == id) {
+            let mut m = self.inflight.remove(i);
+            m.visible_at = (self.now)() + delay_ms;
+            self.ready.push(m);
+        }
+    }
+
+    fn depth(&self) -> usize { self.ready.len() + self.inflight.len() }
+}
+
+// Exponential backoff with full jitter: random between 0 and min(cap, base * 2^attempt).
+fn backoff_ms(attempt: i32, base_ms: f64, cap_ms: f64, rand: impl Fn() -> f64) -> u64 {
+    (rand() * cap_ms.min(base_ms * 2f64.powi(attempt))).floor() as u64
+}
+
+// An idempotent consumer: the effect and the "I have processed this id" record happen together.
+struct IdempotentHandler<T> {
+    processed: HashSet<String>,   // in production: a unique-key insert in the same DB transaction as the effect
+    effect: Box<dyn FnMut(T)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Handled { Done, Duplicate }
+
+impl<T> IdempotentHandler<T> {
+    fn new(effect: impl FnMut(T) + 'static) -> Self { Self { processed: HashSet::new(), effect: Box::new(effect) } }
+
+    fn handle(&mut self, id: &str, body: T) -> Handled {
+        if self.processed.contains(id) { return Handled::Duplicate; }
+        (self.effect)(body);
+        self.processed.insert(id.to_string());
+        Handled::Done
+    }
+}
+```
+:::
 
 In production the idempotency record is a row such as `processed_messages(message_id PRIMARY KEY)` inserted in the same database transaction as the business change: either both commit or neither does, so a crash between them cannot leave a half-applied message. When the effect is an external call (a payment provider, an email API), pass the message id as that API's idempotency key, so a retry cannot charge twice.
 
@@ -1495,6 +3714,7 @@ Standard queues usually promise no strict ordering once there are several consum
 
 Redis Streams provide consumer groups, acknowledgments and a pending-entries list, which makes the same ideas concrete: `XADD` appends, `XREADGROUP` delivers each entry to one consumer in the group and records it as pending, `XACK` removes it from the pending list, and `XAUTOCLAIM` lets another consumer take over entries that have been idle (a crashed consumer's messages) for longer than a timeout.
 
+:::nodejs
 ```ts
 import Redis from 'ioredis';
 
@@ -1514,6 +3734,207 @@ export async function streamDemo(redis: Redis, stream: string) {
   return { entryId, claimedIds: claimed[1].map((e) => e[0]), pendingAfterAck: pending[0] };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+import java.util.function.LongSupplier;
+
+/** An in-memory model of a Redis Streams consumer group: what XADD, XREADGROUP, XAUTOCLAIM and XACK do. */
+final class StreamGroup {
+    record Entry(String id, String job) {}
+    private record Pending(String consumer, long deliveredAt, int deliveries) {}
+
+    private final List<Entry> entries = new ArrayList<>();
+    private final Map<String, Pending> pending = new LinkedHashMap<>();     // the pending entries list (PEL)
+    private int cursor = 0;                                                 // the group's position: ">" means "entries never delivered to anyone"
+    private final LongSupplier now;
+
+    StreamGroup(LongSupplier now) { this.now = now; }
+
+    synchronized String add(String job) {                                   // XADD
+        String id = (entries.size() + 1) + "-0";
+        entries.add(new Entry(id, job));
+        return id;
+    }
+
+    synchronized List<Entry> readGroup(String consumer, int count) {        // XREADGROUP ... >
+        List<Entry> out = new ArrayList<>();
+        while (cursor < entries.size() && out.size() < count) {
+            Entry e = entries.get(cursor++);
+            pending.put(e.id(), new Pending(consumer, now.getAsLong(), 1)); // delivered, but not done until acknowledged
+            out.add(e);
+        }
+        return out;
+    }
+
+    synchronized List<Entry> autoClaim(String consumer, long minIdleMs) {   // XAUTOCLAIM: take over entries nobody acknowledged
+        List<Entry> out = new ArrayList<>();
+        for (Map.Entry<String, Pending> p : pending.entrySet()) {
+            if (now.getAsLong() - p.getValue().deliveredAt() >= minIdleMs) {
+                p.setValue(new Pending(consumer, now.getAsLong(), p.getValue().deliveries() + 1));
+                out.add(entries.get(Integer.parseInt(p.getKey().split("-")[0]) - 1));
+            }
+        }
+        return out;
+    }
+
+    synchronized boolean ack(String id) { return pending.remove(id) != null; }   // XACK
+    synchronized int pendingCount() { return pending.size(); }                   // XPENDING
+    synchronized int deliveries(String id) { Pending p = pending.get(id); return p == null ? 0 : p.deliveries(); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// StreamGroup is an in-memory model of a Redis Streams consumer group: what XADD, XREADGROUP, XAUTOCLAIM and XACK do.
+type StreamGroup struct {
+	mu      sync.Mutex
+	entries []StreamEntry
+	pending map[string]*pendingEntry // the pending entries list (PEL)
+	order   []string
+	cursor  int // the group's position: ">" means "entries never delivered to anyone"
+	now     func() int64
+}
+
+type StreamEntry struct{ ID, Job string }
+
+type pendingEntry struct {
+	consumer    string
+	deliveredAt int64
+	deliveries  int
+}
+
+func NewStreamGroup(now func() int64) *StreamGroup {
+	return &StreamGroup{pending: map[string]*pendingEntry{}, now: now}
+}
+
+func (g *StreamGroup) Add(job string) string { // XADD
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	id := fmt.Sprintf("%d-0", len(g.entries)+1)
+	g.entries = append(g.entries, StreamEntry{id, job})
+	return id
+}
+
+func (g *StreamGroup) ReadGroup(consumer string, count int) []StreamEntry { // XREADGROUP ... >
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []StreamEntry
+	for g.cursor < len(g.entries) && len(out) < count {
+		e := g.entries[g.cursor]
+		g.cursor++
+		g.pending[e.ID] = &pendingEntry{consumer, g.now(), 1} // delivered, but not done until acknowledged
+		g.order = append(g.order, e.ID)
+		out = append(out, e)
+	}
+	return out
+}
+
+func (g *StreamGroup) AutoClaim(consumer string, minIdleMs int64) []StreamEntry { // XAUTOCLAIM: take over entries nobody acknowledged
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []StreamEntry
+	for _, id := range g.order {
+		p, ok := g.pending[id]
+		if ok && g.now()-p.deliveredAt >= minIdleMs {
+			p.consumer, p.deliveredAt, p.deliveries = consumer, g.now(), p.deliveries+1
+			n, _ := strconv.Atoi(strings.Split(id, "-")[0])
+			out = append(out, g.entries[n-1])
+		}
+	}
+	return out
+}
+
+func (g *StreamGroup) Ack(id string) bool { // XACK
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.pending[id]
+	delete(g.pending, id)
+	return ok
+}
+
+func (g *StreamGroup) PendingCount() int { g.mu.Lock(); defer g.mu.Unlock(); return len(g.pending) } // XPENDING
+func (g *StreamGroup) Deliveries(id string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p, ok := g.pending[id]; ok {
+		return p.deliveries
+	}
+	return 0
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+/// An in-memory model of a Redis Streams consumer group: what XADD, XREADGROUP, XAUTOCLAIM and XACK do.
+#[derive(Clone, Debug, PartialEq)]
+struct StreamEntry { id: String, job: String }
+
+struct PendingEntry { consumer: String, delivered_at: u64, deliveries: u32 }
+
+struct StreamGroup<N: Fn() -> u64> {
+    entries: Vec<StreamEntry>,
+    pending: HashMap<String, PendingEntry>,   // the pending entries list (PEL)
+    order: Vec<String>,                       // delivery order, so claims are deterministic
+    cursor: usize,                            // the group's position: ">" means "entries never delivered to anyone"
+    now: N,
+}
+
+impl<N: Fn() -> u64> StreamGroup<N> {
+    fn new(now: N) -> Self { Self { entries: vec![], pending: HashMap::new(), order: vec![], cursor: 0, now } }
+
+    fn add(&mut self, job: &str) -> String {                                  // XADD
+        let id = format!("{}-0", self.entries.len() + 1);
+        self.entries.push(StreamEntry { id: id.clone(), job: job.to_string() });
+        id
+    }
+
+    fn read_group(&mut self, consumer: &str, count: usize) -> Vec<StreamEntry> {   // XREADGROUP ... >
+        let mut out = vec![];
+        while self.cursor < self.entries.len() && out.len() < count {
+            let e = self.entries[self.cursor].clone();
+            self.cursor += 1;
+            self.pending.insert(e.id.clone(), PendingEntry { consumer: consumer.to_string(), delivered_at: (self.now)(), deliveries: 1 });
+            self.order.push(e.id.clone());   // delivered, but not done until acknowledged
+            out.push(e);
+        }
+        out
+    }
+
+    fn auto_claim(&mut self, consumer: &str, min_idle_ms: u64) -> Vec<StreamEntry> {   // XAUTOCLAIM: take over entries nobody acknowledged
+        let now = (self.now)();
+        let mut out = vec![];
+        for id in &self.order {
+            if let Some(p) = self.pending.get_mut(id) {
+                if now - p.delivered_at >= min_idle_ms {
+                    (p.consumer, p.delivered_at, p.deliveries) = (consumer.to_string(), now, p.deliveries + 1);
+                    out.push(self.entries.iter().find(|e| &e.id == id).unwrap().clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn ack(&mut self, id: &str) -> bool { self.pending.remove(id).is_some() }       // XACK
+    fn pending_count(&self) -> usize { self.pending.len() }                          // XPENDING
+    fn deliveries(&self, id: &str) -> u32 { self.pending.get(id).map_or(0, |p| p.deliveries) }
+    fn owner(&self, id: &str) -> Option<&str> { self.pending.get(id).map(|p| p.consumer.as_str()) }
+}
+```
+:::
 
 ### Pitfalls
 
@@ -1608,6 +4029,7 @@ Kafka appends to a log (sequential disk I/O is fast), relies on the operating sy
 
 Kafka itself needs a broker, so this is a simulation of the semantics (partitioning by key, a consumer group dividing partitions, offsets and commits), not of the network protocol or replication:
 
+:::nodejs
 ```ts
 type Rec = { key: string; value: string; offset: number };
 
@@ -1648,6 +4070,227 @@ export class ConsumerGroup {
   commit(partition: number, nextOffset: number) { this.committed[partition] = Math.max(this.committed[partition], nextOffset); }
 }
 ```
+:::
+
+:::java
+```java
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+record Rec(String key, String value, long offset) {}
+
+record Placement(int partition, long offset) {}
+
+record Polled(int partition, Rec rec) {}
+
+final class Topic {
+    final List<List<Rec>> partitions = new ArrayList<>();
+
+    Topic(int count) { for (int i = 0; i < count; i++) partitions.add(new ArrayList<>()); }
+
+    static int hashKey(String key) {                               // FNV-1a, a stand-in for murmur2
+        int h = (int) 2166136261L;
+        for (byte b : key.getBytes(StandardCharsets.UTF_8)) h = (h ^ (b & 0xff)) * 16777619;
+        return h;
+    }
+
+    synchronized Placement produce(String key, String value) {
+        int partition = (int) (Integer.toUnsignedLong(hashKey(key)) % partitions.size());
+        List<Rec> log = partitions.get(partition);
+        long offset = log.size();
+        log.add(new Rec(key, value, offset));
+        return new Placement(partition, offset);
+    }
+}
+
+final class ConsumerGroup {
+    final long[] committed;                                        // next offset to read, per partition
+    private Map<String, List<Integer>> assignment = new HashMap<>();   // member -> partitions
+    private final Topic topic;
+
+    ConsumerGroup(Topic topic) { this.topic = topic; this.committed = new long[topic.partitions.size()]; }
+
+    // Each partition goes to exactly one member; a rebalance simply recomputes the assignment.
+    synchronized void rebalance(List<String> members) {
+        assignment = new HashMap<>();
+        for (String m : members) assignment.put(m, new ArrayList<>());
+        for (int p = 0; p < topic.partitions.size(); p++) assignment.get(members.get(p % members.size())).add(p);
+    }
+
+    synchronized List<Integer> partitionsOf(String member) { return assignment.getOrDefault(member, List.of()); }
+
+    // Poll up to max records per partition from the member's partitions, starting at the committed offsets.
+    synchronized List<Polled> poll(String member, int max) {
+        List<Polled> out = new ArrayList<>();
+        for (int p : partitionsOf(member)) {
+            List<Rec> log = topic.partitions.get(p);
+            int from = (int) Math.min(committed[p], log.size());
+            for (Rec rec : log.subList(from, Math.min(log.size(), from + max))) out.add(new Polled(p, rec));
+        }
+        return out;
+    }
+
+    synchronized void commit(int partition, long nextOffset) { committed[partition] = Math.max(committed[partition], nextOffset); }
+}
+```
+:::
+
+:::go
+```go
+import "sync"
+
+type Rec struct {
+	Key, Value string
+	Offset     int
+}
+
+type Placement struct{ Partition, Offset int }
+
+type Polled struct {
+	Partition int
+	Rec       Rec
+}
+
+func hashKey(key string) uint32 { // FNV-1a, a stand-in for murmur2
+	h := uint32(2166136261)
+	for i := 0; i < len(key); i++ {
+		h = (h ^ uint32(key[i])) * 16777619
+	}
+	return h
+}
+
+type Topic struct {
+	mu         sync.Mutex
+	Partitions [][]Rec
+}
+
+func NewTopic(count int) *Topic { return &Topic{Partitions: make([][]Rec, count)} }
+
+func (t *Topic) Produce(key, value string) Placement {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	partition := int(hashKey(key)) % len(t.Partitions)
+	offset := len(t.Partitions[partition])
+	t.Partitions[partition] = append(t.Partitions[partition], Rec{key, value, offset})
+	return Placement{partition, offset}
+}
+
+type ConsumerGroup struct {
+	mu         sync.Mutex
+	topic      *Topic
+	Committed  []int            // next offset to read, per partition
+	assignment map[string][]int // member -> partitions
+}
+
+func NewConsumerGroup(t *Topic) *ConsumerGroup {
+	return &ConsumerGroup{topic: t, Committed: make([]int, len(t.Partitions)), assignment: map[string][]int{}}
+}
+
+// Rebalance gives each partition to exactly one member; it simply recomputes the assignment.
+func (g *ConsumerGroup) Rebalance(members []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.assignment = map[string][]int{}
+	for p := range g.topic.Partitions {
+		m := members[p%len(members)]
+		g.assignment[m] = append(g.assignment[m], p)
+	}
+}
+
+func (g *ConsumerGroup) PartitionsOf(member string) []int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.assignment[member]
+}
+
+// Poll returns up to max records per partition from the member's partitions, starting at the committed offsets.
+func (g *ConsumerGroup) Poll(member string, max int) []Polled {
+	var out []Polled
+	for _, p := range g.PartitionsOf(member) {
+		g.topic.mu.Lock()
+		log := g.topic.Partitions[p]
+		g.topic.mu.Unlock()
+		g.mu.Lock()
+		from := min(g.Committed[p], len(log))
+		g.mu.Unlock()
+		for _, rec := range log[from:min(len(log), from+max)] {
+			out = append(out, Polled{p, rec})
+		}
+	}
+	return out
+}
+
+func (g *ConsumerGroup) Commit(partition, nextOffset int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.Committed[partition] = max(g.Committed[partition], nextOffset)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Rec { key: String, value: String, offset: usize }
+
+#[derive(Debug, PartialEq)]
+struct Placement { partition: usize, offset: usize }
+
+fn hash_key(key: &str) -> u32 {   // FNV-1a, a stand-in for murmur2
+    key.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619))
+}
+
+struct Topic { partitions: Vec<Vec<Rec>> }
+
+impl Topic {
+    fn new(count: usize) -> Self { Self { partitions: vec![Vec::new(); count] } }
+
+    fn produce(&mut self, key: &str, value: &str) -> Placement {
+        let partition = hash_key(key) as usize % self.partitions.len();
+        let log = &mut self.partitions[partition];
+        let offset = log.len();
+        log.push(Rec { key: key.into(), value: value.into(), offset });
+        Placement { partition, offset }
+    }
+}
+
+struct ConsumerGroup {
+    committed: Vec<usize>,                       // next offset to read, per partition
+    assignment: HashMap<String, Vec<usize>>,     // member -> partitions
+}
+
+impl ConsumerGroup {
+    fn new(topic: &Topic) -> Self { Self { committed: vec![0; topic.partitions.len()], assignment: HashMap::new() } }
+
+    // Each partition goes to exactly one member; a rebalance simply recomputes the assignment.
+    fn rebalance(&mut self, topic: &Topic, members: &[&str]) {
+        self.assignment = members.iter().map(|m| (m.to_string(), Vec::new())).collect();
+        for p in 0..topic.partitions.len() {
+            self.assignment.get_mut(members[p % members.len()]).unwrap().push(p);
+        }
+    }
+
+    fn partitions_of(&self, member: &str) -> &[usize] { self.assignment.get(member).map_or(&[], Vec::as_slice) }
+
+    // Poll up to max records per partition from the member's partitions, starting at the committed offsets.
+    fn poll(&self, topic: &Topic, member: &str, max: usize) -> Vec<(usize, Rec)> {
+        let mut out = Vec::new();
+        for &p in self.partitions_of(member) {
+            let log = &topic.partitions[p];
+            let from = self.committed[p].min(log.len());
+            out.extend(log[from..log.len().min(from + max)].iter().map(|rec| (p, rec.clone())));
+        }
+        out
+    }
+
+    fn commit(&mut self, partition: usize, next_offset: usize) {
+        self.committed[partition] = self.committed[partition].max(next_offset);
+    }
+}
+```
+:::
 
 ### Sizing partitions
 
@@ -1730,6 +4373,7 @@ Quorums are not linearizability by themselves: with sloppy quorums, concurrent w
 
 ### A replicated register you can run
 
+:::nodejs
 ```ts
 type Versioned = { value: string; version: number };               // version increases with every write (a logical clock)
 
@@ -1758,6 +4402,171 @@ export class Cluster {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+
+record Versioned(String value, long version) {}   // version increases with every write (a logical clock)
+
+/** What a read returned: unavailable (refused), or the newest value seen (null if none of the replicas had one). */
+record ReadResult(boolean available, Versioned value) {
+    static final ReadResult UNAVAILABLE = new ReadResult(false, null);
+}
+
+final class Cluster {
+    final int n;
+    final Versioned[] replicas;
+    final Set<Integer> down = new HashSet<>();                   // replicas unreachable from the coordinator (a partition or a crash)
+    private long clock = 0;
+
+    Cluster(int n) { this.n = n; this.replicas = new Versioned[n]; }
+
+    private List<Integer> all() { List<Integer> l = new ArrayList<>(); for (int i = 0; i < n; i++) l.add(i); return l; }
+
+    // The coordinator tries the replicas in `targets` and succeeds only if at least W reachable ones acknowledge.
+    // A write that gets fewer than W acks may still have landed on some replicas, as in real systems.
+    boolean write(String value, int w, List<Integer> targets) {
+        Versioned v = new Versioned(value, ++clock);
+        int acks = 0;
+        for (int i : targets) if (!down.contains(i)) { replicas[i] = v; acks++; }
+        return acks >= w;
+    }
+
+    boolean write(String value, int w) { return write(value, w, all()); }
+
+    // Ask R reachable replicas (a chosen subset, to model "some replicas answered first") and return the newest version seen.
+    ReadResult read(int r, List<Integer> pick) {
+        List<Integer> answering = pick.stream().filter(i -> !down.contains(i)).limit(r).toList();
+        if (answering.size() < r) return ReadResult.UNAVAILABLE;   // CP behaviour: refuse rather than guess
+        Versioned best = null;
+        for (int i : answering) { Versioned x = replicas[i]; if (x != null && (best == null || x.version() > best.version())) best = x; }
+        return new ReadResult(true, best);
+    }
+
+    ReadResult read(int r) { return read(r, all()); }
+}
+```
+:::
+
+:::go
+```go
+type Versioned struct {
+	Value   string
+	Version int
+}
+
+// Cluster models N replicas. Version increases with every write (a logical clock).
+type Cluster struct {
+	N        int
+	Replicas []*Versioned
+	Down     map[int]bool // replicas unreachable from the coordinator (a partition or a crash)
+	clock    int
+}
+
+func NewCluster(n int) *Cluster { return &Cluster{N: n, Replicas: make([]*Versioned, n), Down: map[int]bool{}} }
+
+func (c *Cluster) all() []int {
+	ids := make([]int, c.N)
+	for i := range ids {
+		ids[i] = i
+	}
+	return ids
+}
+
+// Write tries the replicas in targets (nil means all) and succeeds only if at least w reachable ones acknowledge.
+// A write that gets fewer than w acks may still have landed on some replicas, as in real systems.
+func (c *Cluster) Write(value string, w int, targets []int) bool {
+	if targets == nil {
+		targets = c.all()
+	}
+	c.clock++
+	v := &Versioned{value, c.clock}
+	acks := 0
+	for _, i := range targets {
+		if !c.Down[i] {
+			c.Replicas[i] = v
+			acks++
+		}
+	}
+	return acks >= w
+}
+
+// Read asks r reachable replicas (a chosen subset, to model "some replicas answered first") and returns the newest
+// version seen. ok is false when fewer than r replicas are reachable: CP behaviour, refuse rather than guess.
+func (c *Cluster) Read(r int, pick []int) (best *Versioned, ok bool) {
+	if pick == nil {
+		pick = c.all()
+	}
+	var answering []int
+	for _, i := range pick {
+		if !c.Down[i] && len(answering) < r {
+			answering = append(answering, i)
+		}
+	}
+	if len(answering) < r {
+		return nil, false
+	}
+	for _, i := range answering {
+		if x := c.Replicas[i]; x != nil && (best == nil || x.Version > best.Version) {
+			best = x
+		}
+	}
+	return best, true
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Versioned { value: String, version: u64 }   // version increases with every write (a logical clock)
+
+#[derive(Debug, PartialEq)]
+struct Unavailable;
+
+struct Cluster {
+    replicas: Vec<Option<Versioned>>,
+    down: HashSet<usize>,   // replicas unreachable from the coordinator (a partition or a crash)
+    clock: u64,
+}
+
+impl Cluster {
+    fn new(n: usize) -> Self { Self { replicas: vec![None; n], down: HashSet::new(), clock: 0 } }
+
+    fn all(&self) -> Vec<usize> { (0..self.replicas.len()).collect() }
+
+    // The coordinator tries the replicas in `targets` (None = all) and succeeds only if at least w reachable ones acknowledge.
+    // A write that gets fewer than w acks may still have landed on some replicas, as in real systems.
+    fn write(&mut self, value: &str, w: usize, targets: Option<&[usize]>) -> bool {
+        self.clock += 1;
+        let v = Versioned { value: value.to_string(), version: self.clock };
+        let targets = targets.map_or_else(|| self.all(), <[usize]>::to_vec);
+        let mut acks = 0;
+        for i in targets {
+            if !self.down.contains(&i) {
+                self.replicas[i] = Some(v.clone());
+                acks += 1;
+            }
+        }
+        acks >= w
+    }
+
+    // Ask r reachable replicas (a chosen subset, to model "some replicas answered first") and return the newest version seen.
+    fn read(&self, r: usize, pick: Option<&[usize]>) -> Result<Option<Versioned>, Unavailable> {
+        let pick = pick.map_or_else(|| self.all(), <[usize]>::to_vec);
+        let answering: Vec<usize> = pick.into_iter().filter(|i| !self.down.contains(i)).take(r).collect();
+        if answering.len() < r {
+            return Err(Unavailable);   // CP behaviour: refuse rather than guess
+        }
+        Ok(answering.iter().filter_map(|&i| self.replicas[i].as_ref()).max_by_key(|x| x.version).cloned())
+    }
+}
+```
+:::
 
 The point of the model is the overlap property. Pass `targets` to make a write reach only some replicas (the ones that answered first, say) and then read a different subset: with `R + W > N` the two subsets must intersect, and with `R + W <= N` they may not.
 
@@ -1852,6 +4661,7 @@ A gateway sits between clients and the services and offers one entry point for: 
 
 Risks: it is a single point of failure (run several instances behind a load balancer, keep it stateless), it can become a bottleneck or a new monolith if business logic leaks into it (keep it thin: routing, security, aggregation), and every extra hop adds latency. Products include Kong, NGINX, Envoy, AWS API Gateway, Apigee, and Kubernetes ingress controllers; a service mesh (Istio, Linkerd) handles east-west (service-to-service) concerns such as mTLS, retries and telemetry, while the gateway handles north-south (client-to-system) traffic.
 
+:::nodejs
 ```ts
 type Section<T> = { ok: true; data: T } | { ok: false; error: string };
 
@@ -1879,6 +4689,196 @@ export async function orderPage(userId: string, svc: {
   return { status: 200 as const, body: { profile: profile.data, orders: orders.data, recommendations: recs.ok ? recs.data : [], degraded: !recs.ok } };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.concurrent.*;
+
+record Section<T>(boolean ok, T data, String error) {
+    static <T> Section<T> ok(T data) { return new Section<>(true, data, null); }
+    static <T> Section<T> failed(String error) { return new Section<>(false, null, error); }
+}
+
+record Profile(String name) {}
+record Order(int id, int total) {}
+
+interface Services {
+    Profile profile(String id) throws Exception;
+    List<Order> orders(String id) throws Exception;
+    List<String> recommendations(String id) throws Exception;
+}
+
+record Page(int status, Profile profile, List<Order> orders, List<String> recommendations, boolean degraded, List<String> errors) {}
+
+final class Gateway {
+    // Call one downstream with a deadline; a failure becomes a marked-missing section rather than failing the whole page.
+    // (In production, also pass the deadline to the HTTP client so the abandoned call is cancelled.)
+    static <T> CompletableFuture<Section<T>> section(String name, Callable<T> call, long timeoutMs) {
+        return CompletableFuture.supplyAsync(() -> {
+                try { return call.call(); } catch (Exception e) { throw new CompletionException(e); }
+            })
+            .orTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .handle((value, err) -> {
+                if (err == null) return Section.ok(value);
+                Throwable cause = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
+                return Section.<T>failed(name + ": " + (cause instanceof TimeoutException ? "timed out after " + timeoutMs + " ms" : cause.getMessage()));
+            });
+    }
+
+    static Page orderPage(String userId, Services svc) {
+        var profile = section("profile", () -> svc.profile(userId), 300);               // in parallel: the latency is the slowest call, not the sum
+        var orders = section("orders", () -> svc.orders(userId), 500);
+        var recs = section("recommendations", () -> svc.recommendations(userId), 150);   // optional content gets a tight deadline
+        Section<Profile> p = profile.join();
+        Section<List<Order>> o = orders.join();
+        Section<List<String>> r = recs.join();
+        // Essential parts fail the request; optional parts degrade it.
+        if (!p.ok() || !o.ok()) return new Page(502, null, null, null, false, java.util.stream.Stream.of(p.error(), o.error()).filter(java.util.Objects::nonNull).toList());
+        return new Page(200, p.data(), o.data(), r.ok() ? r.data() : List.of(), !r.ok(), List.of());
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Section[T any] struct {
+	OK   bool
+	Data T
+	Err  string
+}
+
+type Profile struct{ Name string }
+type Order struct{ ID, Total int }
+
+type Services interface {
+	Profile(ctx context.Context, id string) (Profile, error)
+	Orders(ctx context.Context, id string) ([]Order, error)
+	Recommendations(ctx context.Context, id string) ([]string, error)
+}
+
+type Page struct {
+	Status          int
+	Profile         Profile
+	Orders          []Order
+	Recommendations []string
+	Degraded        bool
+	Errors          []string
+}
+
+// section calls one downstream with a deadline; a failure becomes a marked-missing section rather than failing the whole page.
+func section[T any](name string, timeout time.Duration, call func(ctx context.Context) (T, error)) Section[T] {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout) // the deadline travels with the call, so the downstream can stop work
+	defer cancel()
+	data, err := call(ctx)
+	if err != nil {
+		return Section[T]{Err: fmt.Sprintf("%s: %v", name, err)}
+	}
+	return Section[T]{OK: true, Data: data}
+}
+
+func OrderPage(userID string, svc Services) Page {
+	var (
+		wg      sync.WaitGroup
+		profile Section[Profile]
+		orders  Section[[]Order]
+		recs    Section[[]string]
+	)
+	wg.Add(3) // in parallel: the latency is the slowest call, not the sum
+	go func() {
+		defer wg.Done()
+		profile = section("profile", 300*time.Millisecond, func(ctx context.Context) (Profile, error) { return svc.Profile(ctx, userID) })
+	}()
+	go func() {
+		defer wg.Done()
+		orders = section("orders", 500*time.Millisecond, func(ctx context.Context) ([]Order, error) { return svc.Orders(ctx, userID) })
+	}()
+	go func() {
+		defer wg.Done()
+		recs = section("recommendations", 150*time.Millisecond, func(ctx context.Context) ([]string, error) { return svc.Recommendations(ctx, userID) }) // optional content gets a tight deadline
+	}()
+	wg.Wait()
+	// Essential parts fail the request; optional parts degrade it.
+	if !profile.OK || !orders.OK {
+		var errs []string
+		for _, e := range []string{profile.Err, orders.Err} {
+			if e != "" {
+				errs = append(errs, e)
+			}
+		}
+		return Page{Status: 502, Errors: errs}
+	}
+	page := Page{Status: 200, Profile: profile.Data, Orders: orders.Data, Degraded: !recs.OK}
+	if recs.OK {
+		page.Recommendations = recs.Data
+	}
+	return page
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Profile { name: String }
+
+#[derive(Clone, Debug, PartialEq)]
+struct Order { id: u32, total: u32 }
+
+trait Services: Send + Sync {
+    fn profile(&self, id: &str) -> Result<Profile, String>;
+    fn orders(&self, id: &str) -> Result<Vec<Order>, String>;
+    fn recommendations(&self, id: &str) -> Result<Vec<String>, String>;
+}
+
+#[derive(Debug)]
+struct Page { status: u16, profile: Option<Profile>, orders: Vec<Order>, recommendations: Vec<String>, degraded: bool, errors: Vec<String> }
+
+// Call one downstream with a deadline; a failure becomes a marked-missing section rather than failing the whole page.
+// (In production, also pass the deadline to the HTTP client so the abandoned call is cancelled.)
+fn section<T: Send + 'static>(name: &str, timeout_ms: u64, call: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || { let _ = tx.send(call()); });
+    match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+        Ok(Ok(data)) => Ok(data),
+        Ok(Err(e)) => Err(format!("{name}: {e}")),
+        Err(_) => Err(format!("{name}: timed out after {timeout_ms} ms")),
+    }
+}
+
+fn order_page(user_id: &str, svc: &Arc<dyn Services>) -> Page {
+    let (profile, orders, recs) = thread::scope(|s| {          // in parallel: the latency is the slowest call, not the sum
+        let (a, b, c) = (Arc::clone(svc), Arc::clone(svc), Arc::clone(svc));
+        let (ida, idb, idc) = (user_id.to_string(), user_id.to_string(), user_id.to_string());
+        let p = s.spawn(move || section("profile", 300, move || a.profile(&ida)));
+        let o = s.spawn(move || section("orders", 500, move || b.orders(&idb)));
+        let r = s.spawn(move || section("recommendations", 150, move || c.recommendations(&idc)));   // optional content gets a tight deadline
+        (p.join().unwrap(), o.join().unwrap(), r.join().unwrap())
+    });
+    // Essential parts fail the request; optional parts degrade it.
+    match (profile, orders) {
+        (Ok(profile), Ok(orders)) => {
+            let degraded = recs.is_err();
+            Page { status: 200, profile: Some(profile), orders, recommendations: recs.unwrap_or_default(), degraded, errors: vec![] }
+        }
+        (p, o) => Page { status: 502, profile: None, orders: vec![], recommendations: vec![], degraded: false, errors: [p.err(), o.err()].into_iter().flatten().collect() },
+    }
+}
+```
+:::
 
 The aggregation makes two choices explicit: calls run in parallel, each with its own deadline, and each section is classified as essential (failure means an error) or optional (failure means a degraded response with a flag). Without that discipline, the gateway's availability is the product of its dependencies' availabilities.
 
@@ -1955,6 +4955,7 @@ Compensation is semantic, not a rollback: you cannot un-send an email, and a ref
 
 ### Orchestration
 
+:::nodejs
 ```ts
 type Step<C> = {
   name: string;
@@ -1985,6 +4986,124 @@ export async function runSaga<C>(steps: Step<C>[], ctx: C, opts: { compensationR
   return { status: 'completed' };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.*;
+
+interface Action<C> { void apply(C ctx) throws Exception; }
+
+record Step<C>(String name, Action<C> run, Action<C> compensate) {}
+
+sealed interface SagaResult permits Completed, Compensated, Stuck {}
+record Completed() implements SagaResult {}
+record Compensated(String failedStep, String error) implements SagaResult {}
+record Stuck(String failedStep, String stuckCompensation) implements SagaResult {}   // needs an alert and a human or a retry job
+
+final class Saga {
+    static <C> SagaResult run(List<Step<C>> steps, C ctx, int compensationRetries) {
+        Deque<Step<C>> done = new ArrayDeque<>();
+        for (Step<C> step : steps) {
+            try {
+                step.run().apply(ctx);
+                done.push(step);                                       // push to the front, so iteration below is already in reverse order
+            } catch (Exception err) {
+                // undo the completed steps in reverse order; each compensation is retried because it must eventually succeed
+                for (Step<C> prior : done) {
+                    boolean ok = false;
+                    for (int attempt = 0; attempt <= compensationRetries && !ok; attempt++) {
+                        try { prior.compensate().apply(ctx); ok = true; } catch (Exception retry) { /* retry; in production, with backoff and persisted saga state */ }
+                    }
+                    if (!ok) return new Stuck(step.name(), prior.name());
+                }
+                return new Compensated(step.name(), String.valueOf(err.getMessage()));
+            }
+        }
+        return new Completed();
+    }
+}
+```
+:::
+
+:::go
+```go
+type Step[C any] struct {
+	Name       string
+	Run        func(ctx C) error
+	Compensate func(ctx C) error
+}
+
+type SagaResult struct {
+	Status            string // "completed", "compensated" or "stuck"
+	FailedStep        string
+	Error             string
+	StuckCompensation string // set when Status is "stuck": needs an alert and a human or a retry job
+}
+
+func RunSaga[C any](steps []Step[C], ctx C, compensationRetries int) SagaResult {
+	var done []Step[C]
+	for _, step := range steps {
+		if err := step.Run(ctx); err != nil {
+			// undo the completed steps in reverse order; each compensation is retried because it must eventually succeed
+			for i := len(done) - 1; i >= 0; i-- {
+				prior := done[i]
+				ok := false
+				for attempt := 0; attempt <= compensationRetries && !ok; attempt++ {
+					ok = prior.Compensate(ctx) == nil // retry; in production, with backoff and persisted saga state
+				}
+				if !ok {
+					return SagaResult{Status: "stuck", FailedStep: step.Name, StuckCompensation: prior.Name}
+				}
+			}
+			return SagaResult{Status: "compensated", FailedStep: step.Name, Error: err.Error()}
+		}
+		done = append(done, step)
+	}
+	return SagaResult{Status: "completed"}
+}
+```
+:::
+
+:::rust
+```rust
+type Action<C> = Box<dyn Fn(&mut C) -> Result<(), String>>;
+
+struct Step<C> {
+    name: String,
+    run: Action<C>,
+    compensate: Action<C>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SagaResult {
+    Completed,
+    Compensated { failed_step: String, error: String },
+    Stuck { failed_step: String, stuck_compensation: String },   // needs an alert and a human or a retry job
+}
+
+fn run_saga<C>(steps: &[Step<C>], ctx: &mut C, compensation_retries: u32) -> SagaResult {
+    let mut done: Vec<&Step<C>> = Vec::new();
+    for step in steps {
+        match (step.run)(ctx) {
+            Ok(()) => done.push(step),
+            Err(error) => {
+                // undo the completed steps in reverse order; each compensation is retried because it must eventually succeed
+                for prior in done.iter().rev() {
+                    // retry; in production, with backoff and persisted saga state
+                    let ok = (0..=compensation_retries).any(|_| (prior.compensate)(ctx).is_ok());
+                    if !ok {
+                        return SagaResult::Stuck { failed_step: step.name.clone(), stuck_compensation: prior.name.clone() };
+                    }
+                }
+                return SagaResult::Compensated { failed_step: step.name.clone(), error };
+            }
+        }
+    }
+    SagaResult::Completed
+}
+```
+:::
 
 A production orchestrator persists the saga's state after every step (a `sagas` table with `saga_id`, current step, status, payload), so that after a crash it resumes where it left off, retries steps with backoff, and enforces timeouts (a step that never replies fails after N seconds). Tools: Temporal, Camunda, AWS Step Functions and Netflix Conductor implement this durably so you describe the workflow and they provide persistence, retries and timers.
 
@@ -2050,16 +5169,95 @@ A call that fails fast is cheap; a call that hangs is expensive. Suppose service
 
 Every network call needs a timeout, usually several: connect, read, and an overall deadline. Choose them from the dependency's observed latency (a bit above the 99th or 99.9th percentile), not from hope. Pass a **deadline** downstream (a header with the remaining time) so each hop can give up early; there is no point finishing work for a caller that already left. In Node, `AbortSignal.timeout(ms)` cancels `fetch`.
 
+:::nodejs
 ```ts
 export async function fetchWithTimeout(url: string, ms: number): Promise<Response> {
   return fetch(url, { signal: AbortSignal.timeout(ms) });        // aborts the request and rejects with a TimeoutError
 }
 ```
+:::
+
+:::java
+```java
+import java.net.URI;
+import java.net.http.*;
+import java.time.Duration;
+
+final class Http {
+    // The deadline covers the whole exchange; when it passes, send() throws HttpTimeoutException.
+    static HttpResponse<String> fetchWithTimeout(HttpClient client, String url, long ms) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMillis(ms)).GET().build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"context"
+	"io"
+	"net/http"
+	"time"
+)
+
+// FetchWithTimeout's deadline covers connecting, the response headers and reading the body.
+func FetchWithTimeout(url string, d time.Duration) (status int, body string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel() // releases the timer; the request is aborted with context.DeadlineExceeded when d passes
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), err
+}
+```
+:::
+
+:::rust
+```rust
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+// std only, so this speaks plain HTTP/1.0; in real code set .timeout() on a reqwest or hyper client instead.
+// The deadline covers connecting, sending and reading the whole response.
+fn fetch_with_timeout(addr: &str, path: &str, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {} ms", timeout.as_millis()));
+    let remaining = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(timed_out);
+
+    let socket = addr.to_socket_addrs()?.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address"))?;
+    let mut stream = TcpStream::connect_timeout(&socket, remaining()?).map_err(|_| timed_out())?;
+    stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        stream.set_read_timeout(Some(remaining()?))?;     // shrink the timeout as time passes: one deadline for the whole exchange
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(timed_out()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+```
+:::
 
 ### Retries: useful and dangerous
 
 Retry only when it is safe and likely to help: network errors, timeouts, `502/503/504`, `429` (honoring `Retry-After`), and only for idempotent operations (or with an idempotency key). Never blindly retry `400`-class errors or a non-idempotent `POST`. Space retries with exponential backoff and **jitter**, so clients do not retry in lockstep:
 
+:::nodejs
 ```ts
 export const backoff = (attempt: number, baseMs = 100, capMs = 10_000, rand = Math.random) =>
   Math.floor(rand() * Math.min(capMs, baseMs * 2 ** attempt));       // "full jitter": uniformly random below the exponential ceiling
@@ -2078,11 +5276,114 @@ export async function retry<T>(op: (attempt: number) => Promise<T>, opts: { atte
   throw lastError;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.function.*;
+
+final class Retry {
+    interface Op<T> { T run(int attempt) throws Exception; }
+
+    record Options(int attempts, Predicate<Exception> retryable, LongConsumer sleep, DoubleSupplier rand) {}
+
+    // "Full jitter": uniformly random below the exponential ceiling.
+    static long backoff(int attempt, long baseMs, long capMs, DoubleSupplier rand) {
+        return (long) Math.floor(rand.getAsDouble() * Math.min(capMs, baseMs * Math.pow(2, attempt)));
+    }
+
+    static <T> T retry(Op<T> op, Options opts) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < opts.attempts(); attempt++) {
+            try { return op.run(attempt); }
+            catch (Exception e) {
+                last = e;
+                if (opts.retryable() != null && !opts.retryable().test(e)) throw e;     // permanent errors are not retried
+                if (attempt < opts.attempts() - 1) opts.sleep().accept(backoff(attempt, 100, 10_000, opts.rand()));
+            }
+        }
+        throw last;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"math"
+	"time"
+)
+
+// Backoff is "full jitter": uniformly random below the exponential ceiling.
+func Backoff(attempt int, base, cap time.Duration, rand func() float64) time.Duration {
+	ceiling := math.Min(float64(cap), float64(base)*math.Pow(2, float64(attempt)))
+	return time.Duration(math.Floor(rand() * ceiling))
+}
+
+type RetryOptions struct {
+	Attempts  int
+	Retryable func(error) bool // nil means every error is retryable
+	Sleep     func(time.Duration)
+	Rand      func() float64
+}
+
+func Retry[T any](op func(attempt int) (T, error), opts RetryOptions) (T, error) {
+	var zero T
+	var lastErr error
+	for attempt := 0; attempt < opts.Attempts; attempt++ {
+		result, err := op(attempt)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if opts.Retryable != nil && !opts.Retryable(err) { // permanent errors are not retried
+			return zero, err
+		}
+		if attempt < opts.Attempts-1 {
+			opts.Sleep(Backoff(attempt, 100*time.Millisecond, 10*time.Second, opts.Rand))
+		}
+	}
+	return zero, lastErr
+}
+```
+:::
+
+:::rust
+```rust
+// "Full jitter": uniformly random below the exponential ceiling.
+fn backoff(attempt: i32, base_ms: f64, cap_ms: f64, rand: impl Fn() -> f64) -> u64 {
+    (rand() * cap_ms.min(base_ms * 2f64.powi(attempt))).floor() as u64
+}
+
+fn retry<T, E>(
+    attempts: u32,
+    retryable: impl Fn(&E) -> bool,
+    mut sleep: impl FnMut(u64),
+    rand: impl Fn() -> f64,
+    mut op: impl FnMut(u32) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut attempt = 0;
+    loop {
+        match op(attempt) {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                if !retryable(&e) { return Err(e); }                  // permanent errors are not retried
+                if attempt + 1 >= attempts { return Err(e); }         // out of attempts: surface the last error
+                sleep(backoff(attempt as i32, 100.0, 10_000.0, &rand));
+                attempt += 1;
+            }
+        }
+    }
+}
+```
+:::
 
 The danger is **retry amplification**: if each of 3 layers retries 3 times, one user request can become 27 calls to the bottom service exactly when it is struggling. Rules: retry at one layer only (usually the one closest to the user or the edge), cap attempts (2 or 3), use a **retry budget** (for example, retries may add at most 10 percent to the request rate), and stop retrying while a circuit breaker is open.
 
 ### Circuit breaker
 
+:::nodejs
 ```ts
 type State = 'closed' | 'open' | 'half-open';
 
@@ -2131,6 +5432,252 @@ export class CircuitBreaker {
   private trip() { this.state = 'open'; this.openedAt = this.now(); this.failures = 0; this.trialsInFlight = 0; }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.concurrent.Callable;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+
+final class CircuitBreaker {
+    enum State { CLOSED, OPEN, HALF_OPEN }
+
+    record Options(int failureThreshold, long resetTimeoutMs, int halfOpenTrials) {}
+
+    static final class CircuitOpenException extends RuntimeException {
+        CircuitOpenException() { super("circuit open"); }
+    }
+
+    private final Options opts;
+    private final LongSupplier now;
+    private State state = State.CLOSED;
+    private int failures = 0, trialsInFlight = 0;
+    private long openedAt = 0;
+
+    CircuitBreaker(Options opts, LongSupplier now) { this.opts = opts; this.now = now; }
+
+    synchronized State current() { return state; }
+
+    <T> T call(Callable<T> op, Supplier<T> fallback) throws Exception {
+        if (!admit()) return reject(fallback);
+        try {
+            T result = op.call();                                   // the call itself runs outside the lock
+            onSuccess();
+            return result;
+        } catch (Exception e) {
+            onFailure();
+            if (fallback != null) return fallback.get();
+            throw e;
+        }
+    }
+
+    private synchronized boolean admit() {
+        if (state == State.OPEN) {
+            if (now.getAsLong() - openedAt >= opts.resetTimeoutMs()) { state = State.HALF_OPEN; trialsInFlight = 0; }   // cool-down over: probe
+            else return false;                                      // fail fast: no waiting, no load on the dependency
+        }
+        if (state == State.HALF_OPEN) {
+            if (trialsInFlight >= opts.halfOpenTrials()) return false;   // only a few probes at a time
+            trialsInFlight++;
+        }
+        return true;
+    }
+
+    private <T> T reject(Supplier<T> fallback) {
+        if (fallback != null) return fallback.get();
+        throw new CircuitOpenException();
+    }
+
+    private synchronized void onSuccess() { failures = 0; if (state == State.HALF_OPEN) state = State.CLOSED; trialsInFlight = 0; }
+
+    private synchronized void onFailure() {
+        if (state == State.HALF_OPEN) { trip(); return; }           // the probe failed: back to open for another cool-down
+        if (++failures >= opts.failureThreshold()) trip();
+    }
+
+    private void trip() { state = State.OPEN; openedAt = now.getAsLong(); failures = 0; trialsInFlight = 0; }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"errors"
+	"sync"
+)
+
+type State int
+
+const (
+	Closed State = iota
+	Open
+	HalfOpen
+)
+
+var ErrCircuitOpen = errors.New("circuit open")
+
+type BreakerOptions struct {
+	FailureThreshold int
+	ResetTimeoutMs   int64
+	HalfOpenTrials   int
+}
+
+type CircuitBreaker struct {
+	mu                            sync.Mutex
+	opts                          BreakerOptions
+	now                           func() int64
+	state                         State
+	failures, trialsInFlight      int
+	openedAt                      int64
+}
+
+func NewCircuitBreaker(opts BreakerOptions, now func() int64) *CircuitBreaker {
+	return &CircuitBreaker{opts: opts, now: now}
+}
+
+func (b *CircuitBreaker) Current() State { b.mu.Lock(); defer b.mu.Unlock(); return b.state }
+
+// Call runs op through the breaker. fallback may be nil.
+func Call[T any](b *CircuitBreaker, op func() (T, error), fallback func() T) (T, error) {
+	if !b.admit() {
+		return reject(fallback)
+	}
+	result, err := op() // the call itself runs outside the lock
+	if err != nil {
+		b.onFailure()
+		if fallback != nil {
+			return fallback(), nil
+		}
+		return result, err
+	}
+	b.onSuccess()
+	return result, nil
+}
+
+func reject[T any](fallback func() T) (T, error) {
+	if fallback != nil {
+		return fallback(), nil
+	}
+	var zero T
+	return zero, ErrCircuitOpen
+}
+
+func (b *CircuitBreaker) admit() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == Open {
+		if b.now()-b.openedAt >= b.opts.ResetTimeoutMs {
+			b.state, b.trialsInFlight = HalfOpen, 0 // cool-down over: probe
+		} else {
+			return false // fail fast: no waiting, no load on the dependency
+		}
+	}
+	if b.state == HalfOpen {
+		if b.trialsInFlight >= b.opts.HalfOpenTrials {
+			return false // only a few probes at a time
+		}
+		b.trialsInFlight++
+	}
+	return true
+}
+
+func (b *CircuitBreaker) onSuccess() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failures = 0
+	if b.state == HalfOpen {
+		b.state = Closed
+	}
+	b.trialsInFlight = 0
+}
+
+func (b *CircuitBreaker) onFailure() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == HalfOpen { // the probe failed: back to open for another cool-down
+		b.trip()
+		return
+	}
+	if b.failures++; b.failures >= b.opts.FailureThreshold {
+		b.trip()
+	}
+}
+
+func (b *CircuitBreaker) trip() {
+	b.state, b.openedAt, b.failures, b.trialsInFlight = Open, b.now(), 0, 0
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State { Closed, Open, HalfOpen }
+
+struct BreakerOptions { failure_threshold: u32, reset_timeout_ms: u64, half_open_trials: u32 }
+
+#[derive(Debug, PartialEq)]
+enum CallError<E> { CircuitOpen, Failed(E) }
+
+struct Inner { state: State, failures: u32, trials_in_flight: u32, opened_at: u64 }
+
+struct CircuitBreaker<N: Fn() -> u64> { opts: BreakerOptions, now: N, inner: Mutex<Inner> }
+
+impl<N: Fn() -> u64> CircuitBreaker<N> {
+    fn new(opts: BreakerOptions, now: N) -> Self {
+        Self { opts, now, inner: Mutex::new(Inner { state: State::Closed, failures: 0, trials_in_flight: 0, opened_at: 0 }) }
+    }
+
+    fn current(&self) -> State { self.inner.lock().unwrap().state }
+
+    fn call<T, E>(&self, op: impl FnOnce() -> Result<T, E>, fallback: Option<&dyn Fn() -> T>) -> Result<T, CallError<E>> {
+        if !self.admit() {
+            return match fallback { Some(f) => Ok(f()), None => Err(CallError::CircuitOpen) };
+        }
+        match op() {                                                   // the call itself runs outside the lock
+            Ok(v) => { self.on_success(); Ok(v) }
+            Err(e) => {
+                self.on_failure();
+                match fallback { Some(f) => Ok(f()), None => Err(CallError::Failed(e)) }
+            }
+        }
+    }
+
+    fn admit(&self) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        if s.state == State::Open {
+            if (self.now)() - s.opened_at >= self.opts.reset_timeout_ms { s.state = State::HalfOpen; s.trials_in_flight = 0; }   // cool-down over: probe
+            else { return false; }                                     // fail fast: no waiting, no load on the dependency
+        }
+        if s.state == State::HalfOpen {
+            if s.trials_in_flight >= self.opts.half_open_trials { return false; }   // only a few probes at a time
+            s.trials_in_flight += 1;
+        }
+        true
+    }
+
+    fn on_success(&self) {
+        let mut s = self.inner.lock().unwrap();
+        s.failures = 0;
+        if s.state == State::HalfOpen { s.state = State::Closed; }
+        s.trials_in_flight = 0;
+    }
+
+    fn on_failure(&self) {
+        let mut s = self.inner.lock().unwrap();
+        if s.state == State::HalfOpen { self.trip(&mut s); return; }   // the probe failed: back to open for another cool-down
+        s.failures += 1;
+        if s.failures >= self.opts.failure_threshold { self.trip(&mut s); }
+    }
+
+    fn trip(&self, s: &mut Inner) { *s = Inner { state: State::Open, failures: 0, trials_in_flight: 0, opened_at: (self.now)() }; }
+}
+```
+:::
 
 Closed: calls pass and failures are counted (consecutive here; production breakers use a failure rate over a sliding window and a minimum call volume, so a single error among five calls does not trip it). Open: calls fail immediately. Half-open: after the cool-down a limited number of trial calls decide whether to close. Count only the failures that mean the dependency is unhealthy (timeouts, connection errors, 5xx), not client errors like `404`. Expose the state in metrics and alert when it opens.
 
@@ -2138,6 +5685,7 @@ Closed: calls pass and failures are counted (consecutive here; production breake
 
 Named after the watertight compartments of a ship: limit how much of your capacity one dependency can consume, so its failure floods only its own compartment.
 
+:::nodejs
 ```ts
 export class Bulkhead {
   private active = 0;
@@ -2158,6 +5706,110 @@ export class Bulkhead {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+final class Bulkhead {
+    static final class BulkheadFullException extends RuntimeException {
+        BulkheadFullException() { super("bulkhead full"); }
+    }
+
+    private final Semaphore slots;
+    private final int maxQueue;
+    private final AtomicInteger waiting = new AtomicInteger();
+
+    Bulkhead(int maxConcurrent, int maxQueue) { this.slots = new Semaphore(maxConcurrent, true); this.maxQueue = maxQueue; }
+
+    int waiting() { return waiting.get(); }
+
+    <T> T run(Callable<T> op) throws Exception {
+        if (!slots.tryAcquire()) {
+            if (waiting.incrementAndGet() > maxQueue) { waiting.decrementAndGet(); throw new BulkheadFullException(); }   // shed load instead of queueing without limit
+            try { slots.acquire(); } finally { waiting.decrementAndGet(); }
+        }
+        try { return op.call(); }
+        finally { slots.release(); }                                 // let the next waiter in
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"errors"
+	"sync/atomic"
+)
+
+var ErrBulkheadFull = errors.New("bulkhead full")
+
+type Bulkhead struct {
+	slots    chan struct{} // a buffered channel is a counting semaphore
+	maxQueue int32
+	waiting  atomic.Int32
+}
+
+func NewBulkhead(maxConcurrent, maxQueue int) *Bulkhead {
+	return &Bulkhead{slots: make(chan struct{}, maxConcurrent), maxQueue: int32(maxQueue)}
+}
+
+func (b *Bulkhead) Waiting() int { return int(b.waiting.Load()) }
+
+func (b *Bulkhead) Run(op func() error) error {
+	select {
+	case b.slots <- struct{}{}:
+	default:
+		if b.waiting.Add(1) > b.maxQueue { // shed load instead of queueing without limit
+			b.waiting.Add(-1)
+			return ErrBulkheadFull
+		}
+		b.slots <- struct{}{} // wait for a slot
+		b.waiting.Add(-1)
+	}
+	defer func() { <-b.slots }() // let the next waiter in
+	return op()
+}
+```
+:::
+
+:::rust
+```rust
+use std::sync::Condvar;
+
+#[derive(Debug, PartialEq)]
+struct BulkheadFull;
+
+struct Bulkhead { max_concurrent: usize, max_queue: usize, state: Mutex<(usize, usize)>, freed: Condvar }   // state = (active, waiting)
+
+impl Bulkhead {
+    fn new(max_concurrent: usize, max_queue: usize) -> Self { Self { max_concurrent, max_queue, state: Mutex::new((0, 0)), freed: Condvar::new() } }
+
+    fn waiting(&self) -> usize { self.state.lock().unwrap().1 }
+
+    fn run<T>(&self, op: impl FnOnce() -> T) -> Result<T, BulkheadFull> {
+        let mut s = self.state.lock().unwrap();
+        if s.0 >= self.max_concurrent {
+            if s.1 >= self.max_queue { return Err(BulkheadFull); }     // shed load instead of queueing without limit
+            s.1 += 1;
+            while s.0 >= self.max_concurrent { s = self.freed.wait(s).unwrap(); }
+            s.1 -= 1;
+        }
+        s.0 += 1;
+        drop(s);
+        struct Release<'a>(&'a Bulkhead);                              // frees the slot even if op panics
+        impl Drop for Release<'_> {
+            fn drop(&mut self) { self.0.state.lock().unwrap().0 -= 1; self.0.freed.notify_one(); }   // let the next waiter in
+        }
+        let _slot = Release(self);
+        Ok(op())
+    }
+}
+```
+:::
 
 Give each downstream its own bulkhead (a pool of 20 concurrent calls to the recommendation service, 50 to payments) so that a stuck recommendation service cannot consume all workers and block checkout. The same idea appears as separate thread pools, separate connection pools, separate processes or whole separate deployments for critical and non-critical traffic.
 
