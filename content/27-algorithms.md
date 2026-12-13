@@ -15660,6 +15660,7 @@ minutes: 30
 
 ### LRU cache: hash map and doubly linked list
 
+:::nodejs
 ```ts
 class ListNode<K, V> {
   prev: ListNode<K, V> | null = null;
@@ -15702,11 +15703,198 @@ class LRUCache<K, V> {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class LruCache<K, V> {
+    private static final class Node<K, V> {
+        K key;
+        V value;
+        Node<K, V> prev, next;
+        Node(K key, V value) { this.key = key; this.value = value; }
+    }
+
+    private final Map<K, Node<K, V>> map = new HashMap<>();
+    private final Node<K, V> head = new Node<>(null, null);          // sentinel: most recent is head.next
+    private final Node<K, V> tail = new Node<>(null, null);          // sentinel: least recent is tail.prev
+    private final int capacity;
+
+    LruCache(int capacity) {
+        this.capacity = capacity;
+        head.next = tail;
+        tail.prev = head;
+    }
+
+    private void unlink(Node<K, V> n) { n.prev.next = n.next; n.next.prev = n.prev; }
+
+    private void pushFront(Node<K, V> n) {
+        n.next = head.next; n.prev = head;
+        head.next.prev = n; head.next = n;
+    }
+
+    V get(K key) {                                                   // null when the key is absent
+        Node<K, V> n = map.get(key);
+        if (n == null) return null;
+        unlink(n); pushFront(n);                                     // reading makes it the most recently used
+        return n.value;
+    }
+
+    void put(K key, V value) {
+        Node<K, V> existing = map.get(key);
+        if (existing != null) { existing.value = value; unlink(existing); pushFront(existing); return; }
+        if (map.size() == capacity) {
+            Node<K, V> lru = tail.prev;                              // evict the least recently used
+            unlink(lru);
+            map.remove(lru.key);                                     // the node stores its key so we can remove it from the map
+        }
+        Node<K, V> n = new Node<>(key, value);
+        map.put(key, n); pushFront(n);
+    }
+}
+```
+:::
+
+:::go
+```go
+type node[K comparable, V any] struct {
+	key        K
+	value      V
+	prev, next *node[K, V]
+}
+
+type LRUCache[K comparable, V any] struct {
+	m          map[K]*node[K, V]
+	head, tail *node[K, V] // sentinels: most recent is head.next, least recent is tail.prev
+	capacity   int
+}
+
+func NewLRUCache[K comparable, V any](capacity int) *LRUCache[K, V] {
+	c := &LRUCache[K, V]{m: map[K]*node[K, V]{}, head: &node[K, V]{}, tail: &node[K, V]{}, capacity: capacity}
+	c.head.next = c.tail
+	c.tail.prev = c.head
+	return c
+}
+
+func (c *LRUCache[K, V]) unlink(n *node[K, V]) { n.prev.next = n.next; n.next.prev = n.prev }
+
+func (c *LRUCache[K, V]) pushFront(n *node[K, V]) {
+	n.next, n.prev = c.head.next, c.head
+	c.head.next.prev = n
+	c.head.next = n
+}
+
+func (c *LRUCache[K, V]) Get(key K) (V, bool) {
+	n, ok := c.m[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	c.unlink(n)
+	c.pushFront(n) // reading makes it the most recently used
+	return n.value, true
+}
+
+func (c *LRUCache[K, V]) Put(key K, value V) {
+	if n, ok := c.m[key]; ok {
+		n.value = value
+		c.unlink(n)
+		c.pushFront(n)
+		return
+	}
+	if len(c.m) == c.capacity {
+		lru := c.tail.prev // evict the least recently used
+		c.unlink(lru)
+		delete(c.m, lru.key) // the node stores its key so we can remove it from the map
+	}
+	n := &node[K, V]{key: key, value: value}
+	c.m[key] = n
+	c.pushFront(n)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::hash::Hash;
+
+// A doubly linked list in Rust is easiest as an arena: nodes live in a Vec and link to each other by index.
+const HEAD: usize = 0;                                       // sentinel: most recent is nodes[HEAD].next
+const TAIL: usize = 1;                                       // sentinel: least recent is nodes[TAIL].prev
+
+struct Node<K, V> { key: Option<K>, value: Option<V>, prev: usize, next: usize }
+
+struct LruCache<K, V> {
+    map: HashMap<K, usize>,                                  // key -> index into nodes
+    nodes: Vec<Node<K, V>>,
+    capacity: usize,                                         // must be at least 1
+}
+
+impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        let nodes = vec![
+            Node { key: None, value: None, prev: HEAD, next: TAIL },
+            Node { key: None, value: None, prev: HEAD, next: TAIL },
+        ];
+        LruCache { map: HashMap::new(), nodes, capacity }
+    }
+
+    fn unlink(&mut self, i: usize) {
+        let (p, n) = (self.nodes[i].prev, self.nodes[i].next);
+        self.nodes[p].next = n;
+        self.nodes[n].prev = p;
+    }
+
+    fn push_front(&mut self, i: usize) {
+        let first = self.nodes[HEAD].next;
+        self.nodes[i].next = first;
+        self.nodes[i].prev = HEAD;
+        self.nodes[first].prev = i;
+        self.nodes[HEAD].next = i;
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let i = *self.map.get(key)?;
+        self.unlink(i);
+        self.push_front(i);                                  // reading makes it the most recently used
+        self.nodes[i].value.as_ref()
+    }
+
+    fn put(&mut self, key: K, value: V) {
+        if let Some(&i) = self.map.get(&key) {
+            self.nodes[i].value = Some(value);
+            self.unlink(i);
+            self.push_front(i);
+            return;
+        }
+        let i = if self.map.len() == self.capacity {
+            let lru = self.nodes[TAIL].prev;                 // evict the least recently used and reuse its slot
+            self.unlink(lru);
+            let old_key = self.nodes[lru].key.take().unwrap();   // the node stores its key so we can remove it from the map
+            self.map.remove(&old_key);
+            lru
+        } else {
+            self.nodes.push(Node { key: None, value: None, prev: HEAD, next: TAIL });
+            self.nodes.len() - 1
+        };
+        self.nodes[i].key = Some(key.clone());
+        self.nodes[i].value = Some(value);
+        self.map.insert(key, i);
+        self.push_front(i);
+    }
+}
+```
+:::
 
 The map gives O(1) lookup but no order; the list gives order but O(n) lookup. Together every operation is O(1). The list must be doubly linked because unlinking an arbitrary node needs its predecessor, and each node keeps its key because eviction starts from the list and has to delete the matching map entry. Sentinels mean there is never an "empty list" or "node is the head" branch.
 
 ### The short version with Map
 
+:::nodejs
 ```ts
 class LRUMap<K, V> {
   private map = new Map<K, V>();                        // a Map iterates in insertion order
@@ -15724,11 +15912,122 @@ class LRUMap<K, V> {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.LinkedHashMap;
+
+final class LruMap<K, V> {
+    private final Map<K, V> map = new LinkedHashMap<>();             // iterates in insertion order
+    private final int capacity;
+
+    LruMap(int capacity) { this.capacity = capacity; }
+
+    V get(K key) {
+        if (!map.containsKey(key)) return null;
+        V value = map.remove(key);
+        map.put(key, value);                                         // re-insert: now the newest
+        return value;
+    }
+
+    void put(K key, V value) {
+        map.remove(key);
+        map.put(key, value);
+        if (map.size() > capacity) map.remove(map.keySet().iterator().next());   // the first key is the oldest
+    }
+}
+```
+:::
+
+:::go
+```go
+import "container/list"
+
+// LRUList is the same cache on top of the standard library's doubly linked list.
+type LRUList[K comparable, V any] struct {
+	items    map[K]*list.Element
+	order    *list.List // front = most recent
+	capacity int
+}
+
+type entry[K comparable, V any] struct {
+	key   K
+	value V
+}
+
+func NewLRUList[K comparable, V any](capacity int) *LRUList[K, V] {
+	return &LRUList[K, V]{items: map[K]*list.Element{}, order: list.New(), capacity: capacity}
+}
+
+func (c *LRUList[K, V]) Get(key K) (V, bool) {
+	el, ok := c.items[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*entry[K, V]).value, true
+}
+
+func (c *LRUList[K, V]) Put(key K, value V) {
+	if el, ok := c.items[key]; ok {
+		el.Value.(*entry[K, V]).value = value
+		c.order.MoveToFront(el)
+		return
+	}
+	c.items[key] = c.order.PushFront(&entry[K, V]{key, value})
+	if c.order.Len() > c.capacity {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.items, oldest.Value.(*entry[K, V]).key)
+	}
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::VecDeque;
+
+// Standard-library only, and much shorter: Rust has no insertion-ordered map, so recency lives in a VecDeque.
+// Touching a key is O(n), which is fine for small caches; for a large one use the `lru` crate.
+struct LruSimple<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,                                      // front = oldest, back = newest
+    capacity: usize,
+}
+
+impl<K: Clone + Eq + Hash, V> LruSimple<K, V> {
+    fn new(capacity: usize) -> Self { LruSimple { map: HashMap::new(), order: VecDeque::new(), capacity } }
+
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) { self.order.remove(pos); }
+        self.order.push_back(key.clone());                   // re-insert: now the newest
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.map.contains_key(key) { return None; }
+        self.touch(key);
+        self.map.get(key)
+    }
+
+    fn put(&mut self, key: K, value: V) {
+        self.touch(&key);
+        self.map.insert(key, value);
+        if self.map.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() { self.map.remove(&oldest); }   // the front is the oldest
+        }
+    }
+}
+```
+:::
 
 Mention that this relies on the iteration-order guarantee of `Map`, and that it is the right answer in production JavaScript. In an interview, write the list version if the problem says "implement from scratch", because the point is the structure.
 
 ### MinStack
 
+:::nodejs
 ```ts
 class MinStack {
   private stack: [value: number, minSoFar: number][] = [];
@@ -15738,11 +16037,88 @@ class MinStack {
   getMin() { return this.stack[this.stack.length - 1][1]; }   // the minimum when this element was on top
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+final class MinStack {
+    private final Deque<int[]> stack = new ArrayDeque<>();           // {value, minSoFar}
+
+    void push(int x) { stack.push(new int[]{x, stack.isEmpty() ? x : Math.min(x, getMin())}); }
+    int pop() { return stack.pop()[0]; }
+    int top() { return stack.peek()[0]; }
+    int getMin() { return stack.peek()[1]; }                         // the minimum when this element was on top
+}
+```
+:::
+
+:::go
+```go
+type MinStack struct {
+	stack [][2]int // {value, minSoFar}
+}
+
+func (s *MinStack) Push(x int) {
+	m := x
+	if len(s.stack) > 0 {
+		m = min(x, s.stack[len(s.stack)-1][1])
+	}
+	s.stack = append(s.stack, [2]int{x, m})
+}
+
+func (s *MinStack) Pop() (int, bool) {
+	if len(s.stack) == 0 {
+		return 0, false
+	}
+	top := s.stack[len(s.stack)-1]
+	s.stack = s.stack[:len(s.stack)-1]
+	return top[0], true
+}
+
+func (s *MinStack) Top() (int, bool) {
+	if len(s.stack) == 0 {
+		return 0, false
+	}
+	return s.stack[len(s.stack)-1][0], true
+}
+
+// GetMin is the minimum when the current top element was pushed.
+func (s *MinStack) GetMin() (int, bool) {
+	if len(s.stack) == 0 {
+		return 0, false
+	}
+	return s.stack[len(s.stack)-1][1], true
+}
+```
+:::
+
+:::rust
+```rust
+struct MinStack {
+    stack: Vec<(i32, i32)>,                                  // (value, min so far)
+}
+
+impl MinStack {
+    fn new() -> Self { MinStack { stack: vec![] } }
+    fn push(&mut self, x: i32) {
+        let m = self.stack.last().map_or(x, |&(_, m)| x.min(m));
+        self.stack.push((x, m));
+    }
+    fn pop(&mut self) -> Option<i32> { self.stack.pop().map(|(v, _)| v) }
+    fn top(&self) -> Option<i32> { self.stack.last().map(|&(v, _)| v) }
+    fn get_min(&self) -> Option<i32> { self.stack.last().map(|&(_, m)| m) }   // the minimum when this element was on top
+}
+```
+:::
 
 Each entry remembers the minimum of everything beneath and including it, so after a `pop` the previous minimum is right there. This costs O(n) extra space, and the same idea gives a max stack, and (with two stacks of counts) a queue with an O(1) minimum.
 
 ### RandomizedSet: array plus map
 
+:::nodejs
 ```ts
 class RandomizedSet {
   private values: number[] = [];
@@ -15763,11 +16139,114 @@ class RandomizedSet {
   getRandom(): number { return this.values[Math.floor(Math.random() * this.values.length)]; }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+final class RandomizedSet {
+    private final List<Integer> values = new ArrayList<>();
+    private final Map<Integer, Integer> index = new HashMap<>();     // value -> position in values
+    private final Random rng = new Random();
+
+    boolean insert(int v) {
+        if (index.containsKey(v)) return false;
+        index.put(v, values.size()); values.add(v);
+        return true;
+    }
+
+    boolean remove(int v) {
+        Integer i = index.get(v);
+        if (i == null) return false;
+        int last = values.get(values.size() - 1);
+        values.set(i, last); index.put(last, i);                     // move the last element into the hole
+        values.remove(values.size() - 1); index.remove(v);           // delete after the put: if v was last, this removes it again
+        return true;
+    }
+
+    int getRandom() { return values.get(rng.nextInt(values.size())); }
+}
+```
+:::
+
+:::go
+```go
+import "math/rand/v2"
+
+type RandomizedSet struct {
+	values []int
+	index  map[int]int // value -> position in values
+}
+
+func NewRandomizedSet() *RandomizedSet { return &RandomizedSet{index: map[int]int{}} }
+
+func (s *RandomizedSet) Insert(v int) bool {
+	if _, ok := s.index[v]; ok {
+		return false
+	}
+	s.index[v] = len(s.values)
+	s.values = append(s.values, v)
+	return true
+}
+
+func (s *RandomizedSet) Remove(v int) bool {
+	i, ok := s.index[v]
+	if !ok {
+		return false
+	}
+	last := s.values[len(s.values)-1]
+	s.values[i], s.index[last] = last, i // move the last element into the hole
+	s.values = s.values[:len(s.values)-1]
+	delete(s.index, v) // delete after the set: if v was last, this removes it again
+	return true
+}
+
+func (s *RandomizedSet) GetRandom() int { return s.values[rand.IntN(len(s.values))] }
+```
+:::
+
+:::rust
+```rust
+use rand::Rng;
+
+struct RandomizedSet {
+    values: Vec<i32>,
+    index: HashMap<i32, usize>,                              // value -> position in values
+}
+
+impl RandomizedSet {
+    fn new() -> Self { RandomizedSet { values: vec![], index: HashMap::new() } }
+
+    fn insert(&mut self, v: i32) -> bool {
+        if self.index.contains_key(&v) { return false; }
+        self.index.insert(v, self.values.len());
+        self.values.push(v);
+        true
+    }
+
+    fn remove(&mut self, v: i32) -> bool {
+        let Some(&i) = self.index.get(&v) else { return false };
+        let last = *self.values.last().unwrap();
+        self.values[i] = last;
+        self.index.insert(last, i);                          // move the last element into the hole
+        self.values.pop();
+        self.index.remove(&v);                               // remove after the insert: if v was last, this removes it again
+        true
+    }
+
+    fn get_random(&self) -> i32 { self.values[rand::rng().random_range(0..self.values.len())] }
+}
+```
+:::
 
 Random access needs an array (uniform index), and O(1) deletion from an array is only possible at the end, so the last element fills the gap. The order of the two final lines matters when `v` is itself the last element: the entry for `last` was just rewritten and must then be deleted.
 
 ### SnapshotArray: version lists and binary search
 
+:::nodejs
 ```ts
 class SnapshotArray {
   private history: [snapId: number, value: number][][];     // per index, only the changes
@@ -15790,6 +16269,111 @@ class SnapshotArray {
   }
 }
 ```
+:::
+
+:::java
+```java
+final class SnapshotArray {
+    private final List<List<int[]>> history = new ArrayList<>();     // per index, only the changes: {snapId, value}
+    private int snapId = 0;
+
+    SnapshotArray(int length) {
+        for (int i = 0; i < length; i++) { List<int[]> h = new ArrayList<>(); h.add(new int[]{0, 0}); history.add(h); }
+    }
+
+    void set(int index, int val) {
+        List<int[]> h = history.get(index);
+        int[] lastEntry = h.get(h.size() - 1);
+        if (lastEntry[0] == snapId) lastEntry[1] = val;              // already changed in this version: overwrite
+        else h.add(new int[]{snapId, val});
+    }
+
+    int snap() { return snapId++; }                                  // O(1): nothing is copied
+
+    int get(int index, int snapId) {
+        List<int[]> h = history.get(index);
+        int lo = 0, hi = h.size() - 1;
+        while (lo < hi) {                                            // last entry with id <= snapId
+            int mid = (lo + hi + 1) >> 1;
+            if (h.get(mid)[0] <= snapId) lo = mid; else hi = mid - 1;
+        }
+        return h.get(lo)[1];
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+type change struct{ snapID, value int }
+
+type SnapshotArray struct {
+	history [][]change // per index, only the changes
+	snapID  int
+}
+
+func NewSnapshotArray(length int) *SnapshotArray {
+	h := make([][]change, length)
+	for i := range h {
+		h[i] = []change{{0, 0}}
+	}
+	return &SnapshotArray{history: h}
+}
+
+func (s *SnapshotArray) Set(index, val int) {
+	h := s.history[index]
+	if last := &h[len(h)-1]; last.snapID == s.snapID { // already changed in this version: overwrite
+		last.value = val
+	} else {
+		s.history[index] = append(h, change{s.snapID, val})
+	}
+}
+
+// Snap is O(1): nothing is copied.
+func (s *SnapshotArray) Snap() int {
+	s.snapID++
+	return s.snapID - 1
+}
+
+func (s *SnapshotArray) Get(index, snapID int) int {
+	h := s.history[index]
+	i := sort.Search(len(h), func(k int) bool { return h[k].snapID > snapID }) // first entry with id > snapID...
+	return h[i-1].value                                                          // ...so the one before it is the last with id <= snapID
+}
+```
+:::
+
+:::rust
+```rust
+struct SnapshotArray {
+    history: Vec<Vec<(usize, i32)>>,                         // per index, only the changes: (snap id, value)
+    snap_id: usize,
+}
+
+impl SnapshotArray {
+    fn new(length: usize) -> Self { SnapshotArray { history: vec![vec![(0, 0)]; length], snap_id: 0 } }
+
+    fn set(&mut self, index: usize, val: i32) {
+        let h = &mut self.history[index];
+        let last = h.last_mut().unwrap();
+        if last.0 == self.snap_id { last.1 = val; }          // already changed in this version: overwrite
+        else { h.push((self.snap_id, val)); }
+    }
+
+    fn snap(&mut self) -> usize {                            // O(1): nothing is copied
+        self.snap_id += 1;
+        self.snap_id - 1
+    }
+
+    fn get(&self, index: usize, snap_id: usize) -> i32 {
+        let h = &self.history[index];
+        h[h.partition_point(|&(id, _)| id <= snap_id) - 1].1  // the last entry with id <= snap_id
+    }
+}
+```
+:::
 
 Copying the whole array on every `snap` would cost O(n) time and memory per snapshot; recording only the changes costs O(1) per `snap` and O(log changes) per `get`.
 
@@ -15862,6 +16446,7 @@ minutes: 25
 
 ### Trap 1: sliding window needs a monotonic condition
 
+:::nodejs
 ```ts
 // Longest subarray with sum <= k. Valid ONLY for non-negative numbers: adding an element never lowers the sum.
 function longestSumAtMostKWindow(a: number[], k: number): number {
@@ -15887,11 +16472,117 @@ function longestSumExactlyK(a: number[], k: number): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class Windows {
+    // Longest subarray with sum <= k. Valid ONLY for non-negative numbers: adding an element never lowers the sum.
+    static int longestSumAtMostKWindow(int[] a, long k) {
+        int best = 0, left = 0;
+        long sum = 0;
+        for (int right = 0; right < a.length; right++) {
+            sum += a[right];
+            while (sum > k && left <= right) sum -= a[left++];    // shrink until valid again
+            best = Math.max(best, right - left + 1);
+        }
+        return best;
+    }
+
+    // Longest subarray with sum EXACTLY k, negatives allowed: prefix sums and a map from prefix value to first index.
+    static int longestSumExactlyK(int[] a, long k) {
+        Map<Long, Integer> first = new HashMap<>();
+        first.put(0L, -1);                                        // the empty prefix ends before index 0
+        long sum = 0;
+        int best = 0;
+        for (int i = 0; i < a.length; i++) {
+            sum += a[i];
+            Integer j = first.get(sum - k);
+            if (j != null) best = Math.max(best, i - j);          // the subarray (j, i] has sum k
+            first.putIfAbsent(sum, i);                            // keep the earliest index for the longest range
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+// longestSumAtMostKWindow returns the longest subarray with sum <= k.
+// Valid ONLY for non-negative numbers: adding an element never lowers the sum.
+func longestSumAtMostKWindow(a []int, k int) int {
+	best, sum, left := 0, 0, 0
+	for right := range a {
+		sum += a[right]
+		for sum > k && left <= right { // shrink until valid again
+			sum -= a[left]
+			left++
+		}
+		best = max(best, right-left+1)
+	}
+	return best
+}
+
+// longestSumExactlyK returns the longest subarray with sum EXACTLY k, negatives allowed:
+// prefix sums and a map from prefix value to first index.
+func longestSumExactlyK(a []int, k int) int {
+	first := map[int]int{0: -1} // the empty prefix ends before index 0
+	sum, best := 0, 0
+	for i, x := range a {
+		sum += x
+		if j, ok := first[sum-k]; ok { // the subarray (j, i] has sum k
+			best = max(best, i-j)
+		}
+		if _, ok := first[sum]; !ok { // keep the earliest index for the longest range
+			first[sum] = i
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+// Longest subarray with sum <= k. Valid ONLY for non-negative numbers: adding an element never lowers the sum.
+fn longest_sum_at_most_k_window(a: &[u32], k: u64) -> usize {
+    let (mut best, mut sum, mut left) = (0, 0u64, 0);
+    for right in 0..a.len() {
+        sum += u64::from(a[right]);
+        while sum > k && left <= right {                    // shrink until valid again
+            sum -= u64::from(a[left]);
+            left += 1;
+        }
+        best = best.max(right + 1 - left);
+    }
+    best
+}
+
+// Longest subarray with sum EXACTLY k, negatives allowed: prefix sums and a map from prefix value to first index.
+fn longest_sum_exactly_k(a: &[i64], k: i64) -> usize {
+    let mut first: HashMap<i64, isize> = HashMap::from([(0, -1)]);   // the empty prefix ends before index 0
+    let (mut sum, mut best) = (0i64, 0usize);
+    for (i, &x) in a.iter().enumerate() {
+        sum += x;
+        if let Some(&j) = first.get(&(sum - k)) { best = best.max((i as isize - j) as usize); }   // the subarray (j, i] has sum k
+        first.entry(sum).or_insert(i as isize);             // keep the earliest index for the longest range
+    }
+    best
+}
+```
+:::
 
 With negatives, growing the window can lower the sum and shrinking can raise it, so "move `left` when the sum is too big" throws away prefixes that a later negative number would have repaired: for `[2, -1]` and `k = 1`, the window drops the `2` as soon as the sum exceeds 1 and reports length 1, although the whole array sums to 1 (length 2); an "exactly 1" window version reports 0 on the same input. Prefix sums do not care about signs: the sum of `(j, i]` is `prefix[i] - prefix[j]`, so you only need to look up `prefix[i] - k`. The tell is the word "exactly" or any negative number in the input.
 
 ### Trap 2: greedy needs a proof, dynamic programming needs none of that
 
+:::nodejs
 ```ts
 function coinChangeGreedy(coins: number[], amount: number): number {
   let count = 0;
@@ -15909,11 +16600,111 @@ function coinChangeDP(coins: number[], amount: number): number {
   return dp[amount] === Infinity ? -1 : dp[amount];
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class CoinChange {
+    static int coinChangeGreedy(int[] coins, int amount) {
+        int[] sorted = coins.clone();
+        Arrays.sort(sorted);
+        int count = 0;
+        for (int i = sorted.length - 1; i >= 0; i--) {            // always take the biggest coin that fits
+            count += amount / sorted[i];
+            amount %= sorted[i];
+        }
+        return amount == 0 ? count : -1;
+    }
+
+    static int coinChangeDP(int[] coins, int amount) {
+        int inf = Integer.MAX_VALUE;
+        int[] dp = new int[amount + 1];
+        Arrays.fill(dp, inf);
+        dp[0] = 0;
+        for (int a = 1; a <= amount; a++) for (int c : coins) if (c <= a && dp[a - c] != inf) dp[a] = Math.min(dp[a], dp[a - c] + 1);
+        return dp[amount] == inf ? -1 : dp[amount];
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"math"
+	"slices"
+)
+
+func coinChangeGreedy(coins []int, amount int) int {
+	sorted := slices.Clone(coins)
+	slices.Sort(sorted)
+	count := 0
+	for i := len(sorted) - 1; i >= 0; i-- { // always take the biggest coin that fits
+		count += amount / sorted[i]
+		amount %= sorted[i]
+	}
+	if amount != 0 {
+		return -1
+	}
+	return count
+}
+
+func coinChangeDP(coins []int, amount int) int {
+	dp := make([]int, amount+1)
+	for i := range dp {
+		dp[i] = math.MaxInt
+	}
+	dp[0] = 0
+	for a := 1; a <= amount; a++ {
+		for _, c := range coins {
+			if c <= a && dp[a-c] != math.MaxInt {
+				dp[a] = min(dp[a], dp[a-c]+1)
+			}
+		}
+	}
+	if dp[amount] == math.MaxInt {
+		return -1
+	}
+	return dp[amount]
+}
+```
+:::
+
+:::rust
+```rust
+fn coin_change_greedy(coins: &[u32], mut amount: u32) -> Option<u32> {
+    let mut sorted = coins.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let mut count = 0;
+    for c in sorted {                                       // always take the biggest coin that fits
+        count += amount / c;
+        amount %= c;
+    }
+    (amount == 0).then_some(count)
+}
+
+fn coin_change_dp(coins: &[u32], amount: usize) -> Option<u32> {
+    let mut dp: Vec<Option<u32>> = vec![None; amount + 1];  // None means "cannot make this amount"
+    dp[0] = Some(0);
+    for a in 1..=amount {
+        for &c in coins {
+            if let Some(prev) = (c as usize <= a).then(|| dp[a - c as usize]).flatten() {
+                dp[a] = Some(dp[a].map_or(prev + 1, |cur| cur.min(prev + 1)));
+            }
+        }
+    }
+    dp[amount]
+}
+```
+:::
 
 For coins `{1, 3, 4}` and amount 6 the greedy picks `4 + 1 + 1` (3 coins) while the optimum is `3 + 3` (2 coins). Greedy is correct for some coin systems (US coins) but not in general, so you need an exchange argument or a counterexample search. A good habit is to write the brute force (or the DP) for small inputs and compare it with your greedy on random cases before trusting it. Greedy is right for interval scheduling by earliest finish, Huffman coding, the activity selection family and fractional knapsack; it is wrong for 0/1 knapsack and general coin change.
 
 ### Trap 3: a frequency map beats sorting
 
+:::nodejs
 ```ts
 // Are two strings anagrams? Sorting is O(n log n); counting is O(n) with a fixed-size table for lowercase letters.
 const isAnagramSort = (a: string, b: string) => [...a].sort().join('') === [...b].sort().join('');
@@ -15928,6 +16719,77 @@ function isAnagramCount(a: string, b: string): boolean {
   return counts.every((c) => c === 0);
 }
 ```
+:::
+
+:::java
+```java
+final class Anagrams {
+    // Are two strings anagrams? Sorting is O(n log n); counting is O(n) with a fixed-size table for lowercase letters.
+    static boolean isAnagramSort(String a, String b) {
+        char[] x = a.toCharArray(), y = b.toCharArray();
+        Arrays.sort(x);
+        Arrays.sort(y);
+        return Arrays.equals(x, y);
+    }
+
+    static boolean isAnagramCount(String a, String b) {           // lowercase a-z only
+        if (a.length() != b.length()) return false;
+        int[] counts = new int[26];
+        for (int i = 0; i < a.length(); i++) {
+            counts[a.charAt(i) - 'a']++;
+            counts[b.charAt(i) - 'a']--;
+        }
+        return Arrays.stream(counts).allMatch(c -> c == 0);
+    }
+}
+```
+:::
+
+:::go
+```go
+// isAnagramSort: are two strings anagrams? Sorting is O(n log n); counting is O(n) with a fixed-size table for lowercase letters.
+func isAnagramSort(a, b string) bool {
+	x, y := []byte(a), []byte(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
+}
+
+func isAnagramCount(a, b string) bool { // lowercase a-z only
+	if len(a) != len(b) {
+		return false
+	}
+	var counts [26]int
+	for i := 0; i < len(a); i++ {
+		counts[a[i]-'a']++
+		counts[b[i]-'a']--
+	}
+	return counts == [26]int{}
+}
+```
+:::
+
+:::rust
+```rust
+// Are two strings anagrams? Sorting is O(n log n); counting is O(n) with a fixed-size table for lowercase letters.
+fn is_anagram_sort(a: &str, b: &str) -> bool {
+    let (mut x, mut y): (Vec<u8>, Vec<u8>) = (a.bytes().collect(), b.bytes().collect());
+    x.sort_unstable();
+    y.sort_unstable();
+    x == y
+}
+
+fn is_anagram_count(a: &str, b: &str) -> bool {            // lowercase a-z only
+    if a.len() != b.len() { return false; }
+    let mut counts = [0i32; 26];
+    for (p, q) in a.bytes().zip(b.bytes()) {
+        counts[(p - b'a') as usize] += 1;
+        counts[(q - b'a') as usize] -= 1;
+    }
+    counts.iter().all(|&c| c == 0)
+}
+```
+:::
 
 When the question is about equality, membership, duplicates or "have I seen this", a hash map or a count table answers in O(n) where sorting would cost O(n log n). Sorting wins when you also need order (the k-th element, merging neighbors, intervals, two pointers). The same instinct applies to group anagrams (key by the count signature) and to two sum (key by the needed complement).
 
