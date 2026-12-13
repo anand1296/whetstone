@@ -9927,6 +9927,7 @@ minutes: 32
 
 ### Representations and components
 
+:::nodejs
 ```ts
 type Graph = number[][];                           // adjacency list: graph[u] lists the neighbors of u
 
@@ -9955,11 +9956,130 @@ function countComponents(g: Graph): number {
   return components;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+final class Graphs {
+    // Adjacency list: graph.get(u) lists the neighbors of u.
+    static List<List<Integer>> buildGraph(int n, int[][] edges, boolean directed) {
+        List<List<Integer>> g = new ArrayList<>();
+        for (int i = 0; i < n; i++) g.add(new ArrayList<>());
+        for (int[] e : edges) {
+            g.get(e[0]).add(e[1]);
+            if (!directed) g.get(e[1]).add(e[0]);
+        }
+        return g;
+    }
+
+    static int countComponents(List<List<Integer>> g) {
+        boolean[] seen = new boolean[g.size()];
+        int components = 0;
+        for (int start = 0; start < g.size(); start++) {
+            if (seen[start]) continue;
+            components++;                                          // a new, untouched region: flood it
+            Deque<Integer> stack = new ArrayDeque<>();
+            stack.push(start);
+            seen[start] = true;                                    // mark when pushed
+            while (!stack.isEmpty()) {
+                int u = stack.pop();
+                for (int v : g.get(u)) if (!seen[v]) { seen[v] = true; stack.push(v); }
+            }
+        }
+        return components;
+    }
+}
+```
+:::
+
+:::go
+```go
+// Graph is an adjacency list: g[u] lists the neighbors of u.
+type Graph [][]int
+
+func buildGraph(n int, edges [][2]int, directed bool) Graph {
+	g := make(Graph, n)
+	for _, e := range edges {
+		g[e[0]] = append(g[e[0]], e[1])
+		if !directed {
+			g[e[1]] = append(g[e[1]], e[0])
+		}
+	}
+	return g
+}
+
+func countComponents(g Graph) int {
+	seen := make([]bool, len(g))
+	components := 0
+	for start := range g {
+		if seen[start] {
+			continue
+		}
+		components++ // a new, untouched region: flood it
+		stack := []int{start}
+		seen[start] = true // mark when pushed
+		for len(stack) > 0 {
+			u := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, v := range g[u] {
+				if !seen[v] {
+					seen[v] = true
+					stack = append(stack, v)
+				}
+			}
+		}
+	}
+	return components
+}
+```
+:::
+
+:::rust
+```rust
+// An adjacency list: graph[u] lists the neighbors of u.
+type Graph = Vec<Vec<usize>>;
+
+fn build_graph(n: usize, edges: &[(usize, usize)], directed: bool) -> Graph {
+    let mut g: Graph = vec![vec![]; n];
+    for &(u, v) in edges {
+        g[u].push(v);
+        if !directed { g[v].push(u); }
+    }
+    g
+}
+
+fn count_components(g: &Graph) -> usize {
+    let mut seen = vec![false; g.len()];
+    let mut components = 0;
+    for start in 0..g.len() {
+        if seen[start] { continue; }
+        components += 1;                                  // a new, untouched region: flood it
+        let mut stack = vec![start];
+        seen[start] = true;                               // mark when pushed
+        while let Some(u) = stack.pop() {
+            for &v in &g[u] {
+                if !seen[v] { seen[v] = true; stack.push(v); }
+            }
+        }
+    }
+    components
+}
+```
+:::
 
 Use the iterative form for large graphs: a recursive DFS on a 100,000-node path overflows the call stack. An adjacency matrix suits dense graphs (`E` close to `V squared`) or when you test edges constantly; for most interview graphs the list is right.
 
 ### Cycle detection
 
+:::nodejs
 ```ts
 // Undirected: a visited neighbor that is not the node we came from closes a cycle.
 function hasCycleUndirected(g: Graph): boolean {
@@ -9997,11 +10117,153 @@ function hasCycleDirected(g: Graph): boolean {
   return false;
 }
 ```
+:::
+
+:::java
+```java
+final class Cycles {
+    // Undirected: a visited neighbor that is not the node we came from closes a cycle.
+    static boolean hasCycleUndirected(List<List<Integer>> g) {
+        boolean[] seen = new boolean[g.size()];
+        for (int s = 0; s < g.size(); s++) {
+            if (seen[s]) continue;
+            seen[s] = true;
+            Deque<int[]> stack = new ArrayDeque<>();
+            stack.push(new int[]{s, -1});                          // {node, parent}
+            while (!stack.isEmpty()) {
+                int[] top = stack.pop();
+                int u = top[0], parent = top[1];
+                for (int v : g.get(u)) {
+                    if (v == parent) continue;                     // the edge we arrived on is not a cycle
+                    if (seen[v]) return true;
+                    seen[v] = true;
+                    stack.push(new int[]{v, u});
+                }
+            }
+        }
+        return false;
+    }
+
+    // Directed: colors 0 = unvisited, 1 = on the current DFS path, 2 = finished.
+    static boolean hasCycleDirected(List<List<Integer>> g) {
+        int[] color = new int[g.size()];
+        for (int u = 0; u < g.size(); u++) if (color[u] == 0 && dfs(g, color, u)) return true;
+        return false;
+    }
+
+    private static boolean dfs(List<List<Integer>> g, int[] color, int u) {
+        color[u] = 1;
+        for (int v : g.get(u)) {
+            if (color[v] == 1) return true;                        // back edge to an ancestor: cycle
+            if (color[v] == 0 && dfs(g, color, v)) return true;    // color 2 is a finished node: a cross or forward edge, harmless
+        }
+        color[u] = 2;
+        return false;
+    }
+}
+```
+:::
+
+:::go
+```go
+// hasCycleUndirected: a visited neighbor that is not the node we came from closes a cycle.
+func hasCycleUndirected(g Graph) bool {
+	seen := make([]bool, len(g))
+	type frame struct{ node, parent int }
+	for s := range g {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		stack := []frame{{s, -1}}
+		for len(stack) > 0 {
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, v := range g[f.node] {
+				if v == f.parent { // the edge we arrived on is not a cycle
+					continue
+				}
+				if seen[v] {
+					return true
+				}
+				seen[v] = true
+				stack = append(stack, frame{v, f.node})
+			}
+		}
+	}
+	return false
+}
+
+// hasCycleDirected uses colors: 0 = unvisited, 1 = on the current DFS path, 2 = finished.
+func hasCycleDirected(g Graph) bool {
+	color := make([]int, len(g))
+	var dfs func(u int) bool
+	dfs = func(u int) bool {
+		color[u] = 1
+		for _, v := range g[u] {
+			if color[v] == 1 { // back edge to an ancestor: cycle
+				return true
+			}
+			if color[v] == 0 && dfs(v) { // color 2 is a finished node: a cross or forward edge, harmless
+				return true
+			}
+		}
+		color[u] = 2
+		return false
+	}
+	for u := range g {
+		if color[u] == 0 && dfs(u) {
+			return true
+		}
+	}
+	return false
+}
+```
+:::
+
+:::rust
+```rust
+// Undirected: a visited neighbor that is not the node we came from closes a cycle.
+fn has_cycle_undirected(g: &Graph) -> bool {
+    let mut seen = vec![false; g.len()];
+    for s in 0..g.len() {
+        if seen[s] { continue; }
+        seen[s] = true;
+        let mut stack: Vec<(usize, Option<usize>)> = vec![(s, None)];   // (node, parent)
+        while let Some((u, parent)) = stack.pop() {
+            for &v in &g[u] {
+                if Some(v) == parent { continue; }        // the edge we arrived on is not a cycle
+                if seen[v] { return true; }
+                seen[v] = true;
+                stack.push((v, Some(u)));
+            }
+        }
+    }
+    false
+}
+
+// Directed: colors 0 = unvisited, 1 = on the current DFS path, 2 = finished.
+fn has_cycle_directed(g: &Graph) -> bool {
+    fn dfs(g: &Graph, color: &mut Vec<u8>, u: usize) -> bool {
+        color[u] = 1;
+        for &v in &g[u] {
+            if color[v] == 1 { return true; }             // back edge to an ancestor: cycle
+            if color[v] == 0 && dfs(g, color, v) { return true; }   // color 2 is a finished node: a cross or forward edge, harmless
+        }
+        color[u] = 2;
+        false
+    }
+    let mut color = vec![0u8; g.len()];
+    (0..g.len()).any(|u| color[u] == 0 && dfs(g, &mut color, u))
+}
+```
+:::
 
 The undirected rule fails with parallel edges (two edges between the same pair are a cycle) unless you track edge ids instead of the parent node. In a directed graph a plain "visited" check is wrong: `A -> B`, `A -> C`, `B -> C` visits `C` twice with no cycle, so the "currently on the path" state is what makes it correct. An undirected graph with V vertices, E edges and C components is a forest exactly when `E = V - C`, which gives a quick check.
 
 ### Shortest path by BFS
 
+:::nodejs
 ```ts
 function shortestPath(g: Graph, src: number, dst: number): number[] | null {
   const parent = new Array<number>(g.length).fill(-2);   // -2 = unvisited, -1 = the source
@@ -10022,11 +10284,105 @@ function shortestPath(g: Graph, src: number, dst: number): number[] | null {
   return path.reverse();
 }
 ```
+:::
+
+:::java
+```java
+final class Paths {
+    // Returns the node list of a shortest path, or null when dst is unreachable.
+    static List<Integer> shortestPath(List<List<Integer>> g, int src, int dst) {
+        int[] parent = new int[g.size()];
+        Arrays.fill(parent, -2);                                   // -2 = unvisited, -1 = the source
+        parent[src] = -1;
+        List<Integer> queue = List.of(src);
+        while (!queue.isEmpty() && parent[dst] == -2) {
+            List<Integer> next = new ArrayList<>();
+            for (int u : queue) {
+                for (int v : g.get(u)) {
+                    if (parent[v] == -2) { parent[v] = u; next.add(v); }   // first time reached = shortest distance
+                }
+            }
+            queue = next;
+        }
+        if (parent[dst] == -2) return null;
+        List<Integer> path = new ArrayList<>();
+        for (int v = dst; v != -1; v = parent[v]) path.add(v);
+        java.util.Collections.reverse(path);
+        return path;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+// shortestPath returns the node list of a shortest path, or nil when dst is unreachable.
+func shortestPath(g Graph, src, dst int) []int {
+	parent := make([]int, len(g))
+	for i := range parent {
+		parent[i] = -2 // -2 = unvisited, -1 = the source
+	}
+	parent[src] = -1
+	queue := []int{src}
+	for len(queue) > 0 && parent[dst] == -2 {
+		var next []int
+		for _, u := range queue {
+			for _, v := range g[u] {
+				if parent[v] == -2 { // first time reached = shortest distance
+					parent[v] = u
+					next = append(next, v)
+				}
+			}
+		}
+		queue = next
+	}
+	if parent[dst] == -2 {
+		return nil
+	}
+	var path []int
+	for v := dst; v != -1; v = parent[v] {
+		path = append(path, v)
+	}
+	slices.Reverse(path)
+	return path
+}
+```
+:::
+
+:::rust
+```rust
+// Returns the node list of a shortest path, or None when dst is unreachable.
+fn shortest_path(g: &Graph, src: usize, dst: usize) -> Option<Vec<usize>> {
+    const UNVISITED: isize = -2;                          // -2 = unvisited, -1 = the source
+    let mut parent = vec![UNVISITED; g.len()];
+    parent[src] = -1;
+    let mut queue = vec![src];
+    while !queue.is_empty() && parent[dst] == UNVISITED {
+        let mut next = vec![];
+        for &u in &queue {
+            for &v in &g[u] {
+                if parent[v] == UNVISITED { parent[v] = u as isize; next.push(v); }   // first time reached = shortest distance
+            }
+        }
+        queue = next;
+    }
+    if parent[dst] == UNVISITED { return None; }
+    let mut path = vec![];
+    let mut v = dst as isize;
+    while v != -1 { path.push(v as usize); v = parent[v as usize]; }
+    path.reverse();
+    Some(path)
+}
+```
+:::
 
 BFS reaches vertices in nondecreasing distance, so the first time you reach a vertex is the shortest unweighted route. Marking at push time (here, setting `parent`) keeps each vertex in the queue once. For weighted edges BFS is wrong and you need Dijkstra.
 
 ### Edges of weight 0 or 1
 
+:::nodejs
 ```ts
 // 0-1 BFS, processed in layers of equal distance: 0-edges stay in the current layer, 1-edges go to the next.
 function zeroOneBfs(n: number, edges: [number, number, 0 | 1][], src: number): number[] {
@@ -10054,11 +10410,126 @@ function zeroOneBfs(n: number, edges: [number, number, 0 | 1][], src: number): n
   return dist;
 }
 ```
+:::
+
+:::java
+```java
+final class ZeroOne {
+    // 0-1 BFS, processed in layers of equal distance: 0-edges stay in the current layer, 1-edges go to the next.
+    static int[] zeroOneBfs(int n, int[][] edges, int src) {       // each edge is {u, v, w} with w in {0, 1}
+        List<List<int[]>> g = new ArrayList<>();
+        for (int i = 0; i < n; i++) g.add(new ArrayList<>());
+        for (int[] e : edges) { g.get(e[0]).add(new int[]{e[1], e[2]}); g.get(e[1]).add(new int[]{e[0], e[2]}); }
+        int[] dist = new int[n];
+        Arrays.fill(dist, Integer.MAX_VALUE);
+        dist[src] = 0;
+        List<Integer> layer = new ArrayList<>(List.of(src));
+        int d = 0;
+        while (!layer.isEmpty()) {
+            List<Integer> next = new ArrayList<>();
+            for (int i = 0; i < layer.size(); i++) {               // layer grows while we iterate: zero-weight discoveries are appended
+                int u = layer.get(i);
+                if (dist[u] != d) continue;                        // stale entry: u was reached with a smaller distance
+                for (int[] edge : g.get(u)) {
+                    int v = edge[0], w = edge[1];
+                    if (dist[u] + w < dist[v]) {
+                        dist[v] = dist[u] + w;
+                        (w == 0 ? layer : next).add(v);
+                    }
+                }
+            }
+            layer = next;
+            d++;
+        }
+        return dist;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+type wEdge struct{ to, w int }
+
+// zeroOneBfs runs in layers of equal distance: 0-edges stay in the current layer, 1-edges go to the next.
+func zeroOneBfs(n int, edges [][3]int, src int) []int { // each edge is {u, v, w} with w in {0, 1}
+	g := make([][]wEdge, n)
+	for _, e := range edges {
+		g[e[0]] = append(g[e[0]], wEdge{e[1], e[2]})
+		g[e[1]] = append(g[e[1]], wEdge{e[0], e[2]})
+	}
+	dist := make([]int, n)
+	for i := range dist {
+		dist[i] = math.MaxInt
+	}
+	dist[src] = 0
+	layer := []int{src}
+	d := 0
+	for len(layer) > 0 {
+		var next []int
+		for i := 0; i < len(layer); i++ { // layer grows while we iterate: zero-weight discoveries are appended
+			u := layer[i]
+			if dist[u] != d { // stale entry: u was reached with a smaller distance
+				continue
+			}
+			for _, e := range g[u] {
+				if dist[u]+e.w < dist[e.to] {
+					dist[e.to] = dist[u] + e.w
+					if e.w == 0 {
+						layer = append(layer, e.to)
+					} else {
+						next = append(next, e.to)
+					}
+				}
+			}
+		}
+		layer = next
+		d++
+	}
+	return dist
+}
+```
+:::
+
+:::rust
+```rust
+// 0-1 BFS, processed in layers of equal distance: 0-edges stay in the current layer, 1-edges go to the next.
+fn zero_one_bfs(n: usize, edges: &[(usize, usize, usize)], src: usize) -> Vec<usize> {   // each edge is (u, v, w) with w in {0, 1}
+    let mut g: Vec<Vec<(usize, usize)>> = vec![vec![]; n];
+    for &(u, v, w) in edges { g[u].push((v, w)); g[v].push((u, w)); }
+    let mut dist = vec![usize::MAX; n];
+    dist[src] = 0;
+    let mut layer = vec![src];
+    let mut d = 0;
+    while !layer.is_empty() {
+        let mut next = vec![];
+        let mut i = 0;
+        while i < layer.len() {                           // layer grows while we iterate: zero-weight discoveries are appended
+            let u = layer[i];
+            i += 1;
+            if dist[u] != d { continue; }                 // stale entry: u was reached with a smaller distance
+            for &(v, w) in &g[u] {
+                if dist[u] + w < dist[v] {
+                    dist[v] = dist[u] + w;
+                    if w == 0 { layer.push(v); } else { next.push(v); }
+                }
+            }
+        }
+        layer = next;
+        d += 1;
+    }
+    dist
+}
+```
+:::
 
 The textbook version uses a deque: push 0-weight neighbors to the front and 1-weight neighbors to the back. The layered form above does the same in O(V + E) without needing a deque. It applies to grid problems where moving costs 0 along some cells and 1 across others.
 
 ### Bidirectional BFS: word ladder
 
+:::nodejs
 ```ts
 // Number of words in the shortest transformation from begin to end (they differ), changing one letter at a time; 0 if none.
 function ladderLength(begin: string, end: string, wordList: string[]): number {
@@ -10086,6 +10557,126 @@ function ladderLength(begin: string, end: string, wordList: string[]): number {
   return 0;
 }
 ```
+:::
+
+:::java
+```java
+final class WordLadder {
+    // Number of words in the shortest transformation from begin to end (they differ), changing one letter at a time; 0 if none.
+    static int ladderLength(String begin, String end, List<String> wordList) {
+        Set<String> dict = new HashSet<>(wordList);
+        if (!dict.contains(end)) return 0;
+        Set<String> front = new HashSet<>(Set.of(begin));
+        Set<String> back = new HashSet<>(Set.of(end));
+        Set<String> seen = new HashSet<>(Set.of(begin, end));
+        int steps = 1;
+        while (!front.isEmpty() && !back.isEmpty()) {
+            if (front.size() > back.size()) { Set<String> tmp = front; front = back; back = tmp; }   // always expand the smaller frontier
+            Set<String> next = new HashSet<>();
+            for (String word : front) {
+                char[] chars = word.toCharArray();
+                for (int i = 0; i < chars.length; i++) {
+                    char original = chars[i];
+                    for (char c = 'a'; c <= 'z'; c++) {
+                        chars[i] = c;
+                        String cand = new String(chars);
+                        if (back.contains(cand)) return steps + 1;                                   // the two searches met
+                        if (dict.contains(cand) && seen.add(cand)) next.add(cand);
+                    }
+                    chars[i] = original;
+                }
+            }
+            front = next;
+            steps++;
+        }
+        return 0;
+    }
+}
+```
+:::
+
+:::go
+```go
+// ladderLength returns the number of words in the shortest transformation from begin to end (they differ),
+// changing one letter at a time; 0 if none.
+func ladderLength(begin, end string, wordList []string) int {
+	dict := map[string]bool{}
+	for _, w := range wordList {
+		dict[w] = true
+	}
+	if !dict[end] {
+		return 0
+	}
+	front := map[string]bool{begin: true}
+	back := map[string]bool{end: true}
+	seen := map[string]bool{begin: true, end: true}
+	steps := 1
+	for len(front) > 0 && len(back) > 0 {
+		if len(front) > len(back) { // always expand the smaller frontier
+			front, back = back, front
+		}
+		next := map[string]bool{}
+		for word := range front {
+			b := []byte(word)
+			for i := range b {
+				original := b[i]
+				for c := byte('a'); c <= 'z'; c++ {
+					b[i] = c
+					cand := string(b)
+					if back[cand] { // the two searches met
+						return steps + 1
+					}
+					if dict[cand] && !seen[cand] {
+						seen[cand] = true
+						next[cand] = true
+					}
+				}
+				b[i] = original
+			}
+		}
+		front = next
+		steps++
+	}
+	return 0
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+// Number of words in the shortest transformation from begin to end (they differ), changing one letter at a time; 0 if none.
+fn ladder_length(begin: &str, end: &str, word_list: &[&str]) -> usize {
+    let dict: HashSet<String> = word_list.iter().map(|w| w.to_string()).collect();
+    if !dict.contains(end) { return 0; }
+    let mut front: HashSet<String> = HashSet::from([begin.to_string()]);
+    let mut back: HashSet<String> = HashSet::from([end.to_string()]);
+    let mut seen: HashSet<String> = HashSet::from([begin.to_string(), end.to_string()]);
+    let mut steps = 1;
+    while !front.is_empty() && !back.is_empty() {
+        if front.len() > back.len() { std::mem::swap(&mut front, &mut back); }   // always expand the smaller frontier
+        let mut next = HashSet::new();
+        for word in &front {
+            let mut bytes = word.as_bytes().to_vec();
+            for i in 0..bytes.len() {
+                let original = bytes[i];
+                for c in b'a'..=b'z' {
+                    bytes[i] = c;
+                    let cand = String::from_utf8(bytes.clone()).unwrap();
+                    if back.contains(&cand) { return steps + 1; }                // the two searches met
+                    if dict.contains(&cand) && seen.insert(cand.clone()) { next.insert(cand); }
+                }
+                bytes[i] = original;
+            }
+        }
+        front = next;
+        steps += 1;
+    }
+    0
+}
+```
+:::
 
 The graph is implicit: words are nodes and a one-letter change is an edge, so you generate neighbors on the fly instead of building lists. If a plain BFS explores about `b^d` nodes (branching factor `b`, distance `d`), two searches that each go `d / 2` deep explore about `2 * b^(d/2)`. Expanding the smaller frontier keeps both balanced.
 
@@ -10141,6 +10732,7 @@ minutes: 26
 
 ### Kahn's algorithm
 
+:::nodejs
 ```ts
 function topoSort(n: number, edges: [number, number][]): number[] | null {   // edge [a, b] means a must come before b
   const adj: number[][] = Array.from({ length: n }, () => []);
@@ -10160,11 +10752,117 @@ function topoSort(n: number, edges: [number, number][]): number[] | null {   // 
 const canFinish = (n: number, prerequisites: [number, number][]) =>
   topoSort(n, prerequisites.map(([course, pre]) => [pre, course] as [number, number])) !== null;
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class Topo {
+    // edge {a, b} means a must come before b; returns null when a cycle blocks the order
+    static List<Integer> topoSort(int n, int[][] edges) {
+        List<List<Integer>> adj = new ArrayList<>();
+        for (int i = 0; i < n; i++) adj.add(new ArrayList<>());
+        int[] indeg = new int[n];
+        for (int[] e : edges) { adj.get(e[0]).add(e[1]); indeg[e[1]]++; }
+        List<Integer> queue = new ArrayList<>();
+        for (int v = 0; v < n; v++) if (indeg[v] == 0) queue.add(v);               // nothing blocks these
+        List<Integer> order = new ArrayList<>();
+        for (int head = 0; head < queue.size(); head++) {                          // index pointer instead of removing from the front
+            int u = queue.get(head);
+            order.add(u);
+            for (int v : adj.get(u)) if (--indeg[v] == 0) queue.add(v);            // v's last prerequisite is done
+        }
+        return order.size() == n ? order : null;                                   // null: a cycle blocked the rest
+    }
+
+    // prerequisites are {course, pre}: pre must come first
+    static boolean canFinish(int n, int[][] prerequisites) {
+        int[][] edges = new int[prerequisites.length][];
+        for (int i = 0; i < edges.length; i++) edges[i] = new int[]{prerequisites[i][1], prerequisites[i][0]};
+        return topoSort(n, edges) != null;
+    }
+}
+```
+:::
+
+:::go
+```go
+// topoSort: edge {a, b} means a must come before b; returns nil, false when a cycle blocks the order.
+func topoSort(n int, edges [][2]int) ([]int, bool) {
+	adj := make([][]int, n)
+	indeg := make([]int, n)
+	for _, e := range edges {
+		adj[e[0]] = append(adj[e[0]], e[1])
+		indeg[e[1]]++
+	}
+	var queue []int
+	for v := 0; v < n; v++ {
+		if indeg[v] == 0 { // nothing blocks these
+			queue = append(queue, v)
+		}
+	}
+	order := make([]int, 0, n)
+	for head := 0; head < len(queue); head++ { // index pointer instead of reslicing the front
+		u := queue[head]
+		order = append(order, u)
+		for _, v := range adj[u] {
+			if indeg[v]--; indeg[v] == 0 { // v's last prerequisite is done
+				queue = append(queue, v)
+			}
+		}
+	}
+	return order, len(order) == n // false: a cycle blocked the rest
+}
+
+// canFinish takes prerequisites as {course, pre}: pre must come first.
+func canFinish(n int, prerequisites [][2]int) bool {
+	edges := make([][2]int, len(prerequisites))
+	for i, p := range prerequisites {
+		edges[i] = [2]int{p[1], p[0]}
+	}
+	_, ok := topoSort(n, edges)
+	return ok
+}
+```
+:::
+
+:::rust
+```rust
+// Edge (a, b) means a must come before b; returns None when a cycle blocks the order.
+fn topo_sort(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
+    let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut indeg = vec![0usize; n];
+    for &(a, b) in edges { adj[a].push(b); indeg[b] += 1; }
+    let mut queue: Vec<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();   // nothing blocks these
+    let mut head = 0;
+    let mut order = vec![];
+    while head < queue.len() {                            // index pointer instead of removing from the front
+        let u = queue[head];
+        head += 1;
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 { queue.push(v); }           // v's last prerequisite is done
+        }
+    }
+    (order.len() == n).then_some(order)                   // None: a cycle blocked the rest
+}
+
+// Prerequisites are (course, pre): pre must come first.
+fn can_finish(n: usize, prerequisites: &[(usize, usize)]) -> bool {
+    let edges: Vec<(usize, usize)> = prerequisites.iter().map(|&(course, pre)| (pre, course)).collect();
+    topo_sort(n, &edges).is_some()
+}
+```
+:::
 
 Intuition: a vertex with no remaining prerequisites can always go next, and removing it may free others. If the queue runs dry while vertices remain, every remaining vertex has an unmet prerequisite, which only happens on a cycle. Many valid orders may exist; any one is accepted unless the problem asks for the lexicographically smallest, in which case replace the queue with a min-heap.
 
 ### DFS postorder
 
+:::nodejs
 ```ts
 function topoSortDfs(n: number, edges: [number, number][]): number[] | null {
   const adj: number[][] = Array.from({ length: n }, () => []);
@@ -10186,11 +10884,115 @@ function topoSortDfs(n: number, edges: [number, number][]): number[] | null {
   return cyclic ? null : post.reverse();
 }
 ```
+:::
+
+:::java
+```java
+final class TopoDfs {
+    private static boolean cyclic;
+
+    static List<Integer> topoSortDfs(int n, int[][] edges) {
+        List<List<Integer>> adj = new ArrayList<>();
+        for (int i = 0; i < n; i++) adj.add(new ArrayList<>());
+        for (int[] e : edges) adj.get(e[0]).add(e[1]);
+        int[] state = new int[n];                                  // 0 = new, 1 = in progress, 2 = done
+        List<Integer> post = new ArrayList<>();
+        cyclic = false;
+        for (int u = 0; u < n && !cyclic; u++) if (state[u] == 0) dfs(adj, state, post, u);
+        if (cyclic) return null;
+        java.util.Collections.reverse(post);
+        return post;
+    }
+
+    private static void dfs(List<List<Integer>> adj, int[] state, List<Integer> post, int u) {
+        state[u] = 1;
+        for (int v : adj.get(u)) {
+            if (state[v] == 1) { cyclic = true; return; }          // back edge: a cycle
+            if (state[v] == 0) dfs(adj, state, post, v);
+            if (cyclic) return;
+        }
+        state[u] = 2;
+        post.add(u);                                               // after everything that depends on u
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func topoSortDfs(n int, edges [][2]int) ([]int, bool) {
+	adj := make([][]int, n)
+	for _, e := range edges {
+		adj[e[0]] = append(adj[e[0]], e[1])
+	}
+	state := make([]int, n) // 0 = new, 1 = in progress, 2 = done
+	var post []int
+	cyclic := false
+	var dfs func(u int)
+	dfs = func(u int) {
+		state[u] = 1
+		for _, v := range adj[u] {
+			if state[v] == 1 { // back edge: a cycle
+				cyclic = true
+				return
+			}
+			if state[v] == 0 {
+				dfs(v)
+			}
+			if cyclic {
+				return
+			}
+		}
+		state[u] = 2
+		post = append(post, u) // after everything that depends on u
+	}
+	for u := 0; u < n && !cyclic; u++ {
+		if state[u] == 0 {
+			dfs(u)
+		}
+	}
+	if cyclic {
+		return nil, false
+	}
+	slices.Reverse(post)
+	return post, true
+}
+```
+:::
+
+:::rust
+```rust
+fn topo_sort_dfs(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
+    fn dfs(adj: &[Vec<usize>], state: &mut [u8], post: &mut Vec<usize>, u: usize) -> bool {   // true when a cycle is found
+        state[u] = 1;
+        for &v in &adj[u] {
+            if state[v] == 1 { return true; }             // back edge: a cycle
+            if state[v] == 0 && dfs(adj, state, post, v) { return true; }
+        }
+        state[u] = 2;
+        post.push(u);                                     // after everything that depends on u
+        false
+    }
+    let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
+    for &(a, b) in edges { adj[a].push(b); }
+    let mut state = vec![0u8; n];                         // 0 = new, 1 = in progress, 2 = done
+    let mut post = vec![];
+    for u in 0..n {
+        if state[u] == 0 && dfs(&adj, &mut state, &mut post, u) { return None; }
+    }
+    post.reverse();
+    Some(post)
+}
+```
+:::
 
 A vertex is appended only after all vertices reachable from it, so the reversed postorder puts each vertex before everything that depends on it. DFS is shorter when you already have a recursive structure, but it is recursive, so a dependency chain of 100,000 tasks overflows the stack; Kahn's version has no such limit.
 
 ### Parallel semesters (levels)
 
+:::nodejs
 ```ts
 // Fewest rounds if any number of available tasks can run at once; -1 on a cycle.
 function minimumSemesters(n: number, edges: [number, number][]): number {
@@ -10213,11 +11015,104 @@ function minimumSemesters(n: number, edges: [number, number][]): number {
   return done === n ? semesters : -1;
 }
 ```
+:::
+
+:::java
+```java
+final class Semesters {
+    // Fewest rounds if any number of available tasks can run at once; -1 on a cycle.
+    static int minimumSemesters(int n, int[][] edges) {
+        List<List<Integer>> adj = new ArrayList<>();
+        for (int i = 0; i < n; i++) adj.add(new ArrayList<>());
+        int[] indeg = new int[n];
+        for (int[] e : edges) { adj.get(e[0]).add(e[1]); indeg[e[1]]++; }
+        List<Integer> current = new ArrayList<>();
+        for (int v = 0; v < n; v++) if (indeg[v] == 0) current.add(v);
+        int done = 0, semesters = 0;
+        while (!current.isEmpty()) {
+            semesters++;
+            List<Integer> next = new ArrayList<>();
+            for (int u : current) {
+                done++;
+                for (int v : adj.get(u)) if (--indeg[v] == 0) next.add(v);
+            }
+            current = next;
+        }
+        return done == n ? semesters : -1;
+    }
+}
+```
+:::
+
+:::go
+```go
+// minimumSemesters is the fewest rounds if any number of available tasks can run at once; -1 on a cycle.
+func minimumSemesters(n int, edges [][2]int) int {
+	adj := make([][]int, n)
+	indeg := make([]int, n)
+	for _, e := range edges {
+		adj[e[0]] = append(adj[e[0]], e[1])
+		indeg[e[1]]++
+	}
+	var current []int
+	for v := 0; v < n; v++ {
+		if indeg[v] == 0 {
+			current = append(current, v)
+		}
+	}
+	done, semesters := 0, 0
+	for len(current) > 0 {
+		semesters++
+		var next []int
+		for _, u := range current {
+			done++
+			for _, v := range adj[u] {
+				if indeg[v]--; indeg[v] == 0 {
+					next = append(next, v)
+				}
+			}
+		}
+		current = next
+	}
+	if done != n {
+		return -1
+	}
+	return semesters
+}
+```
+:::
+
+:::rust
+```rust
+// Fewest rounds if any number of available tasks can run at once; None on a cycle.
+fn minimum_semesters(n: usize, edges: &[(usize, usize)]) -> Option<usize> {
+    let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut indeg = vec![0usize; n];
+    for &(a, b) in edges { adj[a].push(b); indeg[b] += 1; }
+    let mut current: Vec<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
+    let (mut done, mut semesters) = (0, 0);
+    while !current.is_empty() {
+        semesters += 1;
+        let mut next = vec![];
+        for &u in &current {
+            done += 1;
+            for &v in &adj[u] {
+                indeg[v] -= 1;
+                if indeg[v] == 0 { next.push(v); }
+            }
+        }
+        current = next;
+    }
+    (done == n).then_some(semesters)
+}
+```
+:::
 
 Processing Kahn one whole layer at a time turns the queue into levels: the number of levels is the length of the longest dependency chain, which is the minimum number of parallel rounds. Build systems and CI pipelines schedule jobs the same way.
 
 ### Alien dictionary
 
+:::nodejs
 ```ts
 function alienOrder(words: string[]): string {
   const letters = new Set<string>(words.join(''));
@@ -10247,6 +11142,134 @@ function alienOrder(words: string[]): string {
   return out.length === letters.size ? out : '';                    // a cycle means contradictory words
 }
 ```
+:::
+
+:::java
+```java
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+
+final class Alien {
+    static String alienOrder(String[] words) {
+        Set<Character> letters = new LinkedHashSet<>();                // first-appearance order keeps the output deterministic
+        for (String w : words) for (char ch : w.toCharArray()) letters.add(ch);
+        Map<Character, List<Character>> adj = new LinkedHashMap<>();
+        Map<Character, Integer> indeg = new LinkedHashMap<>();
+        for (char ch : letters) { adj.put(ch, new ArrayList<>()); indeg.put(ch, 0); }
+        for (int i = 0; i + 1 < words.length; i++) {
+            String a = words[i], b = words[i + 1];
+            if (a.length() > b.length() && a.startsWith(b)) return "";     // "abc" before "ab" is impossible
+            for (int j = 0; j < Math.min(a.length(), b.length()); j++) {
+                if (a.charAt(j) != b.charAt(j)) {                          // the first difference is the only information
+                    if (!adj.get(a.charAt(j)).contains(b.charAt(j))) { adj.get(a.charAt(j)).add(b.charAt(j)); indeg.merge(b.charAt(j), 1, Integer::sum); }
+                    break;                                                 // later letters say nothing about order
+                }
+            }
+        }
+        List<Character> queue = new ArrayList<>();
+        for (char ch : letters) if (indeg.get(ch) == 0) queue.add(ch);
+        StringBuilder out = new StringBuilder();
+        for (int head = 0; head < queue.size(); head++) {
+            char u = queue.get(head);
+            out.append(u);
+            for (char v : adj.get(u)) if (indeg.merge(v, -1, Integer::sum) == 0) queue.add(v);
+        }
+        return out.length() == letters.size() ? out.toString() : "";       // a cycle means contradictory words
+    }
+}
+```
+:::
+
+:::go
+```go
+func alienOrder(words []string) string {
+	var letters []rune // first-appearance order keeps the output deterministic
+	seenLetter := map[rune]bool{}
+	for _, w := range words {
+		for _, ch := range w {
+			if !seenLetter[ch] {
+				seenLetter[ch] = true
+				letters = append(letters, ch)
+			}
+		}
+	}
+	adj := map[rune][]rune{}
+	indeg := map[rune]int{}
+	for i := 0; i+1 < len(words); i++ {
+		a, b := []rune(words[i]), []rune(words[i+1])
+		if len(a) > len(b) && string(a[:len(b)]) == string(b) { // "abc" before "ab" is impossible
+			return ""
+		}
+		for j := 0; j < min(len(a), len(b)); j++ {
+			if a[j] != b[j] { // the first difference is the only information
+				if !slices.Contains(adj[a[j]], b[j]) {
+					adj[a[j]] = append(adj[a[j]], b[j])
+					indeg[b[j]]++
+				}
+				break // later letters say nothing about order
+			}
+		}
+	}
+	var queue []rune
+	for _, ch := range letters {
+		if indeg[ch] == 0 {
+			queue = append(queue, ch)
+		}
+	}
+	var out []rune
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		out = append(out, u)
+		for _, v := range adj[u] {
+			if indeg[v]--; indeg[v] == 0 {
+				queue = append(queue, v)
+			}
+		}
+	}
+	if len(out) != len(letters) { // a cycle means contradictory words
+		return ""
+	}
+	return string(out)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::{HashMap, HashSet};
+
+fn alien_order(words: &[&str]) -> String {
+    let mut letters: Vec<char> = vec![];                  // first-appearance order keeps the output deterministic
+    let mut seen_letter: HashSet<char> = HashSet::new();
+    for w in words { for ch in w.chars() { if seen_letter.insert(ch) { letters.push(ch); } } }
+    let mut adj: HashMap<char, Vec<char>> = HashMap::new();
+    let mut indeg: HashMap<char, usize> = letters.iter().map(|&ch| (ch, 0)).collect();
+    for pair in words.windows(2) {
+        let (a, b): (Vec<char>, Vec<char>) = (pair[0].chars().collect(), pair[1].chars().collect());
+        if a.len() > b.len() && a[..b.len()] == b[..] { return String::new(); }   // "abc" before "ab" is impossible
+        if let Some(j) = (0..a.len().min(b.len())).find(|&j| a[j] != b[j]) {       // the first difference is the only information
+            let edges = adj.entry(a[j]).or_default();      // later letters say nothing about order
+            if !edges.contains(&b[j]) { edges.push(b[j]); *indeg.get_mut(&b[j]).unwrap() += 1; }
+        }
+    }
+    let mut queue: Vec<char> = letters.iter().copied().filter(|ch| indeg[ch] == 0).collect();
+    let mut head = 0;
+    let mut out = String::new();
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        out.push(u);
+        for &v in adj.get(&u).map_or(&[][..], |e| e.as_slice()) {
+            *indeg.get_mut(&v).unwrap() -= 1;
+            if indeg[&v] == 0 { queue.push(v); }
+        }
+    }
+    if out.chars().count() == letters.len() { out } else { String::new() }   // a cycle means contradictory words
+}
+```
+:::
 
 Two details cause most wrong answers: only the first differing position of adjacent words yields an edge, and duplicate edges must be counted once or the indegree is overcounted. Letters that appear in no ordering relation still belong in the answer, so they are added from the full letter set, not only from the edges.
 
@@ -10292,6 +11315,7 @@ minutes: 24
 
 ### The data structure
 
+:::nodejs
 ```ts
 class DSU {
   private parent: number[];
@@ -10327,11 +11351,132 @@ class DSU {
   sizeOf(x: number): number { return this.size[this.find(x)]; }
 }
 ```
+:::
+
+:::java
+```java
+final class DSU {
+    private final int[] parent;
+    private final int[] size;
+    int components;
+
+    DSU(int n) {
+        parent = new int[n];
+        size = new int[n];
+        for (int i = 0; i < n; i++) { parent[i] = i; size[i] = 1; }   // everyone starts alone
+        components = n;
+    }
+
+    int find(int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];                            // path halving: skip a level as we climb
+            x = parent[x];
+        }
+        return x;
+    }
+
+    boolean union(int a, int b) {                                     // true if a merge happened
+        int ra = find(a), rb = find(b);
+        if (ra == rb) return false;                                   // already connected
+        if (size[ra] < size[rb]) { int t = ra; ra = rb; rb = t; }
+        parent[rb] = ra;                                              // attach the smaller tree under the larger
+        size[ra] += size[rb];
+        components--;
+        return true;
+    }
+
+    boolean connected(int a, int b) { return find(a) == find(b); }
+    int sizeOf(int x) { return size[find(x)]; }
+}
+```
+:::
+
+:::go
+```go
+type DSU struct {
+	parent, size []int
+	components   int
+}
+
+func NewDSU(n int) *DSU {
+	d := &DSU{parent: make([]int, n), size: make([]int, n), components: n}
+	for i := range d.parent {
+		d.parent[i] = i // everyone starts alone
+		d.size[i] = 1
+	}
+	return d
+}
+
+func (d *DSU) Find(x int) int {
+	for d.parent[x] != x {
+		d.parent[x] = d.parent[d.parent[x]] // path halving: skip a level as we climb
+		x = d.parent[x]
+	}
+	return x
+}
+
+// Union reports whether a merge happened.
+func (d *DSU) Union(a, b int) bool {
+	ra, rb := d.Find(a), d.Find(b)
+	if ra == rb { // already connected
+		return false
+	}
+	if d.size[ra] < d.size[rb] {
+		ra, rb = rb, ra
+	}
+	d.parent[rb] = ra // attach the smaller tree under the larger
+	d.size[ra] += d.size[rb]
+	d.components--
+	return true
+}
+
+func (d *DSU) Connected(a, b int) bool { return d.Find(a) == d.Find(b) }
+func (d *DSU) SizeOf(x int) int        { return d.size[d.Find(x)] }
+```
+:::
+
+:::rust
+```rust
+struct Dsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    components: usize,
+}
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Dsu { parent: (0..n).collect(), size: vec![1; n], components: n }   // everyone starts alone
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];                  // path halving: skip a level as we climb
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {                      // true if a merge happened
+        let (mut ra, mut rb) = (self.find(a), self.find(b));
+        if ra == rb { return false; }                                      // already connected
+        if self.size[ra] < self.size[rb] { std::mem::swap(&mut ra, &mut rb); }
+        self.parent[rb] = ra;                                              // attach the smaller tree under the larger
+        self.size[ra] += self.size[rb];
+        self.components -= 1;
+        true
+    }
+
+    fn connected(&mut self, a: usize, b: usize) -> bool { self.find(a) == self.find(b) }
+    fn size_of(&mut self, x: usize) -> usize { let r = self.find(x); self.size[r] }
+}
+```
+:::
 
 Path halving is the iterative form of path compression: it avoids recursion (a plain recursive `find` can overflow on a long chain before compression has done its work) and has the same amortized bound. Union by size keeps any tree's height at most `log2 n` even without compression.
 
 ### Components, cycles and provinces
 
+:::nodejs
 ```ts
 function countProvinces(isConnected: number[][]): number {
   const n = isConnected.length;
@@ -10349,11 +11494,83 @@ function findRedundantConnection(edges: [number, number][]): [number, number] {
   throw new Error('no cycle');
 }
 ```
+:::
+
+:::java
+```java
+final class Provinces {
+    static int countProvinces(int[][] isConnected) {
+        int n = isConnected.length;
+        DSU dsu = new DSU(n);
+        for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (isConnected[i][j] == 1) dsu.union(i, j);
+        return dsu.components;
+    }
+
+    // Edges are 1-indexed pairs; the graph was a tree plus one extra edge. Return the edge that can be removed.
+    static int[] findRedundantConnection(int[][] edges) {
+        DSU dsu = new DSU(edges.length + 1);
+        for (int[] e : edges) {
+            if (!dsu.union(e[0], e[1])) return e;                     // both ends already connected: this edge closes the cycle
+        }
+        throw new IllegalStateException("no cycle");
+    }
+}
+```
+:::
+
+:::go
+```go
+func countProvinces(isConnected [][]int) int {
+	n := len(isConnected)
+	dsu := NewDSU(n)
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if isConnected[i][j] == 1 {
+				dsu.Union(i, j)
+			}
+		}
+	}
+	return dsu.components
+}
+
+// findRedundantConnection takes 1-indexed pairs; the graph was a tree plus one extra edge.
+// It returns the edge that can be removed.
+func findRedundantConnection(edges [][2]int) ([2]int, bool) {
+	dsu := NewDSU(len(edges) + 1)
+	for _, e := range edges {
+		if !dsu.Union(e[0], e[1]) { // both ends already connected: this edge closes the cycle
+			return e, true
+		}
+	}
+	return [2]int{}, false // no cycle
+}
+```
+:::
+
+:::rust
+```rust
+fn count_provinces(is_connected: &[Vec<u8>]) -> usize {
+    let n = is_connected.len();
+    let mut dsu = Dsu::new(n);
+    for i in 0..n {
+        for j in i + 1..n { if is_connected[i][j] == 1 { dsu.union(i, j); } }
+    }
+    dsu.components
+}
+
+// Edges are 1-indexed pairs; the graph was a tree plus one extra edge. Return the edge that can be removed.
+fn find_redundant_connection(edges: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let mut dsu = Dsu::new(edges.len() + 1);
+    edges.iter().copied().find(|&(u, v)| !dsu.union(u, v))                 // both ends already connected: this edge closes the cycle
+}
+```
+:::
 
 Cycle detection in an undirected graph is exactly "does any union fail". That makes union-find a good fit for streams of edges, where DFS would have to be redone after each insertion.
 
 ### Accounts merge
 
+:::nodejs
 ```ts
 function accountsMerge(accounts: string[][]): string[][] {   // each account: [name, email1, email2, ...]
   const dsu = new DSU(accounts.length);
@@ -10374,11 +11591,123 @@ function accountsMerge(accounts: string[][]): string[][] {   // each account: [n
   return [...groups].map(([root, emails]) => [accounts[root][0], ...[...emails].sort()]);
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+final class Accounts {
+    // each account: [name, email1, email2, ...]
+    static List<List<String>> accountsMerge(List<List<String>> accounts) {
+        DSU dsu = new DSU(accounts.size());
+        Map<String, Integer> owner = new LinkedHashMap<>();           // email -> first account index that listed it
+        for (int i = 0; i < accounts.size(); i++) {
+            for (String email : accounts.get(i).subList(1, accounts.get(i).size())) {
+                Integer seen = owner.putIfAbsent(email, i);
+                if (seen != null) dsu.union(i, seen);                 // a shared email means the same person
+            }
+        }
+        Map<Integer, Set<String>> groups = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> e : owner.entrySet()) {
+            groups.computeIfAbsent(dsu.find(e.getValue()), k -> new LinkedHashSet<>()).add(e.getKey());
+        }
+        List<List<String>> out = new ArrayList<>();
+        for (Map.Entry<Integer, Set<String>> g : groups.entrySet()) {
+            List<String> emails = new ArrayList<>(g.getValue());
+            Collections.sort(emails);
+            emails.add(0, accounts.get(g.getKey()).get(0));
+            out.add(emails);
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+// accountsMerge: each account is [name, email1, email2, ...].
+func accountsMerge(accounts [][]string) [][]string {
+	dsu := NewDSU(len(accounts))
+	owner := map[string]int{} // email -> first account index that listed it
+	var order []string        // emails in first-seen order, so the output is deterministic
+	for i, acc := range accounts {
+		for _, email := range acc[1:] {
+			if seen, ok := owner[email]; !ok {
+				owner[email] = i
+				order = append(order, email)
+			} else {
+				dsu.Union(i, seen) // a shared email means the same person
+			}
+		}
+	}
+	groups := map[int][]string{}
+	var roots []int
+	for _, email := range order {
+		root := dsu.Find(owner[email])
+		if _, ok := groups[root]; !ok {
+			roots = append(roots, root)
+		}
+		groups[root] = append(groups[root], email)
+	}
+	var out [][]string
+	for _, root := range roots {
+		emails := append([]string(nil), groups[root]...)
+		sort.Strings(emails)
+		out = append(out, append([]string{accounts[root][0]}, emails...))
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::{BTreeSet, HashMap};
+
+// Each account: [name, email1, email2, ...]
+fn accounts_merge(accounts: &[Vec<&str>]) -> Vec<Vec<String>> {
+    let mut dsu = Dsu::new(accounts.len());
+    let mut owner: HashMap<&str, usize> = HashMap::new();                  // email -> first account index that listed it
+    let mut order: Vec<&str> = vec![];                                     // emails in first-seen order, so the output is deterministic
+    for (i, acc) in accounts.iter().enumerate() {
+        for &email in &acc[1..] {
+            match owner.get(email) {
+                None => { owner.insert(email, i); order.push(email); }
+                Some(&seen) => { dsu.union(i, seen); }                     // a shared email means the same person
+            }
+        }
+    }
+    let mut groups: HashMap<usize, BTreeSet<&str>> = HashMap::new();
+    let mut roots: Vec<usize> = vec![];
+    for email in order {
+        let root = dsu.find(owner[email]);
+        if !groups.contains_key(&root) { roots.push(root); }
+        groups.entry(root).or_default().insert(email);
+    }
+    roots.into_iter().map(|root| {
+        let mut row = vec![accounts[root][0].to_string()];
+        row.extend(groups[&root].iter().map(|e| e.to_string()));
+        row
+    }).collect()
+}
+```
+:::
 
 Union the accounts, not the emails: each email is looked up once, the first account that mentioned it becomes its owner, and any later account with the same email is merged with that owner. Grouping by root at the end collects every email of a merged person.
 
 ### Kruskal's minimum spanning tree
 
+:::nodejs
 ```ts
 function kruskal(n: number, edges: [number, number, number][]): { weight: number; used: number } | null {
   const dsu = new DSU(n);
@@ -10390,6 +11719,65 @@ function kruskal(n: number, edges: [number, number, number][]): { weight: number
   return used === n - 1 ? { weight, used } : null;                   // null: the graph is not connected
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+import java.util.Comparator;
+
+final class Mst {
+    record Result(long weight, int used) { }
+
+    // Each edge is {u, v, w}; returns null when the graph is not connected.
+    static Result kruskal(int n, int[][] edges) {
+        DSU dsu = new DSU(n);
+        long weight = 0;
+        int used = 0;
+        int[][] sorted = edges.clone();
+        Arrays.sort(sorted, Comparator.comparingInt(e -> e[2]));      // cheapest edges first
+        for (int[] e : sorted) {
+            if (dsu.union(e[0], e[1])) { weight += e[2]; used++; }    // keep an edge only if it joins two components
+        }
+        return used == n - 1 ? new Result(weight, used) : null;
+    }
+}
+```
+:::
+
+:::go
+```go
+// kruskal takes edges as {u, v, w}; it reports ok=false when the graph is not connected.
+func kruskal(n int, edges [][3]int) (weight, used int, ok bool) {
+	dsu := NewDSU(n)
+	sorted := append([][3]int(nil), edges...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i][2] < sorted[j][2] }) // cheapest edges first
+	for _, e := range sorted {
+		if dsu.Union(e[0], e[1]) { // keep an edge only if it joins two components
+			weight += e[2]
+			used++
+		}
+	}
+	return weight, used, used == n-1
+}
+```
+:::
+
+:::rust
+```rust
+// Each edge is (u, v, w); returns None when the graph is not connected.
+fn kruskal(n: usize, edges: &[(usize, usize, u64)]) -> Option<(u64, usize)> {
+    let mut dsu = Dsu::new(n);
+    let (mut weight, mut used) = (0, 0);
+    let mut sorted = edges.to_vec();
+    sorted.sort_by_key(|&(_, _, w)| w);                                    // cheapest edges first (the sort is stable)
+    for (u, v, w) in sorted {
+        if dsu.union(u, v) { weight += w; used += 1; }                     // keep an edge only if it joins two components
+    }
+    (used + 1 == n).then_some((weight, used))
+}
+```
+:::
 
 Sorting costs O(E log E) and dominates. The greedy choice is correct because the cheapest edge that connects two different components is always part of some minimum spanning tree (the cut property). Prim's algorithm grows one tree with a heap and is better for dense graphs.
 
@@ -10444,6 +11832,7 @@ minutes: 28
 
 ### The algorithm
 
+:::nodejs
 ```ts
 type Edge = [to: number, weight: number];
 
@@ -10507,6 +11896,155 @@ function pathTo(prev: number[], dst: number): number[] {
   return path.reverse();                             // starts at the source if dst is reachable
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.PriorityQueue;
+
+final class Shortest {
+    static final long INF = Long.MAX_VALUE;
+
+    record Edge(int to, long weight) { }
+    record Result(long[] dist, int[] prev) { }
+
+    static Result dijkstra(List<List<Edge>> adj, int src) {
+        long[] dist = new long[adj.size()];
+        int[] prev = new int[adj.size()];
+        Arrays.fill(dist, INF);
+        Arrays.fill(prev, -1);
+        dist[src] = 0;
+        PriorityQueue<long[]> pq = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));   // entries are {distance, vertex}
+        pq.add(new long[]{0, src});
+        while (!pq.isEmpty()) {
+            long[] top = pq.poll();
+            long d = top[0];
+            int u = (int) top[1];
+            if (d > dist[u]) continue;                             // stale entry: u was already reached more cheaply
+            for (Edge e : adj.get(u)) {
+                if (d + e.weight() < dist[e.to()]) {               // relax the edge
+                    dist[e.to()] = d + e.weight();
+                    prev[e.to()] = u;
+                    pq.add(new long[]{dist[e.to()], e.to()});      // push a new entry instead of decreasing a key
+                }
+            }
+        }
+        return new Result(dist, prev);
+    }
+
+    static List<Integer> pathTo(int[] prev, int dst) {
+        List<Integer> path = new ArrayList<>();
+        for (int v = dst; v != -1; v = prev[v]) path.add(v);
+        Collections.reverse(path);                                 // starts at the source if dst is reachable
+        return path;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"container/heap"
+	"math"
+	"slices"
+)
+
+type Edge struct{ to, weight int }
+
+type item struct{ dist, v int }
+
+// pq is a min-heap of {distance, vertex}.
+type pq []item
+
+func (h pq) Len() int           { return len(h) }
+func (h pq) Less(i, j int) bool { return h[i].dist < h[j].dist }
+func (h pq) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *pq) Push(x any)        { *h = append(*h, x.(item)) }
+func (h *pq) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
+func dijkstra(adj [][]Edge, src int) (dist, prev []int) {
+	dist = make([]int, len(adj))
+	prev = make([]int, len(adj))
+	for i := range dist {
+		dist[i], prev[i] = math.MaxInt, -1
+	}
+	dist[src] = 0
+	h := &pq{{0, src}}
+	for h.Len() > 0 {
+		top := heap.Pop(h).(item)
+		d, u := top.dist, top.v
+		if d > dist[u] { // stale entry: u was already reached more cheaply
+			continue
+		}
+		for _, e := range adj[u] {
+			if d+e.weight < dist[e.to] { // relax the edge
+				dist[e.to] = d + e.weight
+				prev[e.to] = u
+				heap.Push(h, item{dist[e.to], e.to}) // push a new entry instead of decreasing a key
+			}
+		}
+	}
+	return dist, prev
+}
+
+func pathTo(prev []int, dst int) []int {
+	var path []int
+	for v := dst; v != -1; v = prev[v] {
+		path = append(path, v)
+	}
+	slices.Reverse(path) // starts at the source if dst is reachable
+	return path
+}
+```
+:::
+
+:::rust
+```rust
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+// (to, weight)
+type Edge = (usize, u64);
+
+// BinaryHeap is a max-heap, so Reverse turns it into a min-heap of (distance, vertex).
+fn dijkstra(adj: &[Vec<Edge>], src: usize) -> (Vec<u64>, Vec<Option<usize>>) {
+    let mut dist = vec![u64::MAX; adj.len()];
+    let mut prev = vec![None; adj.len()];
+    dist[src] = 0;
+    let mut pq = BinaryHeap::new();
+    pq.push(Reverse((0u64, src)));
+    while let Some(Reverse((d, u))) = pq.pop() {
+        if d > dist[u] { continue; }                       // stale entry: u was already reached more cheaply
+        for &(v, w) in &adj[u] {
+            if d + w < dist[v] {                           // relax the edge
+                dist[v] = d + w;
+                prev[v] = Some(u);
+                pq.push(Reverse((dist[v], v)));            // push a new entry instead of decreasing a key
+            }
+        }
+    }
+    (dist, prev)
+}
+
+fn path_to(prev: &[Option<usize>], dst: usize) -> Vec<usize> {
+    let mut path = vec![dst];
+    let mut v = dst;
+    while let Some(p) = prev[v] { path.push(p); v = p; }
+    path.reverse();                                        // starts at the source if dst is reachable
+    path
+}
+```
+:::
 
 The correctness argument is the greedy one: when `u` is popped with the smallest tentative distance, any other route to `u` goes through a vertex that is still unfinalized, whose distance is at least `d`, and adding a non-negative edge cannot reduce that. A negative edge ruins exactly this step.
 
@@ -10514,6 +12052,7 @@ Complexity: each edge can push at most one entry, so the heap holds at most E en
 
 ### Network delay time
 
+:::nodejs
 ```ts
 // times[i] = [from, to, time], nodes numbered 1..n. How long until every node has the signal from k? -1 if some never do.
 function networkDelayTime(times: [number, number, number][], n: number, k: number): number {
@@ -10525,9 +12064,63 @@ function networkDelayTime(times: [number, number, number][], n: number, k: numbe
   return worst === Infinity ? -1 : worst;            // the last node to receive it decides the answer
 }
 ```
+:::
+
+:::java
+```java
+final class NetworkDelay {
+    // times[i] = {from, to, time}, nodes numbered 1..n. How long until every node has the signal from k? -1 if some never do.
+    static long networkDelayTime(int[][] times, int n, int k) {
+        List<List<Shortest.Edge>> adj = new ArrayList<>();
+        for (int i = 0; i <= n; i++) adj.add(new ArrayList<>());
+        for (int[] t : times) adj.get(t[0]).add(new Shortest.Edge(t[1], t[2]));
+        long[] dist = Shortest.dijkstra(adj, k).dist();
+        long worst = 0;
+        for (int v = 1; v <= n; v++) worst = Math.max(worst, dist[v]);
+        return worst == Shortest.INF ? -1 : worst;                 // the last node to receive it decides the answer
+    }
+}
+```
+:::
+
+:::go
+```go
+// networkDelayTime: times[i] = {from, to, time}, nodes numbered 1..n. How long until every node has the signal
+// from k? -1 if some never do.
+func networkDelayTime(times [][3]int, n, k int) int {
+	adj := make([][]Edge, n+1)
+	for _, t := range times {
+		adj[t[0]] = append(adj[t[0]], Edge{t[1], t[2]})
+	}
+	dist, _ := dijkstra(adj, k)
+	worst := 0
+	for v := 1; v <= n; v++ {
+		worst = max(worst, dist[v])
+	}
+	if worst == math.MaxInt { // the last node to receive it decides the answer
+		return -1
+	}
+	return worst
+}
+```
+:::
+
+:::rust
+```rust
+// times[i] = (from, to, time), nodes numbered 1..n. How long until every node has the signal from k? None if some never do.
+fn network_delay_time(times: &[(usize, usize, u64)], n: usize, k: usize) -> Option<u64> {
+    let mut adj: Vec<Vec<Edge>> = vec![vec![]; n + 1];
+    for &(u, v, w) in times { adj[u].push((v, w)); }
+    let (dist, _) = dijkstra(&adj, k);
+    let worst = dist[1..=n].iter().copied().max().unwrap_or(0);
+    (worst != u64::MAX).then_some(worst)                   // the last node to receive it decides the answer
+}
+```
+:::
 
 ### A grid where the cost is the largest step
 
+:::nodejs
 ```ts
 // Minimum possible "effort" of a route from the top-left to the bottom-right cell, where a route's effort
 // is the largest absolute height difference between two consecutive cells.
@@ -10552,6 +12145,108 @@ function minimumEffortPath(h: number[][]): number {
   return 0;
 }
 ```
+:::
+
+:::java
+```java
+final class MinEffort {
+    // Minimum possible "effort" of a route from the top-left to the bottom-right cell, where a route's effort
+    // is the largest absolute height difference between two consecutive cells.
+    static int minimumEffortPath(int[][] h) {
+        int rows = h.length, cols = h[0].length;
+        int[][] effort = new int[rows][cols];
+        for (int[] row : effort) Arrays.fill(row, Integer.MAX_VALUE);
+        effort[0][0] = 0;
+        PriorityQueue<int[]> pq = new PriorityQueue<>((a, b) -> Integer.compare(a[0], b[0]));
+        pq.add(new int[]{0, 0});                                   // {effort, r * cols + c}
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        while (!pq.isEmpty()) {
+            int[] top = pq.poll();
+            int d = top[0], r = top[1] / cols, c = top[1] % cols;
+            if (d > effort[r][c]) continue;
+            if (r == rows - 1 && c == cols - 1) return d;          // the first time we pop the target, it is optimal
+            for (int[] dir : dirs) {
+                int nr = r + dir[0], nc = c + dir[1];
+                if (nr < 0 || nc < 0 || nr >= rows || nc >= cols) continue;
+                int cost = Math.max(d, Math.abs(h[nr][nc] - h[r][c]));   // max instead of +: still never decreases along a path
+                if (cost < effort[nr][nc]) { effort[nr][nc] = cost; pq.add(new int[]{cost, nr * cols + nc}); }
+            }
+        }
+        return 0;
+    }
+}
+```
+:::
+
+:::go
+```go
+// minimumEffortPath is the minimum possible "effort" of a route from the top-left to the bottom-right cell,
+// where a route's effort is the largest absolute height difference between two consecutive cells.
+func minimumEffortPath(h [][]int) int {
+	rows, cols := len(h), len(h[0])
+	effort := make([][]int, rows)
+	for i := range effort {
+		effort[i] = make([]int, cols)
+		for j := range effort[i] {
+			effort[i][j] = math.MaxInt
+		}
+	}
+	effort[0][0] = 0
+	q := &pq{{0, 0}} // the vertex is the cell encoded as r * cols + c
+	dirs := [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+	for q.Len() > 0 {
+		top := heap.Pop(q).(item)
+		d, r, c := top.dist, top.v/cols, top.v%cols
+		if d > effort[r][c] {
+			continue
+		}
+		if r == rows-1 && c == cols-1 { // the first time we pop the target, it is optimal
+			return d
+		}
+		for _, dir := range dirs {
+			nr, nc := r+dir[0], c+dir[1]
+			if nr < 0 || nc < 0 || nr >= rows || nc >= cols {
+				continue
+			}
+			diff := h[nr][nc] - h[r][c]
+			cost := max(d, max(diff, -diff)) // max instead of +: still never decreases along a path
+			if cost < effort[nr][nc] {
+				effort[nr][nc] = cost
+				heap.Push(q, item{cost, nr*cols + nc})
+			}
+		}
+	}
+	return 0
+}
+```
+:::
+
+:::rust
+```rust
+// Minimum possible "effort" of a route from the top-left to the bottom-right cell, where a route's effort
+// is the largest absolute height difference between two consecutive cells.
+fn minimum_effort_path(h: &[Vec<i32>]) -> u32 {
+    let (rows, cols) = (h.len(), h[0].len());
+    let mut effort = vec![vec![u32::MAX; cols]; rows];
+    effort[0][0] = 0;
+    let mut pq = BinaryHeap::new();
+    pq.push(Reverse((0u32, 0usize)));                      // the cell is encoded as r * cols + c
+    while let Some(Reverse((d, id))) = pq.pop() {
+        let (r, c) = (id / cols, id % cols);
+        if d > effort[r][c] { continue; }
+        if r == rows - 1 && c == cols - 1 { return d; }    // the first time we pop the target, it is optimal
+        for (dr, dc) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let (nr, nc) = (r as i32 + dr, c as i32 + dc);
+            if nr < 0 || nc < 0 || nr >= rows as i32 || nc >= cols as i32 { continue; }
+            let (nr, nc) = (nr as usize, nc as usize);
+            let cost = d.max(h[nr][nc].abs_diff(h[r][c]));   // max instead of +: still never decreases along a path
+            if cost < effort[nr][nc] { effort[nr][nc] = cost; pq.push(Reverse((cost, nr * cols + nc))); }
+        }
+    }
+    0
+}
+```
+:::
 
 Dijkstra works for any cost that is monotone along a path (never gets better by extending it): sums, maximums, products of factors at least 1. This grid problem can also be solved by binary searching the answer and testing reachability with BFS, which is a good cross-check.
 
@@ -10559,6 +12254,7 @@ Dijkstra works for any cost that is monotone along a path (never gets better by 
 
 The proof says a vertex is final when it is popped. The textbook version enforces that by never touching a vertex again:
 
+:::nodejs
 ```ts
 function dijkstraFinalized(adj: Edge[][], src: number): number[] {
   const dist = new Array<number>(adj.length).fill(Infinity);
@@ -10577,11 +12273,88 @@ function dijkstraFinalized(adj: Edge[][], src: number): number[] {
   return dist;
 }
 ```
+:::
+
+:::java
+```java
+final class Finalized {
+    static long[] dijkstraFinalized(List<List<Shortest.Edge>> adj, int src) {
+        long[] dist = new long[adj.size()];
+        boolean[] done = new boolean[adj.size()];
+        Arrays.fill(dist, Shortest.INF);
+        dist[src] = 0;
+        PriorityQueue<long[]> pq = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));
+        pq.add(new long[]{0, src});
+        while (!pq.isEmpty()) {
+            long[] top = pq.poll();
+            long d = top[0];
+            int u = (int) top[1];
+            if (done[u]) continue;
+            done[u] = true;                                        // final: never updated again
+            for (Shortest.Edge e : adj.get(u)) {
+                if (!done[e.to()] && d + e.weight() < dist[e.to()]) { dist[e.to()] = d + e.weight(); pq.add(new long[]{dist[e.to()], e.to()}); }
+            }
+        }
+        return dist;
+    }
+}
+```
+:::
+
+:::go
+```go
+func dijkstraFinalized(adj [][]Edge, src int) []int {
+	dist := make([]int, len(adj))
+	done := make([]bool, len(adj))
+	for i := range dist {
+		dist[i] = math.MaxInt
+	}
+	dist[src] = 0
+	h := &pq{{0, src}}
+	for h.Len() > 0 {
+		top := heap.Pop(h).(item)
+		d, u := top.dist, top.v
+		if done[u] {
+			continue
+		}
+		done[u] = true // final: never updated again
+		for _, e := range adj[u] {
+			if !done[e.to] && d+e.weight < dist[e.to] {
+				dist[e.to] = d + e.weight
+				heap.Push(h, item{dist[e.to], e.to})
+			}
+		}
+	}
+	return dist
+}
+```
+:::
+
+:::rust
+```rust
+fn dijkstra_finalized(adj: &[Vec<Edge>], src: usize) -> Vec<u64> {
+    let mut dist = vec![u64::MAX; adj.len()];
+    let mut done = vec![false; adj.len()];
+    dist[src] = 0;
+    let mut pq = BinaryHeap::new();
+    pq.push(Reverse((0u64, src)));
+    while let Some(Reverse((d, u))) = pq.pop() {
+        if done[u] { continue; }
+        done[u] = true;                                    // final: never updated again
+        for &(v, w) in &adj[u] {
+            if !done[v] && d + w < dist[v] { dist[v] = d + w; pq.push(Reverse((dist[v], v))); }
+        }
+    }
+    dist
+}
+```
+:::
 
 On the graph `s -> a (2)`, `s -> b (3)`, `b -> a (-2)`, `a -> c (1)` the true distances are `a = 1` and `c = 2`, but this version finalizes `a` at 2 before it ever looks at `b`, and returns `a = 2`, `c = 3`. The lazy version shown above (which re-pushes any vertex whose distance improves) happens to recover here, because it re-relaxes `a`'s edges after the improvement. That makes it a label-correcting algorithm: still correct without negative cycles, but it can do exponential work on contrived graphs and never terminates on a negative cycle. Do not rely on it; use Bellman-Ford instead.
 
 ### Negative weights: Bellman-Ford
 
+:::nodejs
 ```ts
 function bellmanFord(n: number, edges: [number, number, number][], src: number): number[] | null {
   const dist = new Array<number>(n).fill(Infinity);
@@ -10597,6 +12370,79 @@ function bellmanFord(n: number, edges: [number, number, number][], src: number):
   return dist;
 }
 ```
+:::
+
+:::java
+```java
+final class BellmanFord {
+    // Each edge is {u, v, w}; returns null when a negative cycle is reachable from src.
+    static long[] bellmanFord(int n, int[][] edges, int src) {
+        long[] dist = new long[n];
+        Arrays.fill(dist, Shortest.INF);
+        dist[src] = 0;
+        for (int round = 0; round < n - 1; round++) {              // a shortest path has at most n - 1 edges
+            boolean changed = false;
+            for (int[] e : edges) {
+                if (dist[e[0]] != Shortest.INF && dist[e[0]] + e[2] < dist[e[1]]) { dist[e[1]] = dist[e[0]] + e[2]; changed = true; }   // the INF guard avoids overflow
+            }
+            if (!changed) break;
+        }
+        for (int[] e : edges) if (dist[e[0]] != Shortest.INF && dist[e[0]] + e[2] < dist[e[1]]) return null;   // still improving: a negative cycle
+        return dist;
+    }
+}
+```
+:::
+
+:::go
+```go
+// bellmanFord takes edges as {u, v, w}; ok is false when a negative cycle is reachable from src.
+func bellmanFord(n int, edges [][3]int, src int) (dist []int, ok bool) {
+	dist = make([]int, n)
+	for i := range dist {
+		dist[i] = math.MaxInt
+	}
+	dist[src] = 0
+	for round := 0; round < n-1; round++ { // a shortest path has at most n - 1 edges
+		changed := false
+		for _, e := range edges {
+			if dist[e[0]] != math.MaxInt && dist[e[0]]+e[2] < dist[e[1]] { // the MaxInt guard avoids overflow
+				dist[e[1]] = dist[e[0]] + e[2]
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for _, e := range edges {
+		if dist[e[0]] != math.MaxInt && dist[e[0]]+e[2] < dist[e[1]] { // still improving: a negative cycle
+			return nil, false
+		}
+	}
+	return dist, true
+}
+```
+:::
+
+:::rust
+```rust
+// Each edge is (u, v, w); returns None when a negative cycle is reachable from src.
+fn bellman_ford(n: usize, edges: &[(usize, usize, i64)], src: usize) -> Option<Vec<i64>> {
+    let mut dist = vec![i64::MAX; n];
+    dist[src] = 0;
+    for _ in 0..n.saturating_sub(1) {                      // a shortest path has at most n - 1 edges
+        let mut changed = false;
+        for &(u, v, w) in edges {
+            if dist[u] != i64::MAX && dist[u] + w < dist[v] { dist[v] = dist[u] + w; changed = true; }   // the MAX guard avoids overflow
+        }
+        if !changed { break; }
+    }
+    if edges.iter().any(|&(u, v, w)| dist[u] != i64::MAX && dist[u] + w < dist[v]) { return None; }     // still improving: a negative cycle
+    Some(dist)
+}
+```
+:::
 
 Bellman-Ford relaxes every edge `n - 1` times: O(V * E). It handles negative edges and detects negative cycles reachable from the source. Cheapest flights within K stops is the same loop with only K + 1 rounds (using a copy of the previous round's distances).
 
