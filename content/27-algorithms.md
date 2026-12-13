@@ -6747,6 +6747,7 @@ minutes: 30
 
 ### Recursive orders and their iterative forms
 
+:::nodejs
 ```ts
 class TreeNode {
   constructor(public val: number, public left: TreeNode | null = null, public right: TreeNode | null = null) {}
@@ -6807,9 +6808,255 @@ function postorderIter(root: TreeNode | null): number[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+
+final class TreeNode {
+    int val;
+    TreeNode left, right;
+    TreeNode(int val, TreeNode left, TreeNode right) { this.val = val; this.left = left; this.right = right; }
+    TreeNode(int val) { this(val, null, null); }
+}
+
+final class Traversals {
+    static List<Integer> preorder(TreeNode n) { List<Integer> out = new ArrayList<>(); preorder(n, out); return out; }
+    private static void preorder(TreeNode n, List<Integer> out) {
+        if (n == null) return;
+        out.add(n.val); preorder(n.left, out); preorder(n.right, out);
+    }
+
+    static List<Integer> inorder(TreeNode n) { List<Integer> out = new ArrayList<>(); inorder(n, out); return out; }
+    private static void inorder(TreeNode n, List<Integer> out) {
+        if (n == null) return;
+        inorder(n.left, out); out.add(n.val); inorder(n.right, out);
+    }
+
+    static List<Integer> postorder(TreeNode n) { List<Integer> out = new ArrayList<>(); postorder(n, out); return out; }
+    private static void postorder(TreeNode n, List<Integer> out) {
+        if (n == null) return;
+        postorder(n.left, out); postorder(n.right, out); out.add(n.val);
+    }
+
+    static List<Integer> preorderIter(TreeNode root) {
+        List<Integer> out = new ArrayList<>();
+        Deque<TreeNode> stack = new ArrayDeque<>();
+        if (root != null) stack.push(root);
+        while (!stack.isEmpty()) {
+            TreeNode n = stack.pop();
+            out.add(n.val);
+            if (n.right != null) stack.push(n.right);            // push right first so left is processed first
+            if (n.left != null) stack.push(n.left);
+        }
+        return out;
+    }
+
+    static List<Integer> inorderIter(TreeNode root) {
+        List<Integer> out = new ArrayList<>();
+        Deque<TreeNode> stack = new ArrayDeque<>();
+        TreeNode cur = root;
+        while (cur != null || !stack.isEmpty()) {
+            while (cur != null) { stack.push(cur); cur = cur.left; }   // go as far left as possible
+            cur = stack.pop();
+            out.add(cur.val);                                          // visit between the subtrees
+            cur = cur.right;
+        }
+        return out;
+    }
+
+    static List<Integer> postorderIter(TreeNode root) {
+        List<Integer> out = new ArrayList<>();
+        Deque<TreeNode> stack = new ArrayDeque<>();
+        TreeNode cur = root, last = null;                              // last: the node we most recently finished
+        while (cur != null || !stack.isEmpty()) {
+            while (cur != null) { stack.push(cur); cur = cur.left; }
+            TreeNode top = stack.peek();
+            if (top.right != null && top.right != last) cur = top.right;   // right subtree not done yet
+            else { out.add(top.val); last = stack.pop(); }
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+type TreeNode struct {
+	Val         int
+	Left, Right *TreeNode
+}
+
+func preorder(n *TreeNode, out []int) []int {
+	if n == nil {
+		return out
+	}
+	out = append(out, n.Val)
+	out = preorder(n.Left, out)
+	return preorder(n.Right, out)
+}
+
+func inorder(n *TreeNode, out []int) []int {
+	if n == nil {
+		return out
+	}
+	out = inorder(n.Left, out)
+	out = append(out, n.Val)
+	return inorder(n.Right, out)
+}
+
+func postorder(n *TreeNode, out []int) []int {
+	if n == nil {
+		return out
+	}
+	out = postorder(n.Left, out)
+	out = postorder(n.Right, out)
+	return append(out, n.Val)
+}
+
+func preorderIter(root *TreeNode) []int {
+	var out []int
+	var stack []*TreeNode
+	if root != nil {
+		stack = append(stack, root)
+	}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		out = append(out, n.Val)
+		if n.Right != nil { // push right first so left is processed first
+			stack = append(stack, n.Right)
+		}
+		if n.Left != nil {
+			stack = append(stack, n.Left)
+		}
+	}
+	return out
+}
+
+func inorderIter(root *TreeNode) []int {
+	var out []int
+	var stack []*TreeNode
+	cur := root
+	for cur != nil || len(stack) > 0 {
+		for cur != nil { // go as far left as possible
+			stack = append(stack, cur)
+			cur = cur.Left
+		}
+		cur = stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		out = append(out, cur.Val) // visit between the subtrees
+		cur = cur.Right
+	}
+	return out
+}
+
+func postorderIter(root *TreeNode) []int {
+	var out []int
+	var stack []*TreeNode
+	cur := root
+	var last *TreeNode // the node we most recently finished
+	for cur != nil || len(stack) > 0 {
+		for cur != nil {
+			stack = append(stack, cur)
+			cur = cur.Left
+		}
+		top := stack[len(stack)-1]
+		if top.Right != nil && top.Right != last { // right subtree not done yet
+			cur = top.Right
+		} else {
+			out = append(out, top.Val)
+			last = top
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+// Shared, mutable nodes: Morris traversal below temporarily rewires `right` pointers, which owned Box children can't express.
+struct TreeNode { val: i32, left: Link, right: Link }
+type Link = Option<Rc<RefCell<TreeNode>>>;
+
+fn preorder(n: &Link, out: &mut Vec<i32>) {
+    if let Some(n) = n {
+        let n = n.borrow();
+        out.push(n.val); preorder(&n.left, out); preorder(&n.right, out);
+    }
+}
+
+fn inorder(n: &Link, out: &mut Vec<i32>) {
+    if let Some(n) = n {
+        let n = n.borrow();
+        inorder(&n.left, out); out.push(n.val); inorder(&n.right, out);
+    }
+}
+
+fn postorder(n: &Link, out: &mut Vec<i32>) {
+    if let Some(n) = n {
+        let n = n.borrow();
+        postorder(&n.left, out); postorder(&n.right, out); out.push(n.val);
+    }
+}
+
+fn preorder_iter(root: &Link) -> Vec<i32> {
+    let mut out = vec![];
+    let mut stack: Vec<Rc<RefCell<TreeNode>>> = root.iter().cloned().collect();
+    while let Some(n) = stack.pop() {
+        let n = n.borrow();
+        out.push(n.val);
+        if let Some(r) = &n.right { stack.push(Rc::clone(r)); }          // push right first so left is processed first
+        if let Some(l) = &n.left { stack.push(Rc::clone(l)); }
+    }
+    out
+}
+
+fn inorder_iter(root: &Link) -> Vec<i32> {
+    let mut out = vec![];
+    let mut stack: Vec<Rc<RefCell<TreeNode>>> = vec![];
+    let mut cur = root.clone();
+    while cur.is_some() || !stack.is_empty() {
+        while let Some(n) = cur { cur = n.borrow().left.clone(); stack.push(n); }   // go as far left as possible
+        let n = stack.pop().unwrap();
+        out.push(n.borrow().val);                                                    // visit between the subtrees
+        cur = n.borrow().right.clone();
+    }
+    out
+}
+
+fn postorder_iter(root: &Link) -> Vec<i32> {
+    let mut out = vec![];
+    let mut stack: Vec<Rc<RefCell<TreeNode>>> = vec![];
+    let mut cur = root.clone();
+    let mut last: Link = None;                                                       // the node we most recently finished
+    while cur.is_some() || !stack.is_empty() {
+        while let Some(n) = cur { cur = n.borrow().left.clone(); stack.push(n); }
+        let top = Rc::clone(stack.last().unwrap());
+        let right = top.borrow().right.clone();
+        match right {
+            Some(r) if !last.as_ref().is_some_and(|l| Rc::ptr_eq(l, &r)) => cur = Some(r),   // right subtree not done yet
+            _ => { out.push(top.borrow().val); last = stack.pop(); }
+        }
+    }
+    out
+}
+```
+:::
 
 The recursive versions are three lines each but use O(h) call stack, which overflows on a very skewed tree (a 100,000-node chain). The iterative forms use an explicit stack on the heap. Morris traversal drops even that:
 
+:::nodejs
 ```ts
 function morrisInorder(root: TreeNode | null): number[] {
   const out: number[] = [];
@@ -6824,11 +7071,86 @@ function morrisInorder(root: TreeNode | null): number[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+final class Morris {
+    static List<Integer> morrisInorder(TreeNode root) {
+        List<Integer> out = new ArrayList<>();
+        TreeNode cur = root;
+        while (cur != null) {
+            if (cur.left == null) { out.add(cur.val); cur = cur.right; continue; }
+            TreeNode pred = cur.left;                                  // the inorder predecessor of cur
+            while (pred.right != null && pred.right != cur) pred = pred.right;
+            if (pred.right == null) { pred.right = cur; cur = cur.left; }                 // thread back to cur, then go left
+            else { pred.right = null; out.add(cur.val); cur = cur.right; }                // second visit: remove the thread
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+func morrisInorder(root *TreeNode) []int {
+	var out []int
+	cur := root
+	for cur != nil {
+		if cur.Left == nil {
+			out = append(out, cur.Val)
+			cur = cur.Right
+			continue
+		}
+		pred := cur.Left // the inorder predecessor of cur
+		for pred.Right != nil && pred.Right != cur {
+			pred = pred.Right
+		}
+		if pred.Right == nil { // thread back to cur, then go left
+			pred.Right = cur
+			cur = cur.Left
+		} else { // second visit: remove the thread
+			pred.Right = nil
+			out = append(out, cur.Val)
+			cur = cur.Right
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn morris_inorder(root: &Link) -> Vec<i32> {
+    let mut out = vec![];
+    let mut cur = root.clone();
+    while let Some(c) = cur {
+        let left = c.borrow().left.clone();
+        let Some(left) = left else {
+            out.push(c.borrow().val);
+            cur = c.borrow().right.clone();
+            continue;
+        };
+        let mut pred = Rc::clone(&left);                                              // the inorder predecessor of cur
+        loop {
+            let next = pred.borrow().right.clone();
+            match next { Some(r) if !Rc::ptr_eq(&r, &c) => pred = r, _ => break }
+        }
+        if pred.borrow().right.is_none() { pred.borrow_mut().right = Some(Rc::clone(&c)); cur = Some(left); }   // thread back to cur, then go left
+        else { pred.borrow_mut().right = None; out.push(c.borrow().val); cur = c.borrow().right.clone(); }       // second visit: remove the thread
+    }
+    out
+}
+```
+:::
 
 It runs in O(n) time with O(1) extra space, and restores the tree, but it mutates the tree while running, so it is not safe with concurrent readers.
 
 ### Root-to-leaf paths and backtracking
 
+:::nodejs
 ```ts
 function pathsWithSum(root: TreeNode | null, target: number): number[][] {
   const result: number[][] = [];
@@ -6847,11 +7169,82 @@ function pathsWithSum(root: TreeNode | null, target: number): number[][] {
   return result;
 }
 ```
+:::
+
+:::java
+```java
+final class Paths {
+    static List<List<Integer>> pathsWithSum(TreeNode root, int target) {
+        List<List<Integer>> result = new ArrayList<>();
+        dfs(root, target, new ArrayList<>(), result);
+        return result;
+    }
+
+    private static void dfs(TreeNode node, int remaining, List<Integer> path, List<List<Integer>> result) {
+        if (node == null) return;
+        path.add(node.val);                                            // choose
+        if (node.left == null && node.right == null && remaining == node.val) result.add(new ArrayList<>(path));   // copy: path keeps changing
+        else {
+            dfs(node.left, remaining - node.val, path, result);        // explore
+            dfs(node.right, remaining - node.val, path, result);
+        }
+        path.remove(path.size() - 1);                                  // un-choose on the way out
+    }
+}
+```
+:::
+
+:::go
+```go
+func pathsWithSum(root *TreeNode, target int) [][]int {
+	var result [][]int
+	var path []int
+	var dfs func(node *TreeNode, remaining int)
+	dfs = func(node *TreeNode, remaining int) {
+		if node == nil {
+			return
+		}
+		path = append(path, node.Val) // choose
+		if node.Left == nil && node.Right == nil && remaining == node.Val {
+			result = append(result, append([]int(nil), path...)) // copy: path keeps changing
+		} else {
+			dfs(node.Left, remaining-node.Val) // explore
+			dfs(node.Right, remaining-node.Val)
+		}
+		path = path[:len(path)-1] // un-choose on the way out
+	}
+	dfs(root, target)
+	return result
+}
+```
+:::
+
+:::rust
+```rust
+fn paths_with_sum(root: &Link, target: i32) -> Vec<Vec<i32>> {
+    fn dfs(node: &Link, remaining: i32, path: &mut Vec<i32>, result: &mut Vec<Vec<i32>>) {
+        let Some(node) = node else { return };
+        let node = node.borrow();
+        path.push(node.val);                                                          // choose
+        if node.left.is_none() && node.right.is_none() && remaining == node.val { result.push(path.clone()); }   // copy: path keeps changing
+        else {
+            dfs(&node.left, remaining - node.val, path, result);                      // explore
+            dfs(&node.right, remaining - node.val, path, result);
+        }
+        path.pop();                                                                   // un-choose on the way out
+    }
+    let mut result = vec![];
+    dfs(root, target, &mut vec![], &mut result);
+    result
+}
+```
+:::
 
 Three details decide correctness. A path must end at a leaf, so `if (!node.left && !node.right)` guards the check (an internal node with the right sum does not count). `[...path]` stores a snapshot; pushing `path` itself makes every entry the same array. And `path.pop()` runs on every exit so siblings start from the right prefix. This is the same choose, explore, un-choose rhythm as backtracking on permutations.
 
 ### Depth, diameter and maximum path sum
 
+:::nodejs
 ```ts
 function maxDepth(n: TreeNode | null): number {
   return n ? 1 + Math.max(maxDepth(n.left), maxDepth(n.right)) : 0;
@@ -6885,6 +7278,129 @@ function maxPathSum(root: TreeNode | null): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class Heights {
+    static int maxDepth(TreeNode n) { return n != null ? 1 + Math.max(maxDepth(n.left), maxDepth(n.right)) : 0; }
+
+    // Diameter in edges: the longest path between any two nodes, which may not pass through the root.
+    private static int best;
+    static int diameter(TreeNode root) {
+        best = 0;
+        height(root);
+        return best;
+    }
+
+    private static int height(TreeNode n) {                            // returns what the parent needs: the height
+        if (n == null) return 0;
+        int l = height(n.left), r = height(n.right);
+        best = Math.max(best, l + r);                                  // records what this node can do with both children
+        return 1 + Math.max(l, r);
+    }
+
+    // Maximum sum of any path (a chain of connected nodes, at least one node); values can be negative.
+    private static long bestSum;
+    static long maxPathSum(TreeNode root) {
+        bestSum = Long.MIN_VALUE;
+        gain(root);
+        return bestSum;
+    }
+
+    private static long gain(TreeNode n) {                             // best sum of a downward path starting at n
+        if (n == null) return 0;
+        long l = Math.max(0, gain(n.left));                            // drop a negative branch
+        long r = Math.max(0, gain(n.right));
+        bestSum = Math.max(bestSum, n.val + l + r);                    // a path that bends at n uses both sides
+        return n.val + Math.max(l, r);                                 // but a path continuing upward can use only one
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+func maxDepth(n *TreeNode) int {
+	if n == nil {
+		return 0
+	}
+	return 1 + max(maxDepth(n.Left), maxDepth(n.Right))
+}
+
+// diameter returns the longest path in edges between any two nodes, which may not pass through the root.
+func diameter(root *TreeNode) int {
+	best := 0
+	var height func(n *TreeNode) int
+	height = func(n *TreeNode) int { // returns what the parent needs: the height
+		if n == nil {
+			return 0
+		}
+		l, r := height(n.Left), height(n.Right)
+		best = max(best, l+r) // records what this node can do with both children
+		return 1 + max(l, r)
+	}
+	height(root)
+	return best
+}
+
+// maxPathSum is the maximum sum of any path (a chain of connected nodes, at least one node); values can be negative.
+func maxPathSum(root *TreeNode) int {
+	best := math.MinInt
+	var gain func(n *TreeNode) int // best sum of a downward path starting at n
+	gain = func(n *TreeNode) int {
+		if n == nil {
+			return 0
+		}
+		l := max(0, gain(n.Left)) // drop a negative branch
+		r := max(0, gain(n.Right))
+		best = max(best, n.Val+l+r) // a path that bends at n uses both sides
+		return n.Val + max(l, r)    // but a path continuing upward can use only one
+	}
+	gain(root)
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn max_depth(n: &Link) -> usize {
+    n.as_ref().map_or(0, |n| { let n = n.borrow(); 1 + max_depth(&n.left).max(max_depth(&n.right)) })
+}
+
+// Diameter in edges: the longest path between any two nodes, which may not pass through the root.
+fn diameter(root: &Link) -> usize {
+    fn height(n: &Link, best: &mut usize) -> usize {                                  // returns what the parent needs: the height
+        let Some(n) = n else { return 0 };
+        let n = n.borrow();
+        let (l, r) = (height(&n.left, best), height(&n.right, best));
+        *best = (*best).max(l + r);                                                   // records what this node can do with both children
+        1 + l.max(r)
+    }
+    let mut best = 0;
+    height(root, &mut best);
+    best
+}
+
+// Maximum sum of any path (a chain of connected nodes, at least one node); values can be negative.
+fn max_path_sum(root: &Link) -> i64 {
+    fn gain(n: &Link, best: &mut i64) -> i64 {                                        // best sum of a downward path starting at n
+        let Some(n) = n else { return 0 };
+        let n = n.borrow();
+        let l = gain(&n.left, best).max(0);                                           // drop a negative branch
+        let r = gain(&n.right, best).max(0);
+        *best = (*best).max(i64::from(n.val) + l + r);                                // a path that bends at n uses both sides
+        i64::from(n.val) + l.max(r)                                                   // but a path continuing upward can use only one
+    }
+    let mut best = i64::MIN;
+    gain(root, &mut best);
+    best
+}
+```
+:::
 
 The pattern is "return one thing, record another": the parent can extend only one branch, while the answer through a node may use two. The diameter is not always `height(left) + height(right)` at the root; it must be maximized over every node, which is why the update sits inside the recursion.
 
@@ -6930,6 +7446,7 @@ minutes: 28
 
 ### Search, insert, delete
 
+:::nodejs
 ```ts
 class TreeNode {
   constructor(public val: number, public left: TreeNode | null = null, public right: TreeNode | null = null) {}
@@ -6962,11 +7479,156 @@ function remove(root: TreeNode | null, key: number): TreeNode | null {
   return root;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.NoSuchElementException;
+
+final class TreeNode {
+    int val;
+    TreeNode left, right;
+    TreeNode(int val) { this.val = val; }
+}
+
+final class Bst {
+    static TreeNode search(TreeNode root, int key) {
+        while (root != null && root.val != key) root = key < root.val ? root.left : root.right;
+        return root;
+    }
+
+    static TreeNode insert(TreeNode root, int key) {
+        if (root == null) return new TreeNode(key);
+        if (key < root.val) root.left = insert(root.left, key);
+        else if (key > root.val) root.right = insert(root.right, key);   // equal keys are ignored: a set, not a multiset
+        return root;
+    }
+
+    static TreeNode remove(TreeNode root, int key) {
+        if (root == null) return null;
+        if (key < root.val) root.left = remove(root.left, key);
+        else if (key > root.val) root.right = remove(root.right, key);
+        else {
+            if (root.left == null) return root.right;                    // zero or one child: splice the node out
+            if (root.right == null) return root.left;
+            TreeNode succ = root.right;                                  // two children: use the inorder successor
+            while (succ.left != null) succ = succ.left;
+            root.val = succ.val;
+            root.right = remove(root.right, succ.val);                   // then delete the successor from the right subtree
+        }
+        return root;
+    }
+}
+```
+:::
+
+:::go
+```go
+type TreeNode struct {
+	Val         int
+	Left, Right *TreeNode
+}
+
+func search(root *TreeNode, key int) *TreeNode {
+	for root != nil && root.Val != key {
+		if key < root.Val {
+			root = root.Left
+		} else {
+			root = root.Right
+		}
+	}
+	return root
+}
+
+func insert(root *TreeNode, key int) *TreeNode {
+	if root == nil {
+		return &TreeNode{Val: key}
+	}
+	if key < root.Val {
+		root.Left = insert(root.Left, key)
+	} else if key > root.Val {
+		root.Right = insert(root.Right, key) // equal keys are ignored: a set, not a multiset
+	}
+	return root
+}
+
+func remove(root *TreeNode, key int) *TreeNode {
+	if root == nil {
+		return nil
+	}
+	if key < root.Val {
+		root.Left = remove(root.Left, key)
+	} else if key > root.Val {
+		root.Right = remove(root.Right, key)
+	} else {
+		if root.Left == nil { // zero or one child: splice the node out
+			return root.Right
+		}
+		if root.Right == nil {
+			return root.Left
+		}
+		succ := root.Right // two children: use the inorder successor
+		for succ.Left != nil {
+			succ = succ.Left
+		}
+		root.Val = succ.Val
+		root.Right = remove(root.Right, succ.Val) // then delete the successor from the right subtree
+	}
+	return root
+}
+```
+:::
+
+:::rust
+```rust
+struct Node { val: i32, left: Tree, right: Tree }
+type Tree = Option<Box<Node>>;
+
+fn search(mut cur: &Tree, key: i32) -> Option<&Node> {
+    while let Some(n) = cur {
+        if n.val == key { return Some(n); }
+        cur = if key < n.val { &n.left } else { &n.right };
+    }
+    None
+}
+
+fn insert(root: Tree, key: i32) -> Tree {
+    let Some(mut n) = root else { return Some(Box::new(Node { val: key, left: None, right: None })) };
+    if key < n.val { n.left = insert(n.left.take(), key); }
+    else if key > n.val { n.right = insert(n.right.take(), key); }     // equal keys are ignored: a set, not a multiset
+    Some(n)
+}
+
+fn remove(root: Tree, key: i32) -> Tree {
+    let mut n = root?;
+    if key < n.val { n.left = remove(n.left.take(), key); }
+    else if key > n.val { n.right = remove(n.right.take(), key); }
+    else {
+        match (n.left.take(), n.right.take()) {
+            (None, right) => return right,                              // zero or one child: splice the node out
+            (left, None) => return left,
+            (left, Some(right)) => {                                    // two children: use the inorder successor
+                let mut succ = &right;
+                while let Some(l) = &succ.left { succ = l; }
+                let succ_val = succ.val;
+                n.val = succ_val;
+                n.left = left;
+                n.right = remove(Some(right), succ_val);                // then delete the successor from the right subtree
+            }
+        }
+    }
+    Some(n)
+}
+```
+:::
 
 All three take O(h) time, which is O(log n) for a balanced tree and O(n) when the tree degenerates into a list (inserting sorted data). Self-balancing trees (AVL, red-black) keep the height logarithmic; standard libraries use them, interview code usually does not.
 
 ### Validate with bounds
 
+:::nodejs
 ```ts
 function isValidBST(node: TreeNode | null, low: number | null = null, high: number | null = null): boolean {
   if (!node) return true;
@@ -6975,11 +7637,55 @@ function isValidBST(node: TreeNode | null, low: number | null = null, high: numb
   return isValidBST(node.left, low, node.val) && isValidBST(node.right, node.val, high);
 }
 ```
+:::
+
+:::java
+```java
+final class Validate {
+    static boolean isValidBST(TreeNode node, Integer low, Integer high) {
+        if (node == null) return true;
+        if (low != null && node.val <= low) return false;                // strict: duplicates are invalid here, ask what the problem wants
+        if (high != null && node.val >= high) return false;
+        return isValidBST(node.left, low, node.val) && isValidBST(node.right, node.val, high);
+    }
+}
+```
+:::
+
+:::go
+```go
+// isValidBST takes optional bounds as pointers; nil means "unbounded".
+func isValidBST(node *TreeNode, low, high *int) bool {
+	if node == nil {
+		return true
+	}
+	if low != nil && node.Val <= *low { // strict: duplicates are invalid here, ask what the problem wants
+		return false
+	}
+	if high != nil && node.Val >= *high {
+		return false
+	}
+	return isValidBST(node.Left, low, &node.Val) && isValidBST(node.Right, &node.Val, high)
+}
+```
+:::
+
+:::rust
+```rust
+fn is_valid_bst(node: &Tree, low: Option<i32>, high: Option<i32>) -> bool {
+    let Some(n) = node else { return true };
+    if low.is_some_and(|l| n.val <= l) { return false; }               // strict: duplicates are invalid here, ask what the problem wants
+    if high.is_some_and(|h| n.val >= h) { return false; }
+    is_valid_bst(&n.left, low, Some(n.val)) && is_valid_bst(&n.right, Some(n.val), high)
+}
+```
+:::
 
 Using `null` for "no bound" avoids the old bug of seeding the range with `Number.MIN_SAFE_INTEGER` or `Integer.MIN_VALUE`, which fails when a node holds exactly that value. A tree such as `5 -> (3, 8 -> (4, 9))` passes a child-only check (4 < 8) but is invalid because 4 sits in the right subtree of 5; the bounds `(5, 8)` catch it. An alternative is an inorder traversal that checks the sequence is strictly increasing.
 
 ### k-th smallest
 
+:::nodejs
 ```ts
 function kthSmallest(root: TreeNode | null, k: number): number {
   const stack: TreeNode[] = [];
@@ -6993,11 +7699,70 @@ function kthSmallest(root: TreeNode | null, k: number): number {
   throw new RangeError('k is larger than the tree');
 }
 ```
+:::
+
+:::java
+```java
+final class Kth {
+    static int kthSmallest(TreeNode root, int k) {
+        Deque<TreeNode> stack = new ArrayDeque<>();
+        TreeNode cur = root;
+        while (cur != null || !stack.isEmpty()) {
+            while (cur != null) { stack.push(cur); cur = cur.left; }
+            cur = stack.pop();
+            if (--k == 0) return cur.val;                                // stop as soon as we reach it: O(h + k)
+            cur = cur.right;
+        }
+        throw new NoSuchElementException("k is larger than the tree");
+    }
+}
+```
+:::
+
+:::go
+```go
+func kthSmallest(root *TreeNode, k int) (int, bool) {
+	var stack []*TreeNode
+	cur := root
+	for cur != nil || len(stack) > 0 {
+		for cur != nil {
+			stack = append(stack, cur)
+			cur = cur.Left
+		}
+		cur = stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if k--; k == 0 { // stop as soon as we reach it: O(h + k)
+			return cur.Val, true
+		}
+		cur = cur.Right
+	}
+	return 0, false // k is larger than the tree
+}
+```
+:::
+
+:::rust
+```rust
+fn kth_smallest(root: &Tree, mut k: usize) -> Option<i32> {
+    let mut stack: Vec<&Node> = vec![];
+    let mut cur = root.as_deref();
+    while cur.is_some() || !stack.is_empty() {
+        while let Some(n) = cur { stack.push(n); cur = n.left.as_deref(); }
+        let n = stack.pop().unwrap();
+        k -= 1;
+        if k == 0 { return Some(n.val); }                               // stop as soon as we reach it: O(h + k)
+        cur = n.right.as_deref();
+    }
+    None                                                                // k is larger than the tree
+}
+```
+:::
 
 If the tree changes often and you query the k-th smallest repeatedly, store the subtree size in each node: at a node with `leftSize` nodes on the left, the answer is in the left subtree when `k <= leftSize`, is the node itself when `k === leftSize + 1`, and otherwise in the right subtree with `k - leftSize - 1`. That gives O(h) per query.
 
 ### Lowest common ancestor
 
+:::nodejs
 ```ts
 function lcaBST(root: TreeNode | null, p: number, q: number): TreeNode | null {
   let cur = root;
@@ -7017,6 +7782,87 @@ function lcaBinaryTree(root: TreeNode | null, p: TreeNode, q: TreeNode): TreeNod
   return left ?? right;                                // both on the same side, or only one was found
 }
 ```
+:::
+
+:::java
+```java
+final class Lca {
+    static TreeNode lcaBST(TreeNode root, int p, int q) {
+        TreeNode cur = root;
+        while (cur != null) {
+            if (p < cur.val && q < cur.val) cur = cur.left;              // both on the left
+            else if (p > cur.val && q > cur.val) cur = cur.right;
+            else return cur;                                             // they split here (or one equals cur): this is the LCA
+        }
+        return null;
+    }
+
+    static TreeNode lcaBinaryTree(TreeNode root, TreeNode p, TreeNode q) {
+        if (root == null || root == p || root == q) return root;
+        TreeNode left = lcaBinaryTree(root.left, p, q);
+        TreeNode right = lcaBinaryTree(root.right, p, q);
+        if (left != null && right != null) return root;                  // one target on each side
+        return left != null ? left : right;                              // both on the same side, or only one was found
+    }
+}
+```
+:::
+
+:::go
+```go
+func lcaBST(root *TreeNode, p, q int) *TreeNode {
+	cur := root
+	for cur != nil {
+		if p < cur.Val && q < cur.Val { // both on the left
+			cur = cur.Left
+		} else if p > cur.Val && q > cur.Val {
+			cur = cur.Right
+		} else { // they split here (or one equals cur): this is the LCA
+			return cur
+		}
+	}
+	return nil
+}
+
+func lcaBinaryTree(root, p, q *TreeNode) *TreeNode {
+	if root == nil || root == p || root == q {
+		return root
+	}
+	left := lcaBinaryTree(root.Left, p, q)
+	right := lcaBinaryTree(root.Right, p, q)
+	if left != nil && right != nil { // one target on each side
+		return root
+	}
+	if left != nil { // both on the same side, or only one was found
+		return left
+	}
+	return right
+}
+```
+:::
+
+:::rust
+```rust
+fn lca_bst(root: &Tree, p: i32, q: i32) -> Option<&Node> {
+    let mut cur = root.as_deref();
+    while let Some(n) = cur {
+        if p < n.val && q < n.val { cur = n.left.as_deref(); }          // both on the left
+        else if p > n.val && q > n.val { cur = n.right.as_deref(); }
+        else { return Some(n); }                                        // they split here (or one equals cur): this is the LCA
+    }
+    None
+}
+
+fn lca_binary_tree<'a>(root: Option<&'a Node>, p: &Node, q: &Node) -> Option<&'a Node> {
+    let n = root?;
+    if std::ptr::eq(n, p) || std::ptr::eq(n, q) { return Some(n); }
+    let left = lca_binary_tree(n.left.as_deref(), p, q);
+    let right = lca_binary_tree(n.right.as_deref(), p, q);
+    if left.is_some() && right.is_some() { return Some(n); }           // one target on each side
+    left.or(right)                                                      // both on the same side, or only one was found
+}
+```
+:::
 
 The BST loop uses the ordering to decide the direction without searching both subtrees, so it is O(h) and O(1) space. The general version visits each node once: O(n). It assumes both nodes exist in the tree; if they may be absent, return a flag along with the node, or count how many targets each subtree found, and only trust a result when both were found. A node counts as its own descendant, so the LCA of a node and one of its descendants is that node.
 
@@ -7062,6 +7908,7 @@ minutes: 26
 
 ### The trie
 
+:::nodejs
 ```ts
 class TrieNode {
   children = new Map<string, TrieNode>();     // a Map handles any alphabet; an array of 26 is faster for a-z
@@ -7120,11 +7967,221 @@ class Trie {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+final class TrieNode {
+    final Map<Character, TrieNode> children = new TreeMap<>();   // handles any alphabet, and keeps keys sorted for suggest()
+    boolean isEnd;
+    int passing;                                                  // how many stored words pass through this node
+}
+
+final class Trie {
+    private final TrieNode root = new TrieNode();
+
+    void insert(String word) {
+        TrieNode node = root;
+        for (char ch : word.toCharArray()) {
+            node = node.children.computeIfAbsent(ch, c -> new TrieNode());
+            node.passing++;
+        }
+        node.isEnd = true;
+    }
+
+    private TrieNode walk(String s) {
+        TrieNode node = root;
+        for (char ch : s.toCharArray()) {
+            node = node.children.get(ch);
+            if (node == null) return null;                        // the path breaks: no stored word has this prefix
+        }
+        return node;
+    }
+
+    boolean search(String word) {
+        TrieNode node = walk(word);
+        return node != null && node.isEnd;                        // the path must exist AND a word must end here
+    }
+
+    boolean startsWith(String prefix) { return walk(prefix) != null; }
+
+    int countWithPrefix(String prefix) {
+        TrieNode node = walk(prefix);
+        return node == null ? 0 : node.passing;
+    }
+
+    // The first k words (in alphabetical order) that start with prefix.
+    List<String> suggest(String prefix, int k) {
+        List<String> out = new ArrayList<>();
+        TrieNode start = walk(prefix);
+        if (start != null) dfs(start, new StringBuilder(prefix), k, out);
+        return out;
+    }
+
+    private void dfs(TrieNode node, StringBuilder acc, int k, List<String> out) {
+        if (out.size() >= k) return;
+        if (node.isEnd) out.add(acc.toString());
+        for (Map.Entry<Character, TrieNode> e : node.children.entrySet()) {
+            acc.append(e.getKey());
+            dfs(e.getValue(), acc, k, out);
+            acc.deleteCharAt(acc.length() - 1);
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"maps"
+	"slices"
+)
+
+type trieNode struct {
+	children map[rune]*trieNode // handles any alphabet; an array of 26 is faster for a-z
+	isEnd    bool
+	passing  int // how many stored words pass through this node
+}
+
+func newTrieNode() *trieNode { return &trieNode{children: map[rune]*trieNode{}} }
+
+type Trie struct{ root *trieNode }
+
+func NewTrie() *Trie { return &Trie{root: newTrieNode()} }
+
+func (t *Trie) Insert(word string) {
+	node := t.root
+	for _, ch := range word {
+		next, ok := node.children[ch]
+		if !ok {
+			next = newTrieNode()
+			node.children[ch] = next
+		}
+		next.passing++
+		node = next
+	}
+	node.isEnd = true
+}
+
+func (t *Trie) walk(s string) *trieNode {
+	node := t.root
+	for _, ch := range s {
+		next, ok := node.children[ch]
+		if !ok {
+			return nil // the path breaks: no stored word has this prefix
+		}
+		node = next
+	}
+	return node
+}
+
+func (t *Trie) Search(word string) bool {
+	n := t.walk(word)
+	return n != nil && n.isEnd // the path must exist AND a word must end here
+}
+
+func (t *Trie) StartsWith(prefix string) bool { return t.walk(prefix) != nil }
+
+func (t *Trie) CountWithPrefix(prefix string) int {
+	if n := t.walk(prefix); n != nil {
+		return n.passing
+	}
+	return 0
+}
+
+// Suggest returns the first k words (in alphabetical order) that start with prefix.
+func (t *Trie) Suggest(prefix string, k int) []string {
+	var out []string
+	start := t.walk(prefix)
+	if start == nil {
+		return out
+	}
+	var dfs func(node *trieNode, acc string)
+	dfs = func(node *trieNode, acc string) {
+		if len(out) >= k {
+			return
+		}
+		if node.isEnd {
+			out = append(out, acc)
+		}
+		for _, ch := range slices.Sorted(maps.Keys(node.children)) {
+			dfs(node.children[ch], acc+string(ch))
+		}
+	}
+	dfs(start, prefix)
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct TrieNode {
+    children: BTreeMap<char, TrieNode>,   // handles any alphabet, and keeps keys sorted for suggest()
+    is_end: bool,
+    passing: usize,                       // how many stored words pass through this node
+}
+
+#[derive(Default)]
+struct Trie { root: TrieNode }
+
+impl Trie {
+    fn insert(&mut self, word: &str) {
+        let mut node = &mut self.root;
+        for ch in word.chars() {
+            node = node.children.entry(ch).or_default();
+            node.passing += 1;
+        }
+        node.is_end = true;
+    }
+
+    fn walk(&self, s: &str) -> Option<&TrieNode> {
+        let mut node = &self.root;
+        for ch in s.chars() {
+            node = node.children.get(&ch)?;           // the path breaks: no stored word has this prefix
+        }
+        Some(node)
+    }
+
+    fn search(&self, word: &str) -> bool { self.walk(word).is_some_and(|n| n.is_end) }   // the path must exist AND a word must end here
+
+    fn starts_with(&self, prefix: &str) -> bool { self.walk(prefix).is_some() }
+
+    fn count_with_prefix(&self, prefix: &str) -> usize { self.walk(prefix).map_or(0, |n| n.passing) }
+
+    // The first k words (in alphabetical order) that start with prefix.
+    fn suggest(&self, prefix: &str, k: usize) -> Vec<String> {
+        fn dfs(node: &TrieNode, acc: &mut String, k: usize, out: &mut Vec<String>) {
+            if out.len() >= k { return; }
+            if node.is_end { out.push(acc.clone()); }
+            for (&ch, child) in &node.children {
+                acc.push(ch);
+                dfs(child, acc, k, out);
+                acc.pop();
+            }
+        }
+        let mut out = vec![];
+        if let Some(start) = self.walk(prefix) { dfs(start, &mut prefix.to_string(), k, &mut out); }
+        out
+    }
+}
+```
+:::
 
 Space is O(total characters) in the worst case, but words that share prefixes share nodes. For lowercase `a-z`, `children` can be an array of 26 slots for speed, at the cost of 26 pointers per node. `passing` gives the number of words with a prefix in O(L). Real autocomplete systems store top suggestions per node or rank by frequency instead of alphabetical order.
 
 ### Word Search II
 
+:::nodejs
 ```ts
 interface SearchNode {
   next: Map<string, SearchNode>;
@@ -7164,6 +8221,153 @@ function findWords(board: string[][], words: string[]): string[] {
   return found;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+
+final class SearchNode {
+    final Map<Character, SearchNode> next = new HashMap<>();
+    String word;                                                  // set on the node where a word ends
+}
+
+final class WordSearch {
+    static List<String> findWords(char[][] board, String[] words) {
+        SearchNode root = new SearchNode();
+        for (String w : words) {
+            SearchNode node = root;
+            for (char ch : w.toCharArray()) node = node.next.computeIfAbsent(ch, c -> new SearchNode());
+            node.word = w;
+        }
+        List<String> found = new ArrayList<>();
+        for (int r = 0; r < board.length; r++)
+            for (int c = 0; c < board[0].length; c++) dfs(board, r, c, root, found);
+        return found;
+    }
+
+    private static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+    private static void dfs(char[][] board, int r, int c, SearchNode parent, List<String> found) {
+        char ch = board[r][c];
+        SearchNode node = parent.next.get(ch);
+        if (node == null) return;                                 // not a prefix of any word: prune
+        if (node.word != null) { found.add(node.word); node.word = null; }   // report each word once
+        board[r][c] = '#';                                        // mark the cell as used on this path
+        for (int[] d : DIRS) {
+            int nr = r + d[0], nc = c + d[1];
+            if (nr >= 0 && nr < board.length && nc >= 0 && nc < board[0].length && board[nr][nc] != '#') dfs(board, nr, nc, node, found);
+        }
+        board[r][c] = ch;                                         // un-mark on the way out (backtrack)
+        if (node.next.isEmpty() && node.word == null) parent.next.remove(ch);   // prune exhausted branches
+    }
+}
+```
+:::
+
+:::go
+```go
+type searchNode struct {
+	next map[byte]*searchNode
+	word string // set on the node where a word ends; "" means none
+}
+
+func findWords(board [][]byte, words []string) []string {
+	root := &searchNode{next: map[byte]*searchNode{}}
+	for _, w := range words {
+		node := root
+		for i := 0; i < len(w); i++ {
+			if node.next[w[i]] == nil {
+				node.next[w[i]] = &searchNode{next: map[byte]*searchNode{}}
+			}
+			node = node.next[w[i]]
+		}
+		node.word = w
+	}
+
+	var found []string
+	rows := len(board)
+	cols := 0
+	if rows > 0 {
+		cols = len(board[0])
+	}
+	dirs := [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+
+	var dfs func(r, c int, parent *searchNode)
+	dfs = func(r, c int, parent *searchNode) {
+		ch := board[r][c]
+		node := parent.next[ch]
+		if node == nil { // not a prefix of any word: prune
+			return
+		}
+		if node.word != "" { // report each word once
+			found = append(found, node.word)
+			node.word = ""
+		}
+		board[r][c] = '#' // mark the cell as used on this path
+		for _, d := range dirs {
+			nr, nc := r+d[0], c+d[1]
+			if nr >= 0 && nr < rows && nc >= 0 && nc < cols && board[nr][nc] != '#' {
+				dfs(nr, nc, node)
+			}
+		}
+		board[r][c] = ch // un-mark on the way out (backtrack)
+		if len(node.next) == 0 && node.word == "" {
+			delete(parent.next, ch) // prune exhausted branches
+		}
+	}
+
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			dfs(r, c, root)
+		}
+	}
+	return found
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct SearchNode {
+    next: HashMap<char, SearchNode>,
+    word: Option<String>,                     // set on the node where a word ends
+}
+
+fn find_words(board: &mut Vec<Vec<char>>, words: &[&str]) -> Vec<String> {
+    let mut root = SearchNode::default();
+    for w in words {
+        let mut node = &mut root;
+        for ch in w.chars() { node = node.next.entry(ch).or_default(); }
+        node.word = Some(w.to_string());
+    }
+
+    fn dfs(board: &mut Vec<Vec<char>>, r: usize, c: usize, parent: &mut SearchNode, found: &mut Vec<String>) {
+        let ch = board[r][c];
+        let Some(node) = parent.next.get_mut(&ch) else { return };       // not a prefix of any word: prune
+        if let Some(w) = node.word.take() { found.push(w); }             // report each word once
+        board[r][c] = '#';                                               // mark the cell as used on this path
+        for (dr, dc) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let (nr, nc) = (r as i32 + dr, c as i32 + dc);
+            if nr >= 0 && (nr as usize) < board.len() && nc >= 0 && (nc as usize) < board[0].len() && board[nr as usize][nc as usize] != '#' {
+                dfs(board, nr as usize, nc as usize, node, found);
+            }
+        }
+        board[r][c] = ch;                                                // un-mark on the way out (backtrack)
+        if node.next.is_empty() && node.word.is_none() { parent.next.remove(&ch); }   // prune exhausted branches
+    }
+
+    let mut found = vec![];
+    for r in 0..board.len() {
+        for c in 0..board.first().map_or(0, |row| row.len()) { dfs(board, r, c, &mut root, &mut found); }
+    }
+    found
+}
+```
+:::
 
 Three ideas carry the speed. One DFS serves all words because the trie advances only along letters that still lead to some word. Setting `node.word = null` after reporting avoids duplicates when a word can be traced in several ways. Deleting empty branches shrinks the trie as words are found, so later searches stop earlier; on boards with many words this is the difference between passing and timing out. Marking the cell with `'#'` and restoring it is the usual backtracking pattern, and it assumes `'#'` is not a legal letter.
 
