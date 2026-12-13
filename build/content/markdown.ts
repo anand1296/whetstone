@@ -23,6 +23,7 @@ import yaml from 'highlight.js/lib/languages/yaml';
 import graphql from 'highlight.js/lib/languages/graphql';
 import java from 'highlight.js/lib/languages/java';
 import go from 'highlight.js/lib/languages/go';
+import rust from 'highlight.js/lib/languages/rust';
 import sql from 'highlight.js/lib/languages/sql';
 import python from 'highlight.js/lib/languages/python';
 import dockerfile from 'highlight.js/lib/languages/dockerfile';
@@ -41,6 +42,7 @@ hljs.registerLanguage('diff', diff);
 hljs.registerLanguage('yaml', yaml);
 hljs.registerLanguage('graphql', graphql);
 hljs.registerLanguage('go', go);
+hljs.registerLanguage('rust', rust);
 hljs.registerLanguage('java', java);
 hljs.registerLanguage('sql', sql);
 hljs.registerLanguage('python', python);
@@ -75,6 +77,8 @@ const LANGUAGES: Record<string, LanguageDef> = {
   // Backend, cloud and data (for full-stack rounds). Keep in sync with backend/markdown/highlight.go.
   go: { grammar: 'go', label: 'Go' },
   golang: { grammar: 'go', label: 'Go' },
+  rust: { grammar: 'rust', label: 'Rust' },
+  rs: { grammar: 'rust', label: 'Rust' },
   java: { grammar: 'java', label: 'Java' },
   sql: { grammar: 'sql', label: 'SQL' },
   python: { grammar: 'python', label: 'Python' },

@@ -9,7 +9,7 @@ import { progressActions, progressStore } from '../../state/progressStore.ts';
 import { useStore } from '../../state/useStore.ts';
 import { platformStore } from '../../platform/runtime.ts';
 import { useServer } from '../../platform/backend.ts';
-import { FRAMEWORKS } from '../section/frameworks.ts';
+import { FRAMEWORKS, LANGUAGES } from '../section/frameworks.ts';
 import { AccountSection } from '../account/Account.tsx';
 import { ReminderSettings } from '../reminders/ReminderSettings.tsx';
 
@@ -154,6 +154,7 @@ export function SettingsDialog({ open, onClose, onSignIn }: { open: boolean; onC
   const theme = useStore(prefsStore, (p) => p.theme);
   const practiceMode = useStore(prefsStore, (p) => p.practiceMode);
   const framework = useStore(prefsStore, (p) => p.framework);
+  const language = useStore(prefsStore, (p) => p.language);
   const sync = useStore(syncStatusStore, (s) => s);
   const role = useStore(platformStore, (p) => p.role);
 
@@ -197,6 +198,26 @@ export function SettingsDialog({ open, onClose, onSignIn }: { open: boolean; onC
                 role="radio"
                 aria-checked={framework === option.id}
                 onClick={() => updatePrefs({ framework: option.id })}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <h3>Backend language</h3>
+          <p className="settings-hint">
+            Backend answers with Node.js, Java, Go and Rust versions open on this one. You can also switch on the answer itself.
+          </p>
+          <div className="segmented" role="radiogroup" aria-label="Preferred backend language">
+            {LANGUAGES.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={language === option.id}
+                onClick={() => updatePrefs({ language: option.id })}
               >
                 {option.label}
               </button>

@@ -120,6 +120,22 @@ func TestFrameworkContainers(t *testing.T) {
 	}
 }
 
+func TestLanguageContainers(t *testing.T) {
+	html := render(t, "Shared.\n\n:::nodejs\n### Node.js\n\n```ts\nconst x = 1;\n```\n:::\n\n:::rust\n```rust\nlet x = 1;\n```\n:::\n").HTML
+	for _, want := range []string{
+		"<section class=\"fw\" data-fw=\"nodejs\">\n<h3>Node.js</h3>",
+		"<section class=\"fw\" data-fw=\"rust\">",
+		"<p>Shared.</p>",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q in %s", want, html)
+		}
+	}
+	if _, err := New().Render(":::go\ntext\n:::\n\n:::react\ntext\n:::\n"); err == nil || !strings.Contains(err.Error(), "cannot mix framework containers") {
+		t.Errorf("mixing groups should fail, got %v", err)
+	}
+}
+
 func TestFrameworkContainerErrors(t *testing.T) {
 	r := New()
 	for source, want := range map[string]string{

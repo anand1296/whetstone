@@ -83,11 +83,12 @@ func (s *Server) buildTools() []tool {
 			Title: "Get an interview question",
 			Description: "Get one interview question by id. By default returns only the question prompt (scenario, requirements, test cases) " +
 				"and hides the model answer, so you can quiz the user first: show them the prompt, let them answer, then call this again with " +
-				"reveal_answer=true to compare. Answers can be long; pass framework to keep only React, Angular or Vue code.",
+				"reveal_answer=true to compare. Answers can be long; pass framework (React, Angular, Vue) or language (Node.js, Java, Go, Rust) to keep only that code.",
 			InputSchema: object(map[string]any{
 				"id":            map[string]any{"type": "string", "description": "Question id from search_questions."},
 				"reveal_answer": map[string]any{"type": "boolean", "default": false, "description": "Include the full model answer. Only set this after the user has attempted the question."},
-				"framework":     map[string]any{"type": "string", "enum": []string{"react", "angular", "vue"}, "description": "With reveal_answer: keep code for this framework only (shared text is always kept)."},
+				"framework":     map[string]any{"type": "string", "enum": []string{"react", "angular", "vue"}, "description": "With reveal_answer: keep code for this frontend framework only (shared text is always kept)."},
+				"language":      map[string]any{"type": "string", "enum": []string{"nodejs", "java", "go", "rust"}, "description": "With reveal_answer: keep code for this backend language only (shared text is always kept)."},
 			}, []string{"id"}),
 			Annotations: readOnly,
 			call:        s.getQuestion,
@@ -301,6 +302,7 @@ func (s *Server) getQuestion(ctx context.Context, args json.RawMessage) (toolRes
 		ID           string `json:"id"`
 		RevealAnswer bool   `json:"reveal_answer"`
 		Framework    string `json:"framework"`
+		Language     string `json:"language"`
 	}
 	if err := decodeArgs(args, &in); err != nil {
 		return toolResult{}, err
@@ -310,6 +312,10 @@ func (s *Server) getQuestion(ctx context.Context, args json.RawMessage) (toolRes
 		return toolResult{}, userError("id is required (use search_questions to find one).")
 	case in.Framework != "" && in.Framework != "react" && in.Framework != "angular" && in.Framework != "vue":
 		return toolResult{}, userError(`framework must be "react", "angular" or "vue".`)
+	case in.Language != "" && in.Language != "nodejs" && in.Language != "java" && in.Language != "go" && in.Language != "rust":
+		return toolResult{}, userError(`language must be "nodejs", "java", "go" or "rust".`)
+	case in.Framework != "" && in.Language != "":
+		return toolResult{}, userError("pass either framework or language, not both.")
 	}
 	q, err := s.catalog.Question(ctx, in.ID)
 	if errors.Is(err, ErrNotFound) {
@@ -330,7 +336,11 @@ func (s *Server) getQuestion(ctx context.Context, args json.RawMessage) (toolRes
 	header := fmt.Sprintf("# %s\n\n%s · %s · about %d min\n\n", q.Title, q.RoundTitle, q.Level, q.Minutes)
 
 	if in.RevealAnswer {
-		body := strings.TrimSpace(filterFramework(q.Body, in.Framework))
+		variant := in.Framework
+		if variant == "" {
+			variant = in.Language
+		}
+		body := strings.TrimSpace(filterFramework(q.Body, variant))
 		return toolResult{Content: text(header + body), StructuredContent: meta}, nil
 	}
 	prompt := extractPrompt(q.Body)
@@ -372,7 +382,7 @@ func extractPrompt(body string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
-// filterFramework drops the ":::react|angular|vue" containers that do not match
+// filterFramework drops the ":::react|angular|vue|nodejs|java|go|rust" containers that do not match
 // framework and unwraps the one that does. Containers inside code fences are
 // code, not structure. An empty framework returns the body unchanged.
 func filterFramework(body, framework string) string {

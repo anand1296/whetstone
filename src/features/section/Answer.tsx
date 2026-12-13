@@ -2,7 +2,7 @@ import { use, useEffect, useId, useRef, useState, type MouseEvent, type ReactNod
 import { loadAnswers } from '../../content/index.ts';
 import { prefsStore, updatePrefs } from '../../state/prefs.ts';
 import { useStore } from '../../state/useStore.ts';
-import { FRAMEWORKS, frameworkLabel, frameworksIn, pickFramework, type FrameworkId } from './frameworks.ts';
+import { type FrameworkId, type LanguageId, groupOf, optionsFor, pickVariant, variantLabel, variantsIn, type VariantGroup, type VariantId } from './frameworks.ts';
 import { splitPrompt } from './prompt.ts';
 
 /**
@@ -32,7 +32,7 @@ export async function handleCopyClick(event: MouseEvent<HTMLDivElement>): Promis
   }, 1800);
 }
 
-export function Html({ html, framework }: { html: string; framework?: FrameworkId | null }) {
+export function Html({ html, framework }: { html: string; framework?: VariantId | null }) {
   return (
     <div
       className={framework ? 'prose fw-scope' : 'prose'}
@@ -44,37 +44,42 @@ export function Html({ html, framework }: { html: string; framework?: FrameworkI
   );
 }
 
-/** React / Angular / Vue toggle; only shown when the answer has more than one variant. */
-function FrameworkSwitch({
+/** React / Angular / Vue (or Node.js / Java / Go / Rust) toggle; only shown when the answer has more than one variant. */
+function VariantSwitch({
+  group,
   available,
   active,
   preferred,
 }: {
-  available: FrameworkId[];
-  active: FrameworkId;
-  preferred: FrameworkId;
+  group: VariantGroup;
+  available: VariantId[];
+  active: VariantId;
+  preferred: VariantId;
 }) {
+  const labelId = useId();
   return (
     <div className="fw-switch">
-      <span className="fw-switch-label" id="fw-switch-label">
+      <span className="fw-switch-label" id={labelId}>
         Show code in
       </span>
-      <div className="segmented" role="radiogroup" aria-labelledby="fw-switch-label">
-        {FRAMEWORKS.filter((f) => available.includes(f.id)).map((f) => (
-          <button
-            key={f.id}
-            type="button"
-            role="radio"
-            aria-checked={active === f.id}
-            onClick={() => updatePrefs({ framework: f.id })}
-          >
-            {f.label}
-          </button>
-        ))}
+      <div className="segmented" role="radiogroup" aria-labelledby={labelId}>
+        {optionsFor(group)
+          .filter((v) => available.includes(v.id))
+          .map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              role="radio"
+              aria-checked={active === v.id}
+              onClick={() => updatePrefs(group === 'framework' ? { framework: v.id as FrameworkId } : { language: v.id as LanguageId })}
+            >
+              {v.label}
+            </button>
+          ))}
       </div>
       {preferred !== active ? (
         <span className="fw-switch-note" role="status">
-          No {frameworkLabel(preferred)} version of this answer yet, showing {frameworkLabel(active)}.
+          No {variantLabel(preferred)} version of this answer yet, showing {variantLabel(active)}.
         </span>
       ) : null}
     </div>
@@ -87,13 +92,16 @@ export function RevealedAnswer({ html, focus }: { html: string; focus: boolean }
   useEffect(() => {
     if (focus) ref.current?.focus({ preventScroll: true });
   }, [focus]);
-  const preferred = useStore(prefsStore, (p) => p.framework);
-  const available = frameworksIn(html);
-  const active = pickFramework(available, preferred);
+  const group = groupOf(html);
+  const preferredFramework = useStore(prefsStore, (p) => p.framework);
+  const preferredLanguage = useStore(prefsStore, (p) => p.language);
+  const preferred: VariantId = group === 'language' ? preferredLanguage : preferredFramework;
+  const available = group ? variantsIn(html, group) : [];
+  const active = group ? pickVariant(available, preferred, group) : null;
   return (
     <div ref={ref} className="answer-reveal" role="group" aria-label="Answer" tabIndex={-1}>
-      {available.length > 1 && active ? (
-        <FrameworkSwitch available={available} active={active} preferred={preferred} />
+      {group && available.length > 1 && active ? (
+        <VariantSwitch group={group} available={available} active={active} preferred={preferred} />
       ) : null}
       <Html html={html} framework={active} />
     </div>

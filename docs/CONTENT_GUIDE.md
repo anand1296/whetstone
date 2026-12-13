@@ -76,7 +76,9 @@ Code standards (same as the answers preach):
 - Small, complete examples over fragments; name things as you would in production.
 - Include cleanup (abort, unsubscribe) wherever effects or listeners appear.
 
-## Framework variants (React, Angular, Vue)
+## Framework and language variants
+
+Frontend answers can have React, Angular and Vue variants. Backend answers can have Node.js, Java, Go and Rust variants (container names `nodejs`, `java`, `go`, `rust`). An answer uses one group, never both: mixing them fails the build. The rules below apply to both.
 
 Material that only applies to one framework goes in a container; everything outside a container is shared and always shown.
 
@@ -101,9 +103,10 @@ Rules (enforced by both renderers, with the same error messages):
 
 - The container lines `:::react`, `:::angular`, `:::vue` and the closing `:::` must each be on their own line. Containers cannot nest, and every one must be closed.
 - A `:::` line inside a fenced code block is just code.
-- Names other than `react`, `angular` and `vue` fail the build.
+- Names other than `react`, `angular`, `vue`, `nodejs`, `java`, `go` and `rust` fail the build.
 - The reader's framework (Settings, or the switch on the answer) selects which container is shown. If an answer has several frameworks, the switch appears; if the reader's choice is missing from an answer, React is shown with a note.
 - Keep the **prompt, the 60-second answer, mental model, trade-offs, edge cases and references shared** when they are framework-neutral. Wrap only what would be wrong or confusing in another framework: code, framework API names and the bullets that explain them. If a section is React-only by nature (for example Server Components or the React Compiler), leave it as a plain section or a single `:::react` container; do not invent an equivalent.
+- **Backend languages:** the existing TypeScript or JavaScript code goes in `:::nodejs`; Java, Go and Rust get their own containers next to it with the same behaviour, written idiomatically (records and `ConcurrentHashMap` in Java, goroutines and `context` in Go, ownership and `Result` in Rust) and compile-tested. Keep the prose outside the containers language-neutral. A topic that is about one language (the Java, Node.js and Go sections) stays single-language and needs no containers. The reader's language is chosen in Settings or with the switch on the answer; Node.js is shown when their choice is missing.
 - Each variant should be idiomatic, not a transliteration: signals and `computed` in Angular, `ref`/`computed`/composables in Vue, with the same interview-level reasoning (cleanup, accessibility, races) as the React version.
 
 ## Answer structure
