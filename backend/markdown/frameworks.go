@@ -10,7 +10,7 @@ import (
 // Languages lists the backend language containers. An answer uses one group or the other.
 // Together they mirror FRAMEWORKS and LANGUAGES in build/content/frameworks.ts.
 var (
-	Frameworks = []string{"react", "angular", "vue"}
+	Frameworks       = []string{"react", "angular", "vue"}
 	BackendLanguages = []string{"nodejs", "java", "go", "rust"}
 )
 
