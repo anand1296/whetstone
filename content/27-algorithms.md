@@ -16844,6 +16844,7 @@ minutes: 26
 
 ### The base case: a queue and a running sum
 
+:::nodejs
 ```ts
 class MovingAverage {
   private readonly window: number[] = [];
@@ -16872,6 +16873,121 @@ class MovingAverage {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class MovingAverage {
+    private final List<Double> window = new ArrayList<>();
+    private int head = 0;                                          // index of the oldest value still in the window (avoids O(n) removal from the front)
+    private double sum = 0;
+    private final int n;
+
+    MovingAverage(int n) {
+        if (n < 1) throw new IllegalArgumentException("n must be a positive integer");
+        this.n = n;
+    }
+
+    double add(double value) {
+        window.add(value);
+        sum += value;
+        if (window.size() - head > n) sum -= window.get(head++);
+        // Reclaim memory now and then instead of shifting on every call.
+        if (head > 1024 && head * 2 > window.size()) {
+            window.subList(0, head).clear();
+            head = 0;
+        }
+        return average();
+    }
+
+    double average() {
+        int count = window.size() - head;
+        return count == 0 ? Double.NaN : sum / count;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"errors"
+	"math"
+)
+
+type MovingAverage struct {
+	window []float64
+	head   int // index of the oldest value still in the window (avoids O(n) removal from the front)
+	sum    float64
+	n      int
+}
+
+func NewMovingAverage(n int) (*MovingAverage, error) {
+	if n < 1 {
+		return nil, errors.New("n must be a positive integer")
+	}
+	return &MovingAverage{n: n}, nil
+}
+
+func (m *MovingAverage) Add(value float64) float64 {
+	m.window = append(m.window, value)
+	m.sum += value
+	if len(m.window)-m.head > m.n {
+		m.sum -= m.window[m.head]
+		m.head++
+	}
+	// Reclaim memory now and then instead of shifting on every call.
+	if m.head > 1024 && m.head*2 > len(m.window) {
+		m.window = append([]float64(nil), m.window[m.head:]...)
+		m.head = 0
+	}
+	return m.Average()
+}
+
+func (m *MovingAverage) Average() float64 {
+	count := len(m.window) - m.head
+	if count == 0 {
+		return math.NaN()
+	}
+	return m.sum / float64(count)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::VecDeque;
+
+struct MovingAverage {
+    window: VecDeque<f64>,   // a ring buffer: pop_front is O(1), so no manual head index or memory reclaim is needed
+    sum: f64,
+    n: usize,
+}
+
+impl MovingAverage {
+    fn new(n: usize) -> Result<Self, String> {
+        if n < 1 { return Err("n must be a positive integer".into()); }
+        Ok(Self { window: VecDeque::new(), sum: 0.0, n })
+    }
+
+    fn add(&mut self, value: f64) -> f64 {
+        self.window.push_back(value);
+        self.sum += value;
+        if self.window.len() > self.n {
+            self.sum -= self.window.pop_front().unwrap();
+        }
+        self.average()
+    }
+
+    fn average(&self) -> f64 {
+        if self.window.is_empty() { f64::NAN } else { self.sum / self.window.len() as f64 }
+    }
+}
+```
+:::
 
 Before the window is full, the average is over the values seen so far (state this assumption out loud). `Array.prototype.shift()` is O(n) in the worst case, so use a head index, a circular buffer or a linked list. A fixed circular buffer of size n is the cleanest answer when n is known.
 
@@ -16883,6 +16999,7 @@ Naive: on each query copy the window, sort or partial-select the k largest and a
 
 Two groups do. Think of the window sorted by value: the top k are excluded, the rest are averaged. When one value enters and one leaves, at most one element crosses the boundary in each direction, so the groups can be maintained with a few heap operations.
 
+:::nodejs
 ```ts
 class Heap<T> {
   private a: T[] = [];
@@ -17016,6 +17133,375 @@ class TrimmedMovingAverage {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.PriorityQueue;
+
+final class TrimmedMovingAverage {
+    private record Entry(int id, long value) { }                   // integer values keep the heap comparison exact
+    private enum Side { TOP, REST, GONE }
+
+    private final int n, k;
+    private final List<Entry> queue = new ArrayList<>();
+    private int head = 0, nextId = 0;
+    private final Map<Integer, Side> side = new HashMap<>();
+    // The k largest values, smallest on top of the heap; everything else, largest on top.
+    private final PriorityQueue<Entry> top = new PriorityQueue<>((x, y) -> x.value != y.value ? Long.compare(x.value, y.value) : Integer.compare(y.id, x.id));
+    private final PriorityQueue<Entry> rest = new PriorityQueue<>((x, y) -> x.value != y.value ? Long.compare(y.value, x.value) : Integer.compare(x.id, y.id));
+    private int topCount = 0, restCount = 0;
+    private long restSum = 0;
+
+    TrimmedMovingAverage(int n, int k) {
+        if (n < 1) throw new IllegalArgumentException("n must be a positive integer");
+        if (k < 0) throw new IllegalArgumentException("k must be a non-negative integer");
+        this.n = n;
+        this.k = k;
+    }
+
+    OptionalDouble add(long value) {
+        Entry e = new Entry(nextId++, value);
+        queue.add(e);
+        insert(e);
+        if (queue.size() - head > n) expire(queue.get(head++));
+        return average();
+    }
+
+    /** Average of the window without its k largest values, or empty when nothing is left to average. */
+    OptionalDouble average() {
+        return restCount == 0 ? OptionalDouble.empty() : OptionalDouble.of((double) restSum / restCount);
+    }
+
+    private void insert(Entry e) {
+        side.put(e.id, Side.REST);
+        rest.add(e);
+        restCount++;
+        restSum += e.value;
+        rebalance();
+    }
+
+    private void expire(Entry e) {
+        Side s = side.get(e.id);
+        side.put(e.id, Side.GONE);                                 // lazy deletion: the heap entry is dropped when it reaches the root
+        if (s == Side.TOP) topCount--;
+        else if (s == Side.REST) { restCount--; restSum -= e.value; }
+        rebalance();
+    }
+
+    /** Keep exactly min(k, windowSize) live entries in top, and make sure no rest value beats a top value. */
+    private void rebalance() {
+        for (;;) {
+            clean(top, Side.TOP);
+            clean(rest, Side.REST);
+            Entry bestRest = rest.peek(), worstTop = top.peek();
+            if (topCount < k && bestRest != null) {
+                move(rest.poll(), Side.TOP);
+            } else if (topCount > k && worstTop != null) {
+                move(top.poll(), Side.REST);
+            } else if (bestRest != null && worstTop != null && (bestRest.value > worstTop.value || (bestRest.value == worstTop.value && bestRest.id < worstTop.id))) {
+                // A rest value outranks the smallest top value: swap them.
+                move(top.poll(), Side.REST);
+                move(rest.poll(), Side.TOP);
+            } else {
+                return;
+            }
+        }
+    }
+
+    private void move(Entry e, Side to) {
+        side.put(e.id, to);
+        if (to == Side.TOP) { top.add(e); topCount++; restCount--; restSum -= e.value; }
+        else { rest.add(e); topCount--; restCount++; restSum += e.value; }
+    }
+
+    private void clean(PriorityQueue<Entry> heap, Side wanted) {
+        while (!heap.isEmpty() && side.get(heap.peek().id) != wanted) heap.poll();
+    }
+}
+```
+:::
+
+:::go
+```go
+import "container/heap"
+
+// Heap is a generic binary heap on top of container/heap. before(x, y) says x belongs closer to the root.
+type Heap[T any] struct{ h impl[T] }
+
+type impl[T any] struct {
+	a      []T
+	before func(x, y T) bool
+}
+
+func (h *impl[T]) Len() int           { return len(h.a) }
+func (h *impl[T]) Less(i, j int) bool { return h.before(h.a[i], h.a[j]) }
+func (h *impl[T]) Swap(i, j int)      { h.a[i], h.a[j] = h.a[j], h.a[i] }
+func (h *impl[T]) Push(x any)         { h.a = append(h.a, x.(T)) }
+func (h *impl[T]) Pop() any {
+	last := h.a[len(h.a)-1]
+	h.a = h.a[:len(h.a)-1]
+	return last
+}
+
+func NewHeap[T any](before func(x, y T) bool) *Heap[T] { return &Heap[T]{h: impl[T]{before: before}} }
+func (h *Heap[T]) Size() int                           { return len(h.h.a) }
+func (h *Heap[T]) Peek() (T, bool) {
+	if len(h.h.a) == 0 {
+		var zero T
+		return zero, false
+	}
+	return h.h.a[0], true
+}
+func (h *Heap[T]) Push(x T) { heap.Push(&h.h, x) }
+func (h *Heap[T]) Pop() T   { return heap.Pop(&h.h).(T) }
+
+type entry struct{ id, value int } // integer values keep the heap comparison exact
+
+type side int
+
+const (
+	sideTop side = iota
+	sideRest
+	sideGone
+)
+
+type TrimmedMovingAverage struct {
+	n, k                int
+	queue               []entry
+	head, nextID        int
+	side                map[int]side
+	top, rest           *Heap[entry] // the k largest values, smallest on top; everything else, largest on top
+	topCount, restCount int
+	restSum             int
+}
+
+func NewTrimmedMovingAverage(n, k int) (*TrimmedMovingAverage, error) {
+	if n < 1 {
+		return nil, errors.New("n must be a positive integer")
+	}
+	if k < 0 {
+		return nil, errors.New("k must be a non-negative integer")
+	}
+	return &TrimmedMovingAverage{
+		n: n, k: k, side: map[int]side{},
+		top:  NewHeap(func(x, y entry) bool { return x.value < y.value || (x.value == y.value && x.id > y.id) }),
+		rest: NewHeap(func(x, y entry) bool { return x.value > y.value || (x.value == y.value && x.id < y.id) }),
+	}, nil
+}
+
+func (t *TrimmedMovingAverage) Add(value int) (float64, bool) {
+	e := entry{t.nextID, value}
+	t.nextID++
+	t.queue = append(t.queue, e)
+	t.insert(e)
+	if len(t.queue)-t.head > t.n {
+		t.expire(t.queue[t.head])
+		t.head++
+	}
+	return t.Average()
+}
+
+// Average is the average of the window without its k largest values; ok is false when nothing is left to average.
+func (t *TrimmedMovingAverage) Average() (avg float64, ok bool) {
+	if t.restCount == 0 {
+		return 0, false
+	}
+	return float64(t.restSum) / float64(t.restCount), true
+}
+
+func (t *TrimmedMovingAverage) insert(e entry) {
+	t.side[e.id] = sideRest
+	t.rest.Push(e)
+	t.restCount++
+	t.restSum += e.value
+	t.rebalance()
+}
+
+func (t *TrimmedMovingAverage) expire(e entry) {
+	s := t.side[e.id]
+	t.side[e.id] = sideGone // lazy deletion: the heap entry is dropped when it reaches the root
+	if s == sideTop {
+		t.topCount--
+	} else if s == sideRest {
+		t.restCount--
+		t.restSum -= e.value
+	}
+	t.rebalance()
+}
+
+// rebalance keeps exactly min(k, windowSize) live entries in top, and makes sure no rest value beats a top value.
+func (t *TrimmedMovingAverage) rebalance() {
+	for {
+		t.clean(t.top, sideTop)
+		t.clean(t.rest, sideRest)
+		bestRest, hasRest := t.rest.Peek()
+		worstTop, hasTop := t.top.Peek()
+		switch {
+		case t.topCount < t.k && hasRest:
+			t.move(t.rest.Pop(), sideTop)
+		case t.topCount > t.k && hasTop:
+			t.move(t.top.Pop(), sideRest)
+		case hasRest && hasTop && (bestRest.value > worstTop.value || (bestRest.value == worstTop.value && bestRest.id < worstTop.id)):
+			// A rest value outranks the smallest top value: swap them.
+			t.move(t.top.Pop(), sideRest)
+			t.move(t.rest.Pop(), sideTop)
+		default:
+			return
+		}
+	}
+}
+
+func (t *TrimmedMovingAverage) move(e entry, to side) {
+	t.side[e.id] = to
+	if to == sideTop {
+		t.top.Push(e)
+		t.topCount++
+		t.restCount--
+		t.restSum -= e.value
+	} else {
+		t.rest.Push(e)
+		t.topCount--
+		t.restCount++
+		t.restSum += e.value
+	}
+}
+
+func (t *TrimmedMovingAverage) clean(h *Heap[entry], wanted side) {
+	for e, ok := h.Peek(); ok && t.side[e.id] != wanted; e, ok = h.Peek() {
+		h.Pop()
+	}
+}
+```
+:::
+
+:::rust
+```rust
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry { id: usize, value: i64 }   // integer values keep the heap comparison exact
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side { Top, Rest, Gone }
+
+struct TrimmedMovingAverage {
+    n: usize,
+    k: usize,
+    queue: VecDeque<Entry>,
+    next_id: usize,
+    side: HashMap<usize, Side>,
+    // The k largest values, smallest on top of the heap; everything else, largest on top.
+    // Ties: the older entry counts as larger, so keys are (value, Reverse(id)) in both heaps.
+    top: BinaryHeap<Reverse<(i64, Reverse<usize>)>>,
+    rest: BinaryHeap<(i64, Reverse<usize>)>,
+    top_count: usize,
+    rest_count: usize,
+    rest_sum: i64,
+}
+
+impl TrimmedMovingAverage {
+    fn new(n: usize, k: usize) -> Result<Self, String> {
+        if n < 1 { return Err("n must be a positive integer".into()); }
+        Ok(Self { n, k, queue: VecDeque::new(), next_id: 0, side: HashMap::new(), top: BinaryHeap::new(), rest: BinaryHeap::new(), top_count: 0, rest_count: 0, rest_sum: 0 })
+    }
+
+    fn add(&mut self, value: i64) -> Option<f64> {
+        let e = Entry { id: self.next_id, value };
+        self.next_id += 1;
+        self.queue.push_back(e);
+        self.insert(e);
+        if self.queue.len() > self.n {
+            let old = self.queue.pop_front().unwrap();
+            self.expire(old);
+        }
+        self.average()
+    }
+
+    /// Average of the window without its k largest values, or None when nothing is left to average.
+    fn average(&self) -> Option<f64> {
+        (self.rest_count > 0).then(|| self.rest_sum as f64 / self.rest_count as f64)
+    }
+
+    fn insert(&mut self, e: Entry) {
+        self.side.insert(e.id, Side::Rest);
+        self.rest.push((e.value, Reverse(e.id)));
+        self.rest_count += 1;
+        self.rest_sum += e.value;
+        self.rebalance();
+    }
+
+    fn expire(&mut self, e: Entry) {
+        let s = self.side.insert(e.id, Side::Gone);   // lazy deletion: the heap entry is dropped when it reaches the root
+        match s {
+            Some(Side::Top) => self.top_count -= 1,
+            Some(Side::Rest) => { self.rest_count -= 1; self.rest_sum -= e.value; }
+            _ => {}
+        }
+        self.rebalance();
+    }
+
+    /// Keep exactly min(k, windowSize) live entries in top, and make sure no rest value beats a top value.
+    fn rebalance(&mut self) {
+        loop {
+            self.clean_top();
+            self.clean_rest();
+            let best_rest = self.rest.peek().copied();
+            let worst_top = self.top.peek().map(|r| r.0);
+            if self.top_count < self.k && best_rest.is_some() {
+                let (v, Reverse(id)) = self.rest.pop().unwrap();
+                self.move_to_top(Entry { id, value: v });
+            } else if self.top_count > self.k && worst_top.is_some() {
+                let (v, Reverse(id)) = self.top.pop().unwrap().0;
+                self.move_to_rest(Entry { id, value: v });
+            } else if matches!((best_rest, worst_top), (Some(b), Some(w)) if b > w) {
+                // A rest value outranks the smallest top value: swap them.
+                let (v, Reverse(id)) = self.top.pop().unwrap().0;
+                self.move_to_rest(Entry { id, value: v });
+                let (v, Reverse(id)) = self.rest.pop().unwrap();
+                self.move_to_top(Entry { id, value: v });
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn move_to_top(&mut self, e: Entry) {
+        self.side.insert(e.id, Side::Top);
+        self.top.push(Reverse((e.value, Reverse(e.id))));
+        self.top_count += 1;
+        self.rest_count -= 1;
+        self.rest_sum -= e.value;
+    }
+
+    fn move_to_rest(&mut self, e: Entry) {
+        self.side.insert(e.id, Side::Rest);
+        self.rest.push((e.value, Reverse(e.id)));
+        self.top_count -= 1;
+        self.rest_count += 1;
+        self.rest_sum += e.value;
+    }
+
+    fn clean_top(&mut self) {
+        while let Some(Reverse((_, Reverse(id)))) = self.top.peek().copied() {
+            if self.side.get(&id) == Some(&Side::Top) { break; }
+            self.top.pop();
+        }
+    }
+
+    fn clean_rest(&mut self) {
+        while let Some((_, Reverse(id))) = self.rest.peek().copied() {
+            if self.side.get(&id) == Some(&Side::Rest) { break; }
+            self.rest.pop();
+        }
+    }
+}
+```
+:::
 
 Each add does a constant number of heap operations (an insert, at most one swap between groups, and cleaning), so it costs O(log n) amortized, and `average()` is O(1). Memory is O(n) for the queue and the heaps (dead entries are removed when they surface, so the heaps stay within a constant factor of the window plus the dead entries waiting). The `side` map entry for an expired value is never needed again, so delete it once the entry has left the heap (omitted here for brevity; a production version would remove it in `clean`).
 
@@ -17078,6 +17564,7 @@ minutes: 30
 
 A min-heap of size N holds the best N candidates so far, and its root is the weakest of them. A new candidate only matters if it beats that root, so each candidate costs O(log N), not a full sort of the component.
 
+:::nodejs
 ```ts
 interface Movie { id: number; rating: number }
 
@@ -17166,6 +17653,231 @@ class MovieGraph {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+
+record Movie(int id, int rating) {
+    /** True when this movie ranks above the other: higher rating first, then smaller id. */
+    boolean better(Movie o) { return rating > o.rating || (rating == o.rating && id < o.id); }
+}
+
+final class MovieGraph {
+    final Map<Integer, Integer> rating = new HashMap<>();
+    final Map<Integer, List<Integer>> adj = new HashMap<>();
+
+    void addMovie(int id, int rating) {
+        if (this.rating.containsKey(id)) throw new IllegalStateException("movie " + id + " already exists");
+        this.rating.put(id, rating);
+        adj.put(id, new ArrayList<>());
+    }
+
+    void addSimilar(int a, int b) {
+        if (!rating.containsKey(a) || !rating.containsKey(b)) throw new IllegalArgumentException("unknown movie");
+        if (a == b) return;
+        adj.get(a).add(b);
+        adj.get(b).add(a);
+    }
+
+    /** The n best movies reachable from start through similarity links, excluding start itself. */
+    List<Movie> topSimilar(int start, int n) {
+        if (!rating.containsKey(start) || n <= 0) return List.of();
+        // Min-heap by rank: the root is the worst of the movies kept.
+        PriorityQueue<Movie> heap = new PriorityQueue<>((x, y) -> x.better(y) ? 1 : y.better(x) ? -1 : 0);
+        Set<Integer> seen = new HashSet<>(List.of(start));
+        Deque<Integer> queue = new ArrayDeque<>(List.of(start));
+        while (!queue.isEmpty()) {
+            for (int next : adj.get(queue.poll())) {
+                if (!seen.add(next)) continue;
+                queue.add(next);
+                Movie movie = new Movie(next, rating.get(next));
+                if (heap.size() < n) heap.add(movie);
+                else if (movie.better(heap.peek())) {
+                    heap.poll();
+                    heap.add(movie);
+                }
+            }
+        }
+        List<Movie> out = new ArrayList<>(heap);
+        out.sort((x, y) -> x.better(y) ? -1 : y.better(x) ? 1 : 0);   // best first
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"slices"
+)
+
+type Movie struct{ ID, Rating int }
+
+// better reports whether a ranks above b: higher rating first, then smaller id.
+func better(a, b Movie) bool { return a.Rating > b.Rating || (a.Rating == b.Rating && a.ID < b.ID) }
+
+// worstFirst is a min-heap by rank: the root is the worst of the movies kept.
+type worstFirst []Movie
+
+func (h worstFirst) Len() int           { return len(h) }
+func (h worstFirst) Less(i, j int) bool { return better(h[j], h[i]) } // parent must be the worse one
+func (h worstFirst) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *worstFirst) Push(x any)        { *h = append(*h, x.(Movie)) }
+func (h *worstFirst) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
+type MovieGraph struct {
+	rating map[int]int
+	adj    map[int][]int
+}
+
+func NewMovieGraph() *MovieGraph { return &MovieGraph{rating: map[int]int{}, adj: map[int][]int{}} }
+
+func (g *MovieGraph) AddMovie(id, rating int) error {
+	if _, ok := g.rating[id]; ok {
+		return fmt.Errorf("movie %d already exists", id)
+	}
+	g.rating[id] = rating
+	g.adj[id] = nil
+	return nil
+}
+
+func (g *MovieGraph) AddSimilar(a, b int) error {
+	_, okA := g.rating[a]
+	_, okB := g.rating[b]
+	if !okA || !okB {
+		return errors.New("unknown movie")
+	}
+	if a == b {
+		return nil
+	}
+	g.adj[a] = append(g.adj[a], b)
+	g.adj[b] = append(g.adj[b], a)
+	return nil
+}
+
+// TopSimilar returns the n best movies reachable from start through similarity links, excluding start itself.
+func (g *MovieGraph) TopSimilar(start, n int) []Movie {
+	if _, ok := g.rating[start]; !ok || n <= 0 {
+		return nil
+	}
+	h := &worstFirst{}
+	seen := map[int]bool{start: true}
+	queue := []int{start}
+	for head := 0; head < len(queue); head++ {
+		for _, next := range g.adj[queue[head]] {
+			if seen[next] {
+				continue
+			}
+			seen[next] = true
+			queue = append(queue, next)
+			movie := Movie{next, g.rating[next]}
+			if h.Len() < n {
+				heap.Push(h, movie)
+			} else if better(movie, (*h)[0]) {
+				heap.Pop(h)
+				heap.Push(h, movie)
+			}
+		}
+	}
+	out := slices.Clone(*h)
+	slices.SortFunc(out, func(x, y Movie) int { // best first
+		switch {
+		case better(x, y):
+			return -1
+		case better(y, x):
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+/// Ordering: a *greater* Movie ranks higher — higher rating first, then smaller id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Movie { id: i32, rating: i32 }
+
+impl Ord for Movie {
+    fn cmp(&self, o: &Self) -> Ordering { self.rating.cmp(&o.rating).then(o.id.cmp(&self.id)) }
+}
+impl PartialOrd for Movie {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
+}
+
+#[derive(Default)]
+struct MovieGraph {
+    rating: HashMap<i32, i32>,
+    adj: HashMap<i32, Vec<i32>>,
+}
+
+impl MovieGraph {
+    fn add_movie(&mut self, id: i32, rating: i32) -> Result<(), String> {
+        if self.rating.contains_key(&id) { return Err(format!("movie {id} already exists")); }
+        self.rating.insert(id, rating);
+        self.adj.insert(id, vec![]);
+        Ok(())
+    }
+
+    fn add_similar(&mut self, a: i32, b: i32) -> Result<(), String> {
+        if !self.rating.contains_key(&a) || !self.rating.contains_key(&b) { return Err("unknown movie".into()); }
+        if a != b {
+            self.adj.get_mut(&a).unwrap().push(b);
+            self.adj.get_mut(&b).unwrap().push(a);
+        }
+        Ok(())
+    }
+
+    /// The n best movies reachable from start through similarity links, excluding start itself.
+    fn top_similar(&self, start: i32, n: usize) -> Vec<Movie> {
+        if !self.rating.contains_key(&start) || n == 0 { return vec![]; }
+        // Min-heap by rank: Reverse puts the worst of the movies kept at the root.
+        let mut heap: BinaryHeap<Reverse<Movie>> = BinaryHeap::new();
+        let mut seen: HashSet<i32> = HashSet::from([start]);
+        let mut queue: VecDeque<i32> = VecDeque::from([start]);
+        while let Some(cur) = queue.pop_front() {
+            for &next in &self.adj[&cur] {
+                if !seen.insert(next) { continue; }
+                queue.push_back(next);
+                let movie = Movie { id: next, rating: self.rating[&next] };
+                if heap.len() < n {
+                    heap.push(Reverse(movie));
+                } else if movie > heap.peek().unwrap().0 {
+                    heap.pop();
+                    heap.push(Reverse(movie));
+                }
+            }
+        }
+        heap.into_sorted_vec().into_iter().map(|Reverse(m)| m).collect()   // ascending Reverse = best first
+    }
+}
+```
+:::
 
 Mark nodes as seen when they are enqueued, not when dequeued, or the same node enters the queue many times. Use an iterative queue with a head index (not `shift()`, which is O(n)). If the graph is huge, you can stop early only if the data is organized so that you can bound the best remaining rating (for example, neighbours sorted by rating), which a plain adjacency list does not give you. Time is O(V + E + V log N) and space O(V) for the seen set and queue, plus O(N) for the heap, where V and E count only the component of the start movie.
 
@@ -17175,6 +17887,7 @@ If "similar" means direct neighbours only, skip the BFS: loop over `adj.get(star
 
 When the same queries run again and again while movies and links are added, the BFS repeats a lot of work. Because adding a link can only merge components (never split one), a disjoint-set union fits. Each root keeps the best `cap` movies of its component, where `cap` is the largest N you want to support plus one (the plus one leaves room to drop the queried movie itself).
 
+:::nodejs
 ```ts
 class DynamicMovieSimilarity {
   private readonly parent = new Map<number, number>();
@@ -17237,6 +17950,241 @@ class DynamicMovieSimilarity {
   }
 }
 ```
+:::
+
+:::java
+```java
+final class DynamicMovieSimilarity {
+    private final Map<Integer, Integer> parent = new HashMap<>(), size = new HashMap<>(), rating = new HashMap<>();
+    /** For each root: the best `cap` movies of its component, best first. */
+    private final Map<Integer, List<Movie>> best = new HashMap<>();
+    private final int cap;
+
+    /** cap = the largest N a query may ask for, plus one. */
+    DynamicMovieSimilarity(int cap) {
+        if (cap < 2) throw new IllegalArgumentException("cap must be at least 2");
+        this.cap = cap;
+    }
+
+    void addMovie(int id, int rating) {
+        if (this.rating.containsKey(id)) throw new IllegalStateException("movie " + id + " already exists");
+        this.rating.put(id, rating);
+        parent.put(id, id);
+        size.put(id, 1);
+        best.put(id, new ArrayList<>(List.of(new Movie(id, rating))));
+    }
+
+    private int find(int x) {
+        int root = x;
+        while (parent.get(root) != root) root = parent.get(root);
+        while (parent.get(x) != root) {                           // path compression
+            int next = parent.get(x);
+            parent.put(x, root);
+            x = next;
+        }
+        return root;
+    }
+
+    void addSimilar(int a, int b) {
+        if (!rating.containsKey(a) || !rating.containsKey(b)) throw new IllegalArgumentException("unknown movie");
+        int ra = find(a), rb = find(b);
+        if (ra == rb) return;
+        if (size.get(ra) < size.get(rb)) { int t = ra; ra = rb; rb = t; }   // attach the smaller tree under the larger
+        parent.put(rb, ra);
+        size.put(ra, size.get(ra) + size.get(rb));
+        best.put(ra, merge(best.get(ra), best.remove(rb)));
+    }
+
+    /** Merge two lists that are already best first, keeping the best `cap`. O(cap). */
+    private List<Movie> merge(List<Movie> x, List<Movie> y) {
+        List<Movie> out = new ArrayList<>();
+        int i = 0, j = 0;
+        while (out.size() < cap && (i < x.size() || j < y.size())) {
+            if (j >= y.size() || (i < x.size() && x.get(i).better(y.get(j)))) out.add(x.get(i++));
+            else out.add(y.get(j++));
+        }
+        return out;
+    }
+
+    /** The n best movies in start's component, excluding start. n must be less than cap. */
+    List<Movie> topSimilar(int start, int n) {
+        if (!rating.containsKey(start) || n <= 0) return List.of();
+        if (n >= cap) throw new IllegalArgumentException("n must be less than " + cap);
+        List<Movie> out = new ArrayList<>();
+        for (Movie m : best.get(find(start))) if (m.id() != start && out.size() < n) out.add(m);
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+type DynamicMovieSimilarity struct {
+	parent, size, rating map[int]int
+	best                 map[int][]Movie // for each root: the best cap movies of its component, best first
+	cap                  int
+}
+
+// NewDynamicMovieSimilarity: cap = the largest N a query may ask for, plus one.
+func NewDynamicMovieSimilarity(cap int) (*DynamicMovieSimilarity, error) {
+	if cap < 2 {
+		return nil, errors.New("cap must be at least 2")
+	}
+	return &DynamicMovieSimilarity{map[int]int{}, map[int]int{}, map[int]int{}, map[int][]Movie{}, cap}, nil
+}
+
+func (d *DynamicMovieSimilarity) AddMovie(id, rating int) error {
+	if _, ok := d.rating[id]; ok {
+		return fmt.Errorf("movie %d already exists", id)
+	}
+	d.rating[id] = rating
+	d.parent[id] = id
+	d.size[id] = 1
+	d.best[id] = []Movie{{id, rating}}
+	return nil
+}
+
+func (d *DynamicMovieSimilarity) find(x int) int {
+	root := x
+	for d.parent[root] != root {
+		root = d.parent[root]
+	}
+	for d.parent[x] != root { // path compression
+		next := d.parent[x]
+		d.parent[x] = root
+		x = next
+	}
+	return root
+}
+
+func (d *DynamicMovieSimilarity) AddSimilar(a, b int) error {
+	_, okA := d.rating[a]
+	_, okB := d.rating[b]
+	if !okA || !okB {
+		return errors.New("unknown movie")
+	}
+	ra, rb := d.find(a), d.find(b)
+	if ra == rb {
+		return nil
+	}
+	if d.size[ra] < d.size[rb] {
+		ra, rb = rb, ra // attach the smaller tree under the larger
+	}
+	d.parent[rb] = ra
+	d.size[ra] += d.size[rb]
+	d.best[ra] = d.merge(d.best[ra], d.best[rb])
+	delete(d.best, rb)
+	return nil
+}
+
+// merge two lists that are already best first, keeping the best cap. O(cap).
+func (d *DynamicMovieSimilarity) merge(x, y []Movie) []Movie {
+	var out []Movie
+	i, j := 0, 0
+	for len(out) < d.cap && (i < len(x) || j < len(y)) {
+		if j >= len(y) || (i < len(x) && better(x[i], y[j])) {
+			out = append(out, x[i])
+			i++
+		} else {
+			out = append(out, y[j])
+			j++
+		}
+	}
+	return out
+}
+
+// TopSimilar returns the n best movies in start's component, excluding start. n must be less than cap.
+func (d *DynamicMovieSimilarity) TopSimilar(start, n int) ([]Movie, error) {
+	if _, ok := d.rating[start]; !ok || n <= 0 {
+		return nil, nil
+	}
+	if n >= d.cap {
+		return nil, fmt.Errorf("n must be less than %d", d.cap)
+	}
+	var out []Movie
+	for _, m := range d.best[d.find(start)] {
+		if m.ID != start && len(out) < n {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+```
+:::
+
+:::rust
+```rust
+struct DynamicMovieSimilarity {
+    parent: HashMap<i32, i32>,
+    size: HashMap<i32, usize>,
+    rating: HashMap<i32, i32>,
+    /// For each root: the best `cap` movies of its component, best first.
+    best: HashMap<i32, Vec<Movie>>,
+    cap: usize,
+}
+
+impl DynamicMovieSimilarity {
+    /// cap = the largest N a query may ask for, plus one.
+    fn new(cap: usize) -> Result<Self, String> {
+        if cap < 2 { return Err("cap must be at least 2".into()); }
+        Ok(Self { parent: HashMap::new(), size: HashMap::new(), rating: HashMap::new(), best: HashMap::new(), cap })
+    }
+
+    fn add_movie(&mut self, id: i32, rating: i32) -> Result<(), String> {
+        if self.rating.contains_key(&id) { return Err(format!("movie {id} already exists")); }
+        self.rating.insert(id, rating);
+        self.parent.insert(id, id);
+        self.size.insert(id, 1);
+        self.best.insert(id, vec![Movie { id, rating }]);
+        Ok(())
+    }
+
+    fn find(&mut self, mut x: i32) -> i32 {
+        let mut root = x;
+        while self.parent[&root] != root { root = self.parent[&root]; }
+        while self.parent[&x] != root {                              // path compression
+            let next = self.parent[&x];
+            self.parent.insert(x, root);
+            x = next;
+        }
+        root
+    }
+
+    fn add_similar(&mut self, a: i32, b: i32) -> Result<(), String> {
+        if !self.rating.contains_key(&a) || !self.rating.contains_key(&b) { return Err("unknown movie".into()); }
+        let (mut ra, mut rb) = (self.find(a), self.find(b));
+        if ra == rb { return Ok(()); }
+        if self.size[&ra] < self.size[&rb] { std::mem::swap(&mut ra, &mut rb); }   // attach the smaller tree under the larger
+        self.parent.insert(rb, ra);
+        let moved = self.size[&rb];
+        *self.size.get_mut(&ra).unwrap() += moved;
+        let (x, y) = (self.best.remove(&ra).unwrap(), self.best.remove(&rb).unwrap());
+        self.best.insert(ra, self.merge(&x, &y));
+        Ok(())
+    }
+
+    /// Merge two lists that are already best first, keeping the best `cap`. O(cap).
+    fn merge(&self, x: &[Movie], y: &[Movie]) -> Vec<Movie> {
+        let mut out = Vec::with_capacity(self.cap);
+        let (mut i, mut j) = (0, 0);
+        while out.len() < self.cap && (i < x.len() || j < y.len()) {
+            if j >= y.len() || (i < x.len() && x[i] > y[j]) { out.push(x[i]); i += 1; }
+            else { out.push(y[j]); j += 1; }
+        }
+        out
+    }
+
+    /// The n best movies in start's component, excluding start. n must be less than cap.
+    fn top_similar(&mut self, start: i32, n: usize) -> Result<Vec<Movie>, String> {
+        if !self.rating.contains_key(&start) || n == 0 { return Ok(vec![]); }
+        if n >= self.cap { return Err(format!("n must be less than {}", self.cap)); }
+        let root = self.find(start);
+        Ok(self.best[&root].iter().filter(|m| m.id != start).take(n).copied().collect())
+    }
+}
+```
+:::
 
 Why keeping only `cap` movies per component is enough: the best `cap` of a union of two sets is always inside the union of each set's best `cap`, so merging two truncated lists loses nothing. A new movie is a component of one; a new link between two existing components costs one `find` for each and an O(cap) merge; a query costs one `find` and an O(cap) filter. The cost no longer depends on the size of the graph.
 
@@ -17298,6 +18246,7 @@ A window `s[left..right]` is valid when for every character `c`, the window hold
 3. While `formed === required`: record the window if it is shorter than the best so far, then remove `s[left]` (decrementing its count, and decrementing `formed` if that character just fell below its requirement) and move `left` forward.
 4. Continue until `right` reaches the end.
 
+:::nodejs
 ```ts
 function minWindow(s: string, t: string): string {
   if (t.length === 0 || t.length > s.length) return '';
@@ -17337,6 +18286,139 @@ function minWindow(s: string, t: string): string {
   return bestLen === Infinity ? '' : s.slice(bestStart, bestStart + bestLen);
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class MinWindow {
+    static String minWindow(String s, String t) {
+        if (t.isEmpty() || t.length() > s.length()) return "";
+
+        Map<Character, Integer> need = new HashMap<>();
+        for (char ch : t.toCharArray()) need.merge(ch, 1, Integer::sum);
+        int required = need.size();
+
+        Map<Character, Integer> have = new HashMap<>();
+        int formed = 0, left = 0, bestStart = 0, bestLen = Integer.MAX_VALUE;
+
+        for (int right = 0; right < s.length(); right++) {
+            char added = s.charAt(right);
+            if (need.containsKey(added)) {
+                int count = have.merge(added, 1, Integer::sum);
+                if (count == need.get(added)) formed++;          // this character just became satisfied
+            }
+
+            while (formed == required) {                          // valid: shrink from the left while it stays valid
+                if (right - left + 1 < bestLen) {
+                    bestLen = right - left + 1;
+                    bestStart = left;
+                }
+                char removed = s.charAt(left);
+                if (need.containsKey(removed)) {
+                    int count = have.merge(removed, -1, Integer::sum);
+                    if (count < need.get(removed)) formed--;      // this character is no longer satisfied
+                }
+                left++;
+            }
+        }
+        return bestLen == Integer.MAX_VALUE ? "" : s.substring(bestStart, bestStart + bestLen);
+    }
+}
+```
+:::
+
+:::go
+```go
+// minWindow works on runes, so it handles any Unicode text.
+func minWindow(s, t string) string {
+	sr, tr := []rune(s), []rune(t)
+	if len(tr) == 0 || len(tr) > len(sr) {
+		return ""
+	}
+
+	need := map[rune]int{}
+	for _, ch := range tr {
+		need[ch]++
+	}
+	required := len(need)
+
+	have := map[rune]int{}
+	formed, left, bestStart, bestLen := 0, 0, 0, -1
+
+	for right, added := range sr {
+		if _, ok := need[added]; ok {
+			have[added]++
+			if have[added] == need[added] { // this character just became satisfied
+				formed++
+			}
+		}
+
+		for formed == required { // valid: shrink from the left while it stays valid
+			if bestLen < 0 || right-left+1 < bestLen {
+				bestLen = right - left + 1
+				bestStart = left
+			}
+			removed := sr[left]
+			if _, ok := need[removed]; ok {
+				have[removed]--
+				if have[removed] < need[removed] { // this character is no longer satisfied
+					formed--
+				}
+			}
+			left++
+		}
+	}
+	if bestLen < 0 {
+		return ""
+	}
+	return string(sr[bestStart : bestStart+bestLen])
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+/// Works on `char`s, so it handles any Unicode text.
+fn min_window(s: &str, t: &str) -> String {
+    let (s, t): (Vec<char>, Vec<char>) = (s.chars().collect(), t.chars().collect());
+    if t.is_empty() || t.len() > s.len() { return String::new(); }
+
+    let mut need: HashMap<char, usize> = HashMap::new();
+    for &ch in &t { *need.entry(ch).or_insert(0) += 1; }
+    let required = need.len();
+
+    let mut have: HashMap<char, usize> = HashMap::new();
+    let (mut formed, mut left) = (0, 0);
+    let mut best: Option<(usize, usize)> = None;                 // (start, length)
+
+    for right in 0..s.len() {
+        let added = s[right];
+        if let Some(&want) = need.get(&added) {
+            let count = have.entry(added).or_insert(0);
+            *count += 1;
+            if *count == want { formed += 1; }                    // this character just became satisfied
+        }
+
+        while formed == required {                                // valid: shrink from the left while it stays valid
+            if best.map_or(true, |(_, len)| right - left + 1 < len) { best = Some((left, right - left + 1)); }
+            let removed = s[left];
+            if let Some(&want) = need.get(&removed) {
+                let count = have.get_mut(&removed).unwrap();
+                *count -= 1;
+                if *count < want { formed -= 1; }                 // this character is no longer satisfied
+            }
+            left += 1;
+        }
+    }
+    best.map_or_else(String::new, |(start, len)| s[start..start + len].iter().collect())
+}
+```
+:::
 
 Example: s = "ADOBECODEBANC", t = "ABC". The window first becomes valid at "ADOBEC" (length 6); shrinking from the left stops as soon as the A would leave. Sliding on, the next valid windows are "CODEBA" (length 6) and then "BANC" (length 4), which is the shortest, so the answer is "BANC".
 
@@ -17405,6 +18487,7 @@ minutes: 24
 
 ### The recursive solution
 
+:::nodejs
 ```ts
 interface TreeNode {
   key: string;
@@ -17443,6 +18526,162 @@ function mergeNodes(a: TreeNode, b: TreeNode): TreeNode {
   return { key: a.key, value: b.value, children };
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+final class TreeNode {
+    final String key;
+    final int value;
+    final List<TreeNode> children;
+
+    TreeNode(String key, int value, List<TreeNode> children) {
+        this.key = key;
+        this.value = value;
+        this.children = children;
+    }
+}
+
+final class Trees {
+    static TreeNode cloneTree(TreeNode node) {
+        List<TreeNode> children = new ArrayList<>();
+        for (TreeNode c : node.children) children.add(cloneTree(c));
+        return new TreeNode(node.key, node.value, children);
+    }
+
+    /** Merges B into A without changing either: B's value wins, A's children first, then B's new children. */
+    static TreeNode mergeTrees(TreeNode a, TreeNode b) {
+        if (a == null && b == null) return null;
+        if (a == null) return cloneTree(b);
+        if (b == null) return cloneTree(a);
+        if (!a.key.equals(b.key)) throw new IllegalArgumentException("roots have different keys: " + a.key + " and " + b.key);
+        return mergeNodes(a, b);
+    }
+
+    static TreeNode mergeNodes(TreeNode a, TreeNode b) {
+        Map<String, TreeNode> bByKey = new HashMap<>();
+        for (TreeNode child : b.children) bByKey.put(child.key, child);
+
+        List<TreeNode> children = new ArrayList<>();
+        for (TreeNode child : a.children) {
+            TreeNode match = bByKey.remove(child.key);            // used up: what remains in the map is B's unmatched children
+            children.add(match != null ? mergeNodes(child, match) : cloneTree(child));
+        }
+        for (TreeNode child : b.children) {
+            if (bByKey.containsKey(child.key)) children.add(cloneTree(child));   // B's order is kept
+        }
+        return new TreeNode(a.key, b.value, children);
+    }
+}
+```
+:::
+
+:::go
+```go
+import "fmt"
+
+type TreeNode struct {
+	Key      string
+	Value    int
+	Children []*TreeNode
+}
+
+func cloneTree(node *TreeNode) *TreeNode {
+	children := make([]*TreeNode, 0, len(node.Children))
+	for _, c := range node.Children {
+		children = append(children, cloneTree(c))
+	}
+	return &TreeNode{node.Key, node.Value, children}
+}
+
+// mergeTrees merges B into A without changing either: B's value wins, A's children first, then B's new children.
+func mergeTrees(a, b *TreeNode) (*TreeNode, error) {
+	switch {
+	case a == nil && b == nil:
+		return nil, nil
+	case a == nil:
+		return cloneTree(b), nil
+	case b == nil:
+		return cloneTree(a), nil
+	case a.Key != b.Key:
+		return nil, fmt.Errorf("roots have different keys: %s and %s", a.Key, b.Key)
+	}
+	return mergeNodes(a, b), nil
+}
+
+func mergeNodes(a, b *TreeNode) *TreeNode {
+	bByKey := map[string]*TreeNode{}
+	for _, child := range b.Children {
+		bByKey[child.Key] = child
+	}
+
+	children := make([]*TreeNode, 0, len(a.Children))
+	for _, child := range a.Children {
+		if match, ok := bByKey[child.Key]; ok {
+			children = append(children, mergeNodes(child, match))
+			delete(bByKey, child.Key) // used up: what remains in the map is B's unmatched children
+		} else {
+			children = append(children, cloneTree(child))
+		}
+	}
+	for _, child := range b.Children {
+		if _, ok := bByKey[child.Key]; ok {
+			children = append(children, cloneTree(child)) // B's order is kept
+		}
+	}
+	return &TreeNode{a.Key, b.Value, children}
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+struct TreeNode {
+    key: String,
+    value: i32,
+    children: Vec<TreeNode>,
+}
+
+fn clone_tree(node: &TreeNode) -> TreeNode {
+    TreeNode { key: node.key.clone(), value: node.value, children: node.children.iter().map(clone_tree).collect() }
+}
+
+/// Merges B into A without changing either: B's value wins, A's children first, then B's new children.
+fn merge_trees(a: Option<&TreeNode>, b: Option<&TreeNode>) -> Result<Option<TreeNode>, String> {
+    match (a, b) {
+        (None, None) => Ok(None),
+        (None, Some(b)) => Ok(Some(clone_tree(b))),
+        (Some(a), None) => Ok(Some(clone_tree(a))),
+        (Some(a), Some(b)) if a.key != b.key => Err(format!("roots have different keys: {} and {}", a.key, b.key)),
+        (Some(a), Some(b)) => Ok(Some(merge_nodes(a, b))),
+    }
+}
+
+fn merge_nodes(a: &TreeNode, b: &TreeNode) -> TreeNode {
+    let mut b_by_key: HashMap<&str, &TreeNode> = b.children.iter().map(|c| (c.key.as_str(), c)).collect();
+
+    let mut children = Vec::with_capacity(a.children.len());
+    for child in &a.children {
+        match b_by_key.remove(child.key.as_str()) {                  // used up: what remains in the map is B's unmatched children
+            Some(m) => children.push(merge_nodes(child, m)),
+            None => children.push(clone_tree(child)),
+        }
+    }
+    for child in &b.children {
+        if b_by_key.contains_key(child.key.as_str()) { children.push(clone_tree(child)); }   // B's order is kept
+    }
+    TreeNode { key: a.key.clone(), value: b.value, children }
+}
+```
+:::
 
 Two details matter. First, deleting a matched key from the map and appending only what is left gives the required order: A's children in their original order, then B's leftovers in B's order. Second, `Map` iteration is insertion order, but iterating `b.children` again (instead of the map) makes the order obvious and does not rely on it.
 
@@ -17456,6 +18695,7 @@ Each node of each tree is visited once (merged, or cloned as part of an unmatche
 
 Recursion depth equals the tree depth. A degenerate tree (a chain of 100,000 nodes) overflows the call stack in JavaScript. Replace the recursion with a stack of pairs to merge:
 
+:::nodejs
 ```ts
 function mergeTreesIterative(a: TreeNode | null, b: TreeNode | null): TreeNode | null {
   if (a === null && b === null) return null;
@@ -17500,6 +18740,200 @@ function cloneIterative(node: TreeNode): TreeNode {
   return root;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+final class IterativeTrees {
+    /** Each job says: fill out.children from the children of x (A side) and y (B side). */
+    private record Job(List<TreeNode> out, TreeNode x, TreeNode y) { }
+    private record Copy(TreeNode from, List<TreeNode> to) { }
+
+    static TreeNode mergeTreesIterative(TreeNode a, TreeNode b) {
+        if (a == null && b == null) return null;
+        if (a == null) return cloneIterative(b);
+        if (b == null) return cloneIterative(a);
+        if (!a.key.equals(b.key)) throw new IllegalArgumentException("roots have different keys: " + a.key + " and " + b.key);
+
+        TreeNode root = new TreeNode(a.key, b.value, new ArrayList<>());
+        Deque<Job> stack = new ArrayDeque<>();
+        stack.push(new Job(root.children, a, b));
+        while (!stack.isEmpty()) {
+            Job job = stack.pop();
+            Map<String, TreeNode> bByKey = new HashMap<>();
+            for (TreeNode child : job.y.children) bByKey.put(child.key, child);
+            for (TreeNode child : job.x.children) {
+                TreeNode match = bByKey.remove(child.key);
+                if (match != null) {
+                    TreeNode merged = new TreeNode(child.key, match.value, new ArrayList<>());
+                    job.out.add(merged);
+                    stack.push(new Job(merged.children, child, match));
+                } else {
+                    job.out.add(cloneIterative(child));
+                }
+            }
+            for (TreeNode child : job.y.children) if (bByKey.containsKey(child.key)) job.out.add(cloneIterative(child));
+        }
+        return root;
+    }
+
+    static TreeNode cloneIterative(TreeNode node) {
+        TreeNode root = new TreeNode(node.key, node.value, new ArrayList<>());
+        Deque<Copy> stack = new ArrayDeque<>();
+        stack.push(new Copy(node, root.children));
+        while (!stack.isEmpty()) {
+            Copy c = stack.pop();
+            for (TreeNode child : c.from.children) {
+                TreeNode copy = new TreeNode(child.key, child.value, new ArrayList<>());
+                c.to.add(copy);
+                stack.push(new Copy(child, copy.children));
+            }
+        }
+        return root;
+    }
+}
+```
+:::
+
+:::go
+```go
+// Go's stacks grow on demand, so deep recursion rarely fails in practice; this explicit-stack version is for when you want a hard guarantee.
+func mergeTreesIterative(a, b *TreeNode) (*TreeNode, error) {
+	switch {
+	case a == nil && b == nil:
+		return nil, nil
+	case a == nil:
+		return cloneIterative(b), nil
+	case b == nil:
+		return cloneIterative(a), nil
+	case a.Key != b.Key:
+		return nil, fmt.Errorf("roots have different keys: %s and %s", a.Key, b.Key)
+	}
+
+	root := &TreeNode{Key: a.Key, Value: b.Value}
+	// Each job says: fill out.Children from the children of x (A side) and y (B side).
+	type job struct{ out, x, y *TreeNode }
+	stack := []job{{root, a, b}}
+	for len(stack) > 0 {
+		j := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		bByKey := map[string]*TreeNode{}
+		for _, child := range j.y.Children {
+			bByKey[child.Key] = child
+		}
+		for _, child := range j.x.Children {
+			if match, ok := bByKey[child.Key]; ok {
+				merged := &TreeNode{Key: child.Key, Value: match.Value}
+				j.out.Children = append(j.out.Children, merged)
+				stack = append(stack, job{merged, child, match})
+				delete(bByKey, child.Key)
+			} else {
+				j.out.Children = append(j.out.Children, cloneIterative(child))
+			}
+		}
+		for _, child := range j.y.Children {
+			if _, ok := bByKey[child.Key]; ok {
+				j.out.Children = append(j.out.Children, cloneIterative(child))
+			}
+		}
+	}
+	return root, nil
+}
+
+func cloneIterative(node *TreeNode) *TreeNode {
+	root := &TreeNode{Key: node.Key, Value: node.Value}
+	type pair struct{ from, to *TreeNode }
+	stack := []pair{{node, root}}
+	for len(stack) > 0 {
+		p := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, child := range p.from.Children {
+			copied := &TreeNode{Key: child.Key, Value: child.Value}
+			p.to.Children = append(p.to.Children, copied)
+			stack = append(stack, pair{child, copied})
+		}
+	}
+	return root
+}
+```
+:::
+
+:::rust
+```rust
+// Rust's borrow checker does not allow a stack of &mut pointers into a tree that is still growing, so the
+// iterative version builds a flat arena (parents before children) and assembles the owned tree from the back.
+struct Flat { key: String, value: i32, children: Vec<usize> }
+
+fn assemble(arena: Vec<Flat>) -> TreeNode {
+    let mut built: Vec<Option<TreeNode>> = (0..arena.len()).map(|_| None).collect();
+    for i in (0..arena.len()).rev() {                                // children always have larger indexes than their parent
+        let f = &arena[i];
+        let children = f.children.iter().map(|&c| built[c].take().unwrap()).collect();
+        built[i] = Some(TreeNode { key: f.key.clone(), value: f.value, children });
+    }
+    built[0].take().unwrap()
+}
+
+fn clone_into(arena: &mut Vec<Flat>, node: &TreeNode) -> usize {
+    let root = arena.len();
+    arena.push(Flat { key: node.key.clone(), value: node.value, children: vec![] });
+    let mut stack = vec![(root, node)];
+    while let Some((at, from)) = stack.pop() {
+        for child in &from.children {
+            let idx = arena.len();
+            arena.push(Flat { key: child.key.clone(), value: child.value, children: vec![] });
+            arena[at].children.push(idx);
+            stack.push((idx, child));
+        }
+    }
+    root
+}
+
+fn clone_iterative(node: &TreeNode) -> TreeNode {
+    let mut arena = vec![];
+    clone_into(&mut arena, node);
+    assemble(arena)
+}
+
+fn merge_trees_iterative(a: Option<&TreeNode>, b: Option<&TreeNode>) -> Result<Option<TreeNode>, String> {
+    let (a, b) = match (a, b) {
+        (None, None) => return Ok(None),
+        (None, Some(b)) => return Ok(Some(clone_iterative(b))),
+        (Some(a), None) => return Ok(Some(clone_iterative(a))),
+        (Some(a), Some(b)) if a.key != b.key => return Err(format!("roots have different keys: {} and {}", a.key, b.key)),
+        (Some(a), Some(b)) => (a, b),
+    };
+
+    let mut arena = vec![Flat { key: a.key.clone(), value: b.value, children: vec![] }];
+    // Each job says: fill arena[out].children from the children of x (A side) and y (B side).
+    let mut stack: Vec<(usize, &TreeNode, &TreeNode)> = vec![(0, a, b)];
+    while let Some((out, x, y)) = stack.pop() {
+        let mut b_by_key: HashMap<&str, &TreeNode> = y.children.iter().map(|c| (c.key.as_str(), c)).collect();
+        for child in &x.children {
+            if let Some(m) = b_by_key.remove(child.key.as_str()) {
+                let idx = arena.len();
+                arena.push(Flat { key: child.key.clone(), value: m.value, children: vec![] });
+                arena[out].children.push(idx);
+                stack.push((idx, child, m));
+            } else {
+                let idx = clone_into(&mut arena, child);
+                arena[out].children.push(idx);
+            }
+        }
+        for child in &y.children {
+            if b_by_key.contains_key(child.key.as_str()) {
+                let idx = clone_into(&mut arena, child);
+                arena[out].children.push(idx);
+            }
+        }
+    }
+    Ok(Some(assemble(arena)))
+}
+```
+:::
 
 Order within each child list is preserved because each parent fills its own `children` array in one pass before any of its children are processed further; only the order in which different subtrees are completed changes, which does not affect the result.
 
