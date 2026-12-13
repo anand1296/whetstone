@@ -37,6 +37,7 @@ minutes: 45
 
 ### Core flow
 
+:::nodejs
 ```ts
 park(vehicle: Vehicle): Ticket {
   const spot = this.selector.pick(this.floors, vehicle);   // must claim atomically
@@ -49,6 +50,104 @@ unpark(ticketId: string): Receipt {
   return new Receipt(t, this.pricing.fee(t, this.clock.now()));
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+
+final class ParkingLot {
+    private final List<Floor> floors;
+    private final SpotSelector selector;
+    private final TicketBook tickets;
+    private final Pricing pricing;
+    private final Clock clock;
+
+    ParkingLot(List<Floor> floors, SpotSelector selector, TicketBook tickets, Pricing pricing, Clock clock) {
+        this.floors = floors; this.selector = selector; this.tickets = tickets; this.pricing = pricing; this.clock = clock;
+    }
+
+    synchronized Ticket park(Vehicle vehicle) {
+        Spot spot = selector.pick(floors, vehicle);                // must claim atomically
+        if (spot == null) throw new LotFullException();
+        return tickets.issue(vehicle, spot, clock.now());
+    }
+
+    synchronized Receipt unpark(String ticketId) {
+        Ticket t = tickets.close(ticketId);                        // idempotent: second call fails clearly
+        t.spot().release();
+        return new Receipt(t, pricing.fee(t, clock.now()));
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sync"
+
+type ParkingLot struct {
+	mu       sync.Mutex
+	floors   []Floor
+	selector SpotSelector
+	tickets  *TicketBook
+	pricing  Pricing
+	clock    Clock
+}
+
+func NewParkingLot(floors []Floor, sel SpotSelector, tickets *TicketBook, pricing Pricing, clock Clock) *ParkingLot {
+	return &ParkingLot{floors: floors, selector: sel, tickets: tickets, pricing: pricing, clock: clock}
+}
+
+func (l *ParkingLot) Park(v Vehicle) (Ticket, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	spot := l.selector.Pick(l.floors, v) // must claim atomically
+	if spot == nil {
+		return Ticket{}, ErrLotFull
+	}
+	return l.tickets.Issue(v, spot, l.clock.Now()), nil
+}
+
+func (l *ParkingLot) Unpark(ticketID string) (Receipt, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t, err := l.tickets.Close(ticketID) // idempotent: second call fails clearly
+	if err != nil {
+		return Receipt{}, err
+	}
+	t.Spot.Release()
+	return Receipt{t, l.pricing.Fee(t, l.clock.Now())}, nil
+}
+```
+:::
+
+:::rust
+```rust
+struct ParkingLot {
+    floors: Vec<Floor>,
+    selector: Box<dyn SpotSelector>,
+    tickets: TicketBook,
+    pricing: Box<dyn Pricing>,
+    clock: Box<dyn Clock>,
+}
+
+impl ParkingLot {
+    // &mut self is the lock: Rust will not let two callers claim a spot at once
+    fn park(&mut self, vehicle: Vehicle) -> Result<Ticket, LotFull> {
+        let spot = self.selector.pick(&self.floors, &vehicle).ok_or(LotFull)?;   // must claim atomically
+        Ok(self.tickets.issue(vehicle, spot, self.clock.now()))
+    }
+
+    fn unpark(&mut self, ticket_id: &str) -> Result<Receipt, String> {
+        let t = self.tickets.close(ticket_id)?;                                  // idempotent: second call fails clearly
+        t.spot.release();
+        let fee = self.pricing.fee(&t, self.clock.now());
+        Ok(Receipt { ticket: t, fee })
+    }
+}
+```
+:::
 
 ### Concurrency and edge cases
 
@@ -85,6 +184,7 @@ minutes: 50
 
 ### The hold flow
 
+:::nodejs
 ```ts
 holdSeats(showId: string, seatIds: string[], userId: string): Booking {
   const show = this.shows.get(showId);
@@ -96,6 +196,96 @@ holdSeats(showId: string, seatIds: string[], userId: string): Booking {
   });
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.Map;
+
+final class BookingService {
+    static final long HOLD_MS = 5 * 60_000;
+    private final Map<String, Show> shows;
+    private final BookingStore bookings;
+    private final Clock clock;
+
+    BookingService(Map<String, Show> shows, BookingStore bookings, Clock clock) { this.shows = shows; this.bookings = bookings; this.clock = clock; }
+
+    Booking holdSeats(String showId, List<String> seatIds, String userId) {
+        Show show = shows.get(showId);
+        return show.withLock(() -> {                        // or per-seat locks sorted by id
+            List<Seat> seats = seatIds.stream().map(show::seat).toList();
+            if (!seats.stream().allMatch(Seat::isAvailable)) throw new SeatUnavailableException();
+            seats.forEach(s -> s.hold(userId, clock.now() + HOLD_MS));
+            return bookings.createPending(userId, show, seats);
+        });
+    }
+}
+```
+:::
+
+:::go
+```go
+const HoldMs = 5 * 60_000
+
+type BookingService struct {
+	shows    map[string]*Show
+	bookings *BookingStore
+	clock    Clock
+}
+
+func NewBookingService(shows map[string]*Show, bookings *BookingStore, clock Clock) *BookingService {
+	return &BookingService{shows, bookings, clock}
+}
+
+func (s *BookingService) HoldSeats(showID string, seatIDs []string, userID string) (Booking, error) {
+	show := s.shows[showID]
+	var booking Booking
+	var err error
+	show.WithLock(func() { // or per-seat locks sorted by id
+		seats := make([]*Seat, len(seatIDs))
+		for i, id := range seatIDs {
+			seats[i] = show.Seat(id)
+		}
+		for _, seat := range seats {
+			if !seat.IsAvailable() {
+				err = ErrSeatUnavailable
+				return
+			}
+		}
+		for _, seat := range seats {
+			seat.Hold(userID, s.clock.Now()+HoldMs)
+		}
+		booking = s.bookings.CreatePending(userID, show, seats)
+	})
+	return booking, err
+}
+```
+:::
+
+:::rust
+```rust
+const HOLD_MS: u64 = 5 * 60_000;
+
+struct BookingService {
+    shows: HashMap<String, Show>,
+    bookings: BookingStore,
+    clock: Arc<dyn Clock + Send + Sync>,
+}
+
+impl BookingService {
+    fn hold_seats(&self, show_id: &str, seat_ids: &[&str], user_id: &str) -> Result<Booking, SeatUnavailable> {
+        let show = &self.shows[show_id];
+        show.with_lock(|seats| {                                   // or per-seat locks sorted by id
+            let chosen: Vec<usize> = seat_ids.iter().map(|id| seats.iter().position(|s| s.id == *id).unwrap()).collect();
+            if !chosen.iter().all(|&i| seats[i].is_available(self.clock.now())) { return Err(SeatUnavailable); }
+            for &i in &chosen { seats[i].hold(user_id, self.clock.now() + HOLD_MS); }
+            Ok(self.bookings.create_pending(user_id, seat_ids))
+        })
+    }
+}
+```
+:::
 
 All-or-nothing: either every requested seat is held or none.
 
@@ -148,11 +338,79 @@ minutes: 40
 
 ### Search
 
+:::nodejs
 ```ts
 interface SearchCriteria { matches(book: Book): boolean }
 class ByTitle implements SearchCriteria { constructor(private q: string) {} matches(b: Book) { return b.title.toLowerCase().includes(this.q.toLowerCase()); } }
 const and = (...cs: SearchCriteria[]): SearchCriteria => ({ matches: b => cs.every(c => c.matches(b)) });
 ```
+:::
+
+:::java
+```java
+interface SearchCriteria {
+    boolean matches(Book book);
+
+    static SearchCriteria and(SearchCriteria... cs) {
+        return b -> java.util.Arrays.stream(cs).allMatch(c -> c.matches(b));
+    }
+}
+
+record ByTitle(String q) implements SearchCriteria {
+    public boolean matches(Book b) { return b.title().toLowerCase().contains(q.toLowerCase()); }
+}
+```
+:::
+
+:::go
+```go
+import "strings"
+
+type SearchCriteria interface{ Matches(b Book) bool }
+
+type ByTitle struct{ Q string }
+
+func (c ByTitle) Matches(b Book) bool {
+	return strings.Contains(strings.ToLower(b.Title), strings.ToLower(c.Q))
+}
+
+type CriteriaFunc func(Book) bool
+
+func (f CriteriaFunc) Matches(b Book) bool { return f(b) }
+
+func And(cs ...SearchCriteria) SearchCriteria {
+	return CriteriaFunc(func(b Book) bool {
+		for _, c := range cs {
+			if !c.Matches(b) {
+				return false
+			}
+		}
+		return true
+	})
+}
+```
+:::
+
+:::rust
+```rust
+trait SearchCriteria { fn matches(&self, book: &Book) -> bool; }
+
+struct ByTitle { q: String }
+
+impl SearchCriteria for ByTitle {
+    fn matches(&self, b: &Book) -> bool { b.title.to_lowercase().contains(&self.q.to_lowercase()) }
+}
+
+// closures are criteria too
+impl<F: Fn(&Book) -> bool> SearchCriteria for F {
+    fn matches(&self, b: &Book) -> bool { self(b) }
+}
+
+fn and(cs: Vec<Box<dyn SearchCriteria>>) -> impl SearchCriteria {
+    move |b: &Book| cs.iter().all(|c| c.matches(b))
+}
+```
+:::
 
 New criteria are new classes; combining them needs no catalog changes.
 
@@ -191,10 +449,78 @@ minutes: 45
 
 Half-open intervals avoid the "same-day checkout and check-in" off-by-one:
 
+:::nodejs
 ```ts
 const overlaps = (a: Range, b: Range) => a.from < b.to && b.from < a.to;
 isFree(room, range) { return !room.bookings.some(b => b.active && overlaps(b.range, range)); }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+record Range(long from, long to) {}
+
+record RoomBooking(Range range, boolean active) {}
+
+final class Room {
+    final List<RoomBooking> bookings = new ArrayList<>();
+}
+
+final class Availability {
+    static boolean overlaps(Range a, Range b) { return a.from() < b.to() && b.from() < a.to(); }
+
+    static boolean isFree(Room room, Range range) {
+        return room.bookings.stream().noneMatch(b -> b.active() && overlaps(b.range(), range));
+    }
+}
+```
+:::
+
+:::go
+```go
+type Range struct{ From, To int64 }
+
+type RoomBooking struct {
+	Range  Range
+	Active bool
+}
+
+type Room struct{ Bookings []RoomBooking }
+
+func Overlaps(a, b Range) bool { return a.From < b.To && b.From < a.To }
+
+func (r *Room) IsFree(rg Range) bool {
+	for _, b := range r.Bookings {
+		if b.Active && Overlaps(b.Range, rg) {
+			return false
+		}
+	}
+	return true
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Clone, Copy)]
+struct Range { from: u64, to: u64 }
+
+struct RoomBooking { range: Range, active: bool }
+
+struct Room { bookings: Vec<RoomBooking> }
+
+fn overlaps(a: Range, b: Range) -> bool { a.from < b.to && b.from < a.to }
+
+impl Room {
+    fn is_free(&self, range: Range) -> bool {
+        !self.bookings.iter().any(|b| b.active && overlaps(b.range, range))
+    }
+}
+```
+:::
 
 ### Patterns
 
@@ -231,6 +557,7 @@ minutes: 35
 
 ### Entities and flow
 
+:::nodejs
 ```ts
 class Board { constructor(readonly size: number, private jumps: Map<number, number>) {}
   resolve(pos: number) { return this.jumps.get(pos) ?? pos; } }   // snake and ladder are the same thing
@@ -246,6 +573,101 @@ class Game {
   }
 }
 ```
+:::
+
+:::java
+```java
+import java.util.List;
+import java.util.Map;
+
+final class Board {
+    final int size;
+    private final Map<Integer, Integer> jumps;
+
+    Board(int size, Map<Integer, Integer> jumps) { this.size = size; this.jumps = jumps; }
+
+    int resolve(int pos) { return jumps.getOrDefault(pos, pos); }       // snake and ladder are the same thing
+}
+
+final class Game {
+    private final Board board;
+    private final List<Player> players;
+    private final Dice dice;
+    private final Rules rules;
+
+    Game(Board board, List<Player> players, Dice dice, Rules rules) { this.board = board; this.players = players; this.dice = dice; this.rules = rules; }
+
+    Player play() {
+        while (true) for (Player p : players) {
+            int next = rules.apply(p.position, dice.roll(), board);
+            p.position = board.resolve(next);
+            if (p.position == board.size) return p;
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+type Board struct {
+	Size  int
+	jumps map[int]int
+}
+
+func (b *Board) Resolve(pos int) int { // snake and ladder are the same thing
+	if to, ok := b.jumps[pos]; ok {
+		return to
+	}
+	return pos
+}
+
+type Game struct {
+	board   *Board
+	players []*Player
+	dice    Dice
+	rules   Rules
+}
+
+func (g *Game) Play() *Player {
+	for {
+		for _, p := range g.players {
+			next := g.rules.Apply(p.Position, g.dice.Roll(), g.board)
+			p.Position = g.board.Resolve(next)
+			if p.Position == g.board.Size {
+				return p
+			}
+		}
+	}
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+struct Board { size: u32, jumps: HashMap<u32, u32> }
+
+impl Board {
+    fn resolve(&self, pos: u32) -> u32 { *self.jumps.get(&pos).unwrap_or(&pos) }   // snake and ladder are the same thing
+}
+
+struct Game { board: Board, players: Vec<Player>, dice: Box<dyn Dice>, rules: Box<dyn Rules> }
+
+impl Game {
+    fn play(&mut self) -> usize {                                  // index of the winner
+        loop {
+            for (i, p) in self.players.iter_mut().enumerate() {
+                let next = self.rules.apply(p.position, self.dice.roll(), &self.board);
+                p.position = self.board.resolve(next);
+                if p.position == self.board.size { return i; }
+            }
+        }
+    }
+}
+```
+:::
 
 ### Design notes
 
@@ -288,6 +710,7 @@ minutes: 55
 
 ### Move as a Command
 
+:::nodejs
 ```ts
 class MoveCommand {
   constructor(private from: Pos, private to: Pos, private captured?: Piece, private promoted?: Piece) {}
@@ -295,6 +718,90 @@ class MoveCommand {
   undo(board: Board)  { /* restore piece and captured */ }
 }
 ```
+:::
+
+:::java
+```java
+final class MoveCommand {
+    private final Pos from, to;
+    private final Piece captured, promoted;
+    private Piece moved;                       // remembered on apply so undo can put it back
+
+    MoveCommand(Pos from, Pos to, Piece captured, Piece promoted) { this.from = from; this.to = to; this.captured = captured; this.promoted = promoted; }
+
+    void apply(Board board) {
+        moved = board.remove(from);
+        board.put(to, promoted != null ? promoted : moved);          // a captured piece is simply overwritten
+    }
+
+    void undo(Board board) {
+        board.remove(to);
+        board.put(from, moved);                                      // a promoted pawn comes back as a pawn
+        if (captured != null) board.put(to, captured);
+    }
+}
+```
+:::
+
+:::go
+```go
+type MoveCommand struct {
+	from, to Pos
+	captured *Piece
+	promoted *Piece
+	moved    *Piece // remembered on Apply so Undo can put it back
+}
+
+func NewMove(from, to Pos, captured, promoted *Piece) *MoveCommand {
+	return &MoveCommand{from: from, to: to, captured: captured, promoted: promoted}
+}
+
+func (m *MoveCommand) Apply(b *Board) {
+	m.moved = b.Remove(m.from)
+	if m.promoted != nil {
+		b.Put(m.to, m.promoted)
+	} else {
+		b.Put(m.to, m.moved) // a captured piece is simply overwritten
+	}
+}
+
+func (m *MoveCommand) Undo(b *Board) {
+	b.Remove(m.to)
+	b.Put(m.from, m.moved) // a promoted pawn comes back as a pawn
+	if m.captured != nil {
+		b.Put(m.to, m.captured)
+	}
+}
+```
+:::
+
+:::rust
+```rust
+struct MoveCommand {
+    from: Pos,
+    to: Pos,
+    captured: Option<Piece>,
+    promoted: Option<Piece>,
+    moved: Option<Piece>,                 // remembered on apply so undo can put it back
+}
+
+impl MoveCommand {
+    fn new(from: Pos, to: Pos, captured: Option<Piece>, promoted: Option<Piece>) -> Self { Self { from, to, captured, promoted, moved: None } }
+
+    fn apply(&mut self, board: &mut Board) {
+        let piece = board.remove(self.from).expect("a piece on the from square");
+        self.moved = Some(piece.clone());
+        board.put(self.to, self.promoted.clone().unwrap_or(piece));      // a captured piece is simply overwritten
+    }
+
+    fn undo(&mut self, board: &mut Board) {
+        board.remove(self.to);
+        board.put(self.from, self.moved.take().expect("apply ran first")); // a promoted pawn comes back as a pawn
+        if let Some(c) = self.captured.clone() { board.put(self.to, c); }
+    }
+}
+```
+:::
 
 The game keeps a stack of commands; undo pops and reverts.
 
