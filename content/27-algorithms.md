@@ -12499,6 +12499,7 @@ minutes: 32
 
 ### 0/1 knapsack
 
+:::nodejs
 ```ts
 // Maximum total value with capacity cap, each item at most once.
 function knapsack01(weights: number[], values: number[], cap: number): number {
@@ -12511,11 +12512,60 @@ function knapsack01(weights: number[], values: number[], cap: number): number {
   return dp[cap];
 }
 ```
+:::
+
+:::java
+```java
+final class Knapsack {
+    // Maximum total value with capacity cap, each item at most once.
+    static int knapsack01(int[] weights, int[] values, int cap) {
+        int[] dp = new int[cap + 1];                          // dp[w] = best value using the items seen so far with capacity w
+        for (int i = 0; i < weights.length; i++) {
+            for (int w = cap; w >= weights[i]; w--) {         // downward: dp[w - weights[i]] is still from before item i
+                dp[w] = Math.max(dp[w], dp[w - weights[i]] + values[i]);
+            }
+        }
+        return dp[cap];
+    }
+}
+```
+:::
+
+:::go
+```go
+// knapsack01 returns the maximum total value with capacity cap, each item at most once.
+func knapsack01(weights, values []int, cap int) int {
+	dp := make([]int, cap+1) // dp[w] = best value using the items seen so far with capacity w
+	for i := range weights {
+		for w := cap; w >= weights[i]; w-- { // downward: dp[w - weights[i]] is still from before item i
+			dp[w] = max(dp[w], dp[w-weights[i]]+values[i])
+		}
+	}
+	return dp[cap]
+}
+```
+:::
+
+:::rust
+```rust
+// Maximum total value with capacity cap, each item at most once.
+fn knapsack01(weights: &[usize], values: &[u32], cap: usize) -> u32 {
+    let mut dp = vec![0u32; cap + 1];                     // dp[w] = best value using the items seen so far with capacity w
+    for i in 0..weights.len() {
+        for w in (weights[i]..=cap).rev() {               // downward: dp[w - weights[i]] is still from before item i
+            dp[w] = dp[w].max(dp[w - weights[i]] + values[i]);
+        }
+    }
+    dp[cap]
+}
+```
+:::
 
 Written with the full table, the transition is `dp[i][w] = max(dp[i-1][w], dp[i-1][w - wt] + val)` when `wt <= w`. Going down in the compressed version is not a style choice: iterate upward and `dp[w - wt]` has already been updated for the current item, so the item would be taken again and again, turning 0/1 into unbounded. Time O(n * cap), space O(cap).
 
 ### Subset sum, partition and target sum
 
+:::nodejs
 ```ts
 function canPartition(nums: number[]): boolean {            // can the array be split into two subsets of equal sum?
   const total = nums.reduce((a, b) => a + b, 0);
@@ -12543,11 +12593,129 @@ function findTargetSumWays(nums: number[], target: number): number {
   return ways[want];
 }
 ```
+:::
+
+:::java
+```java
+final class Partition {
+    static boolean canPartition(int[] nums) {                  // can the array be split into two subsets of equal sum?
+        int total = 0;
+        for (int x : nums) total += x;
+        if (total % 2 != 0) return false;
+        int target = total / 2;
+        boolean[] reach = new boolean[target + 1];
+        reach[0] = true;                                       // the empty subset sums to 0
+        for (int x : nums) {
+            for (int s = target; s >= x; s--) reach[s] = reach[s] || reach[s - x];   // same downward loop
+        }
+        return reach[target];
+    }
+
+    // Number of ways to put + or - in front of every number so the result equals target.
+    static long findTargetSumWays(int[] nums, int target) {
+        int total = 0;
+        for (int x : nums) total += x;
+        int diff = total + target;
+        if (Math.abs(target) > total || diff % 2 != 0) return 0;
+        int want = diff / 2;                                   // P - N = target and P + N = total  =>  P = (total + target) / 2
+        long[] ways = new long[want + 1];
+        ways[0] = 1;
+        for (int x : nums) {
+            for (int s = want; s >= x; s--) ways[s] += ways[s - x];   // count subsets with sum `want`; zeros double the count, as they should
+        }
+        return ways[want];
+    }
+}
+```
+:::
+
+:::go
+```go
+// canPartition reports whether the array can be split into two subsets of equal sum.
+func canPartition(nums []int) bool {
+	total := 0
+	for _, x := range nums {
+		total += x
+	}
+	if total%2 != 0 {
+		return false
+	}
+	target := total / 2
+	reach := make([]bool, target+1)
+	reach[0] = true // the empty subset sums to 0
+	for _, x := range nums {
+		for s := target; s >= x; s-- {
+			reach[s] = reach[s] || reach[s-x] // same downward loop
+		}
+	}
+	return reach[target]
+}
+
+// findTargetSumWays counts the ways to put + or - in front of every number so the result equals target.
+func findTargetSumWays(nums []int, target int) int {
+	total := 0
+	for _, x := range nums {
+		total += x
+	}
+	diff := total + target
+	if abs(target) > total || diff%2 != 0 {
+		return 0
+	}
+	want := diff / 2 // P - N = target and P + N = total  =>  P = (total + target) / 2
+	ways := make([]int, want+1)
+	ways[0] = 1
+	for _, x := range nums {
+		for s := want; s >= x; s-- {
+			ways[s] += ways[s-x] // count subsets with sum `want`; zeros double the count, as they should
+		}
+	}
+	return ways[want]
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+```
+:::
+
+:::rust
+```rust
+fn can_partition(nums: &[usize]) -> bool {                // can the array be split into two subsets of equal sum?
+    let total: usize = nums.iter().sum();
+    if total % 2 != 0 { return false; }
+    let target = total / 2;
+    let mut reach = vec![false; target + 1];
+    reach[0] = true;                                      // the empty subset sums to 0
+    for &x in nums {
+        for s in (x..=target).rev() { reach[s] = reach[s] || reach[s - x]; }   // same downward loop
+    }
+    reach[target]
+}
+
+// Number of ways to put + or - in front of every number so the result equals target.
+fn find_target_sum_ways(nums: &[usize], target: i64) -> u64 {
+    let total = nums.iter().sum::<usize>() as i64;
+    let diff = total + target;
+    if target.abs() > total || diff % 2 != 0 { return 0; }
+    let want = (diff / 2) as usize;                       // P - N = target and P + N = total  =>  P = (total + target) / 2
+    let mut ways = vec![0u64; want + 1];
+    ways[0] = 1;
+    for &x in nums {
+        for s in (x..=want).rev() { ways[s] += ways[s - x]; }   // count subsets with sum `want`; zeros double the count, as they should
+    }
+    ways[want]
+}
+```
+:::
 
 The algebra in `findTargetSumWays` turns signs into a subset choice: if `P` is the sum of the numbers given `+` and `N` the sum of those given `-`, then `P - N = target` and `P + N = total`, so `P = (total + target) / 2`. Recognizing that transformation is what the question tests.
 
 ### Unbounded knapsack: coin change
 
+:::nodejs
 ```ts
 function coinChangeMin(coins: number[], amount: number): number {
   const dp = new Array<number>(amount + 1).fill(Infinity);   // Infinity means "cannot make this amount"
@@ -12578,6 +12746,132 @@ function coinChangeSequences(coins: number[], amount: number): number {      // 
   return ways[amount];
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class Coins {
+    static int coinChangeMin(int[] coins, int amount) {
+        int inf = Integer.MAX_VALUE;                           // "cannot make this amount"
+        int[] dp = new int[amount + 1];
+        Arrays.fill(dp, inf);
+        dp[0] = 0;
+        for (int c : coins) {
+            for (int a = c; a <= amount; a++) {                // upward: coin c may be used again
+                if (dp[a - c] != inf) dp[a] = Math.min(dp[a], dp[a - c] + 1);   // guard: inf + 1 would overflow
+            }
+        }
+        return dp[amount] == inf ? -1 : dp[amount];
+    }
+
+    static long coinChangeCombinations(int[] coins, int amount) {   // order does not matter: 1+2 equals 2+1
+        long[] ways = new long[amount + 1];
+        ways[0] = 1;
+        for (int c : coins) {                                  // coins outer: each combination is built in coin order only
+            for (int a = c; a <= amount; a++) ways[a] += ways[a - c];
+        }
+        return ways[amount];
+    }
+
+    static long coinChangeSequences(int[] coins, int amount) {      // order matters: 1+2 and 2+1 are different
+        long[] ways = new long[amount + 1];
+        ways[0] = 1;
+        for (int a = 1; a <= amount; a++) {                    // amount outer: every coin can be the last one used
+            for (int c : coins) if (a >= c) ways[a] += ways[a - c];
+        }
+        return ways[amount];
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+func coinChangeMin(coins []int, amount int) int {
+	dp := make([]int, amount+1)
+	for i := range dp {
+		dp[i] = math.MaxInt // "cannot make this amount"
+	}
+	dp[0] = 0
+	for _, c := range coins {
+		for a := c; a <= amount; a++ { // upward: coin c may be used again
+			if dp[a-c] != math.MaxInt { // guard: MaxInt + 1 would overflow
+				dp[a] = min(dp[a], dp[a-c]+1)
+			}
+		}
+	}
+	if dp[amount] == math.MaxInt {
+		return -1
+	}
+	return dp[amount]
+}
+
+// coinChangeCombinations: order does not matter, 1+2 equals 2+1.
+func coinChangeCombinations(coins []int, amount int) int {
+	ways := make([]int, amount+1)
+	ways[0] = 1
+	for _, c := range coins { // coins outer: each combination is built in coin order only
+		for a := c; a <= amount; a++ {
+			ways[a] += ways[a-c]
+		}
+	}
+	return ways[amount]
+}
+
+// coinChangeSequences: order matters, 1+2 and 2+1 are different.
+func coinChangeSequences(coins []int, amount int) int {
+	ways := make([]int, amount+1)
+	ways[0] = 1
+	for a := 1; a <= amount; a++ { // amount outer: every coin can be the last one used
+		for _, c := range coins {
+			if a >= c {
+				ways[a] += ways[a-c]
+			}
+		}
+	}
+	return ways[amount]
+}
+```
+:::
+
+:::rust
+```rust
+fn coin_change_min(coins: &[usize], amount: usize) -> Option<u32> {
+    let mut dp: Vec<Option<u32>> = vec![None; amount + 1];   // None means "cannot make this amount"
+    dp[0] = Some(0);
+    for &c in coins {
+        for a in c..=amount {                             // upward: coin c may be used again
+            if let Some(prev) = dp[a - c] {
+                dp[a] = Some(dp[a].map_or(prev + 1, |cur| cur.min(prev + 1)));
+            }
+        }
+    }
+    dp[amount]
+}
+
+fn coin_change_combinations(coins: &[usize], amount: usize) -> u64 {   // order does not matter: 1+2 equals 2+1
+    let mut ways = vec![0u64; amount + 1];
+    ways[0] = 1;
+    for &c in coins {                                     // coins outer: each combination is built in coin order only
+        for a in c..=amount { ways[a] += ways[a - c]; }
+    }
+    ways[amount]
+}
+
+fn coin_change_sequences(coins: &[usize], amount: usize) -> u64 {      // order matters: 1+2 and 2+1 are different
+    let mut ways = vec![0u64; amount + 1];
+    ways[0] = 1;
+    for a in 1..=amount {                                 // amount outer: every coin can be the last one used
+        for &c in coins { if a >= c { ways[a] += ways[a - c]; } }
+    }
+    ways[amount]
+}
+```
+:::
 
 Loop order is the whole difference between the last two functions. With coins `{1, 2}` and amount 3: combinations are `{1,1,1}` and `{1,2}` (2 ways); sequences are `1+1+1`, `1+2`, `2+1` (3 ways). With the coins in the outer loop, a combination can only be extended by the same or a later coin, so it is counted once; with the amount outside, every ordering is reachable. The same observation explains LeetCode's "Combination Sum IV" (really permutations) versus "Coin Change II".
 
@@ -12635,6 +12929,7 @@ minutes: 22
 
 ### Climbing stairs
 
+:::nodejs
 ```ts
 function climbStairs(n: number): number {             // ways to climb n steps taking 1 or 2 at a time
   let prev = 1;                                       // ways(0): one way to stand still
@@ -12643,11 +12938,53 @@ function climbStairs(n: number): number {             // ways to climb n steps t
   return cur;
 }
 ```
+:::
+
+:::java
+```java
+final class Stairs {
+    // Ways to climb n steps taking 1 or 2 at a time. A long holds the answer up to n = 90.
+    static long climbStairs(int n) {
+        long prev = 1;                                         // ways(0): one way to stand still
+        long cur = 1;                                          // ways(1)
+        for (int i = 2; i <= n; i++) { long next = prev + cur; prev = cur; cur = next; }
+        return cur;
+    }
+}
+```
+:::
+
+:::go
+```go
+// climbStairs counts the ways to climb n steps taking 1 or 2 at a time. An int holds the answer up to n = 90.
+func climbStairs(n int) int {
+	prev := 1 // ways(0): one way to stand still
+	cur := 1  // ways(1)
+	for i := 2; i <= n; i++ {
+		prev, cur = cur, prev+cur
+	}
+	return cur
+}
+```
+:::
+
+:::rust
+```rust
+// Ways to climb n steps taking 1 or 2 at a time. A u64 holds the answer up to n = 90.
+fn climb_stairs(n: u32) -> u64 {
+    let mut prev = 1u64;                                  // ways(0): one way to stand still
+    let mut cur = 1u64;                                   // ways(1)
+    for _ in 2..=n { (prev, cur) = (cur, prev + cur); }
+    cur
+}
+```
+:::
 
 The empty prefix counts as one way (`ways(0) = 1`), which makes the recurrence work from `i = 2` without special cases. This is exactly the Fibonacci sequence. For `k` steps allowed, the recurrence sums the last `k` values: use a sliding window sum, not a loop over `k` for each `i`, if `k` is large.
 
 ### House robber
 
+:::nodejs
 ```ts
 function rob(nums: number[]): number {                // maximum money without robbing two adjacent houses
   let skip = 0;                                       // best up to the previous house
@@ -12665,11 +13002,88 @@ function robCircular(nums: number[]): number {        // the first and last hous
   return Math.max(rob(nums.slice(0, -1)), rob(nums.slice(1)));   // exclude one end, then the other
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class Robber {
+    static int rob(int[] nums) {                               // maximum money without robbing two adjacent houses
+        int skip = 0;                                          // best up to the previous house
+        int take = 0;                                          // best up to the house before that
+        for (int x : nums) {
+            int next = Math.max(skip, take + x);               // skip this house, or rob it and use the answer two houses back
+            take = skip;
+            skip = next;
+        }
+        return skip;
+    }
+
+    static int robCircular(int[] nums) {                       // the first and last houses are neighbors
+        if (nums.length == 0) return 0;
+        if (nums.length == 1) return nums[0];
+        return Math.max(rob(Arrays.copyOfRange(nums, 0, nums.length - 1)), rob(Arrays.copyOfRange(nums, 1, nums.length)));   // exclude one end, then the other
+    }
+}
+```
+:::
+
+:::go
+```go
+// rob returns the maximum money without robbing two adjacent houses.
+func rob(nums []int) int {
+	skip := 0 // best up to the previous house
+	take := 0 // best up to the house before that
+	for _, x := range nums {
+		next := max(skip, take+x) // skip this house, or rob it and use the answer two houses back
+		take = skip
+		skip = next
+	}
+	return skip
+}
+
+// robCircular: the first and last houses are neighbors.
+func robCircular(nums []int) int {
+	switch len(nums) {
+	case 0:
+		return 0
+	case 1:
+		return nums[0]
+	}
+	return max(rob(nums[:len(nums)-1]), rob(nums[1:])) // exclude one end, then the other
+}
+```
+:::
+
+:::rust
+```rust
+fn rob(nums: &[u32]) -> u32 {                             // maximum money without robbing two adjacent houses
+    let mut skip = 0;                                     // best up to the previous house
+    let mut take = 0;                                     // best up to the house before that
+    for &x in nums {
+        let next = skip.max(take + x);                    // skip this house, or rob it and use the answer two houses back
+        take = skip;
+        skip = next;
+    }
+    skip
+}
+
+fn rob_circular(nums: &[u32]) -> u32 {                    // the first and last houses are neighbors
+    match nums.len() {
+        0 => 0,
+        1 => nums[0],
+        n => rob(&nums[..n - 1]).max(rob(&nums[1..])),    // exclude one end, then the other
+    }
+}
+```
+:::
 
 The names `skip` and `take` are loose: `skip` holds `dp[i-1]` and `take` holds `dp[i-2]` while the loop runs. For the circle, a valid plan either leaves out the first house or leaves out the last (or both), so the maximum over the two linear problems covers every plan. The single-house case needs its own line because both slices would be empty.
 
 ### Decode ways
 
+:::nodejs
 ```ts
 function numDecodings(s: string): number {            // "1" -> A ... "26" -> Z; how many ways to decode the digit string?
   if (s.length === 0 || s[0] === '0') return 0;
@@ -12685,11 +13099,77 @@ function numDecodings(s: string): number {            // "1" -> A ... "26" -> Z;
   return cur;
 }
 ```
+:::
+
+:::java
+```java
+final class Decode {
+    static long numDecodings(String s) {                       // "1" -> A ... "26" -> Z; how many ways to decode the digit string?
+        if (s.isEmpty() || s.charAt(0) == '0') return 0;
+        long prev = 1;                                         // ways for the empty prefix
+        long cur = 1;                                          // ways for the first character
+        for (int i = 2; i <= s.length(); i++) {
+            long ways = 0;
+            if (s.charAt(i - 1) != '0') ways += cur;           // the last digit decodes on its own (1 to 9)
+            int two = (s.charAt(i - 2) - '0') * 10 + (s.charAt(i - 1) - '0');
+            if (two >= 10 && two <= 26) ways += prev;          // the last two digits decode together
+            prev = cur;
+            cur = ways;
+        }
+        return cur;
+    }
+}
+```
+:::
+
+:::go
+```go
+// numDecodings counts the ways to decode a digit string: "1" -> A ... "26" -> Z.
+func numDecodings(s string) int {
+	if len(s) == 0 || s[0] == '0' {
+		return 0
+	}
+	prev := 1 // ways for the empty prefix
+	cur := 1  // ways for the first character
+	for i := 2; i <= len(s); i++ {
+		ways := 0
+		if s[i-1] != '0' { // the last digit decodes on its own (1 to 9)
+			ways += cur
+		}
+		two := int(s[i-2]-'0')*10 + int(s[i-1]-'0')
+		if two >= 10 && two <= 26 { // the last two digits decode together
+			ways += prev
+		}
+		prev, cur = cur, ways
+	}
+	return cur
+}
+```
+:::
+
+:::rust
+```rust
+fn num_decodings(s: &str) -> u64 {                        // "1" -> A ... "26" -> Z; how many ways to decode the digit string?
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] == b'0' { return 0; }
+    let (mut prev, mut cur) = (1u64, 1u64);               // ways for the empty prefix, and for the first character
+    for i in 2..=b.len() {
+        let mut ways = 0;
+        if b[i - 1] != b'0' { ways += cur; }              // the last digit decodes on its own (1 to 9)
+        let two = (b[i - 2] - b'0') * 10 + (b[i - 1] - b'0');
+        if (10..=26).contains(&two) { ways += prev; }     // the last two digits decode together
+        (prev, cur) = (cur, ways);
+    }
+    cur
+}
+```
+:::
 
 The trap is `0`: it cannot be decoded alone, and it is only valid as the second digit of `10` or `20`. A string such as `"100"` has zero decodings because the final `0` has nothing valid to pair with. If the count can get large, use the modulus the problem specifies or `BigInt`.
 
 ### Minimum cost climbing stairs
 
+:::nodejs
 ```ts
 function minCostClimbingStairs(cost: number[]): number {   // start at step 0 or 1; the top is just past the last index
   let a = 0;                                               // cost to stand on step i - 2
@@ -12698,6 +13178,44 @@ function minCostClimbingStairs(cost: number[]): number {   // start at step 0 or
   return b;                                                // cost to stand on the top, one past the last step
 }
 ```
+:::
+
+:::java
+```java
+final class MinCost {
+    static int minCostClimbingStairs(int[] cost) {             // start at step 0 or 1; the top is just past the last index
+        int a = 0;                                             // cost to stand on step i - 2
+        int b = 0;                                             // cost to stand on step i - 1
+        for (int i = 2; i <= cost.length; i++) { int next = Math.min(b + cost[i - 1], a + cost[i - 2]); a = b; b = next; }
+        return b;                                              // cost to stand on the top, one past the last step
+    }
+}
+```
+:::
+
+:::go
+```go
+// minCostClimbingStairs: start at step 0 or 1; the top is just past the last index.
+func minCostClimbingStairs(cost []int) int {
+	a := 0 // cost to stand on step i - 2
+	b := 0 // cost to stand on step i - 1
+	for i := 2; i <= len(cost); i++ {
+		a, b = b, min(b+cost[i-1], a+cost[i-2])
+	}
+	return b // cost to stand on the top, one past the last step
+}
+```
+:::
+
+:::rust
+```rust
+fn min_cost_climbing_stairs(cost: &[u32]) -> u32 {        // start at step 0 or 1; the top is just past the last index
+    let (mut a, mut b) = (0, 0);                          // cost to stand on step i - 2, and on step i - 1
+    for i in 2..=cost.len() { (a, b) = (b, (b + cost[i - 1]).min(a + cost[i - 2])); }
+    b                                                     // cost to stand on the top, one past the last step
+}
+```
+:::
 
 Here `dp[i]` is the cost to reach step `i` having paid for the steps you left, and you may begin at either of the first two steps for free.
 
@@ -12750,6 +13268,7 @@ minutes: 30
 
 ### Longest common subsequence
 
+:::nodejs
 ```ts
 function lcsTable(s: string, t: string): number[][] {
   const n = s.length, m = t.length;
@@ -12792,6 +13311,176 @@ function lcsLengthRolling(s: string, t: string): number {
   return prev[t.length];
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+final class Lcs {
+    static int[][] lcsTable(String s, String t) {
+        int n = s.length(), m = t.length();
+        int[][] dp = new int[n + 1][m + 1];                    // row 0 and column 0 stay 0
+        for (int i = 1; i <= n; i++) {
+            for (int j = 1; j <= m; j++) {
+                dp[i][j] = s.charAt(i - 1) == t.charAt(j - 1)
+                    ? dp[i - 1][j - 1] + 1                     // the last characters match: extend the best of both shorter prefixes
+                    : Math.max(dp[i - 1][j], dp[i][j - 1]);    // otherwise drop one character from either string
+            }
+        }
+        return dp;
+    }
+
+    static int lcsLength(String s, String t) { return lcsTable(s, t)[s.length()][t.length()]; }
+
+    static String lcsString(String s, String t) {
+        int[][] dp = lcsTable(s, t);
+        int i = s.length(), j = t.length();
+        StringBuilder out = new StringBuilder();
+        while (i > 0 && j > 0) {
+            if (s.charAt(i - 1) == t.charAt(j - 1)) { out.append(s.charAt(i - 1)); i--; j--; }   // part of the subsequence: go diagonally
+            else if (dp[i - 1][j] >= dp[i][j - 1]) i--;                                         // follow the neighbor that kept the larger value
+            else j--;
+        }
+        return out.reverse().toString();
+    }
+
+    // Only the length, in O(min(n, m)) extra space: keep the previous row and the current row.
+    static int lcsLengthRolling(String s, String t) {
+        if (t.length() > s.length()) { String tmp = s; s = t; t = tmp; }                       // roll along the shorter string
+        int[] prev = new int[t.length() + 1];
+        for (int i = 1; i <= s.length(); i++) {
+            int[] cur = new int[t.length() + 1];
+            for (int j = 1; j <= t.length(); j++) {
+                cur[j] = s.charAt(i - 1) == t.charAt(j - 1) ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+            }
+            prev = cur;
+        }
+        return prev[t.length()];
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+// The strings here are ASCII; for Unicode, convert to []rune first and index those.
+func lcsTable(s, t string) [][]int {
+	n, m := len(s), len(t)
+	dp := make([][]int, n+1) // row 0 and column 0 stay 0
+	for i := range dp {
+		dp[i] = make([]int, m+1)
+	}
+	for i := 1; i <= n; i++ {
+		for j := 1; j <= m; j++ {
+			if s[i-1] == t[j-1] {
+				dp[i][j] = dp[i-1][j-1] + 1 // the last characters match: extend the best of both shorter prefixes
+			} else {
+				dp[i][j] = max(dp[i-1][j], dp[i][j-1]) // otherwise drop one character from either string
+			}
+		}
+	}
+	return dp
+}
+
+func lcsLength(s, t string) int { return lcsTable(s, t)[len(s)][len(t)] }
+
+func lcsString(s, t string) string {
+	dp := lcsTable(s, t)
+	i, j := len(s), len(t)
+	var out []byte
+	for i > 0 && j > 0 {
+		if s[i-1] == t[j-1] { // part of the subsequence: go diagonally
+			out = append(out, s[i-1])
+			i--
+			j--
+		} else if dp[i-1][j] >= dp[i][j-1] { // follow the neighbor that kept the larger value
+			i--
+		} else {
+			j--
+		}
+	}
+	slices.Reverse(out)
+	return string(out)
+}
+
+// lcsLengthRolling computes only the length, in O(min(n, m)) extra space: keep the previous row and the current row.
+func lcsLengthRolling(s, t string) int {
+	if len(t) > len(s) { // roll along the shorter string
+		s, t = t, s
+	}
+	prev := make([]int, len(t)+1)
+	for i := 1; i <= len(s); i++ {
+		cur := make([]int, len(t)+1)
+		for j := 1; j <= len(t); j++ {
+			if s[i-1] == t[j-1] {
+				cur[j] = prev[j-1] + 1
+			} else {
+				cur[j] = max(prev[j], cur[j-1])
+			}
+		}
+		prev = cur
+	}
+	return prev[len(t)]
+}
+```
+:::
+
+:::rust
+```rust
+// The strings here are ASCII, so bytes are characters; for Unicode, collect into Vec<char> first and index that.
+fn lcs_table(s: &str, t: &str) -> Vec<Vec<usize>> {
+    let (s, t) = (s.as_bytes(), t.as_bytes());
+    let (n, m) = (s.len(), t.len());
+    let mut dp = vec![vec![0; m + 1]; n + 1];             // row 0 and column 0 stay 0
+    for i in 1..=n {
+        for j in 1..=m {
+            dp[i][j] = if s[i - 1] == t[j - 1] {
+                dp[i - 1][j - 1] + 1                      // the last characters match: extend the best of both shorter prefixes
+            } else {
+                dp[i - 1][j].max(dp[i][j - 1])            // otherwise drop one character from either string
+            };
+        }
+    }
+    dp
+}
+
+fn lcs_length(s: &str, t: &str) -> usize { lcs_table(s, t)[s.len()][t.len()] }
+
+fn lcs_string(s: &str, t: &str) -> String {
+    let dp = lcs_table(s, t);
+    let (sb, tb) = (s.as_bytes(), t.as_bytes());
+    let (mut i, mut j) = (sb.len(), tb.len());
+    let mut out = vec![];
+    while i > 0 && j > 0 {
+        if sb[i - 1] == tb[j - 1] { out.push(sb[i - 1]); i -= 1; j -= 1; }   // part of the subsequence: go diagonally
+        else if dp[i - 1][j] >= dp[i][j - 1] { i -= 1; }                     // follow the neighbor that kept the larger value
+        else { j -= 1; }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}
+
+// Only the length, in O(min(n, m)) extra space: keep the previous row and the current row.
+fn lcs_length_rolling(s: &str, t: &str) -> usize {
+    let (mut s, mut t) = (s.as_bytes(), t.as_bytes());
+    if t.len() > s.len() { std::mem::swap(&mut s, &mut t); }                 // roll along the shorter string
+    let mut prev = vec![0; t.len() + 1];
+    for i in 1..=s.len() {
+        let mut cur = vec![0; t.len() + 1];
+        for j in 1..=t.len() {
+            cur[j] = if s[i - 1] == t[j - 1] { prev[j - 1] + 1 } else { prev[j].max(cur[j - 1]) };
+        }
+        prev = cur;
+    }
+    prev[t.len()]
+}
+```
+:::
 
 A subsequence keeps the order but may skip characters (unlike a substring), which is why a mismatch lets you discard either character. Reconstruction walks from `dp[n][m]` back to the edge; when the characters match, that character belongs to a longest subsequence, otherwise you follow a neighbor with the same value. There can be several longest subsequences; the tie-break picks one.
 
@@ -12799,6 +13488,7 @@ Two classic reductions: the minimum number of insertions and deletions to turn `
 
 ### Edit distance
 
+:::nodejs
 ```ts
 function editDistance(s: string, t: string): number {
   const n = s.length, m = t.length;
@@ -12836,6 +13526,173 @@ function editScript(s: string, t: string): string[] {
   return ops.reverse();
 }
 ```
+:::
+
+:::java
+```java
+final class Edit {
+    static int editDistance(String s, String t) {
+        int n = s.length(), m = t.length();
+        int[] prev = new int[m + 1];
+        for (int j = 0; j <= m; j++) prev[j] = j;              // turning "" into t[0..j) costs j insertions
+        for (int i = 1; i <= n; i++) {
+            int[] cur = new int[m + 1];
+            cur[0] = i;                                        // turning s[0..i) into "" costs i deletions
+            for (int j = 1; j <= m; j++) {
+                cur[j] = s.charAt(i - 1) == t.charAt(j - 1)
+                    ? prev[j - 1]                              // match: no cost
+                    : 1 + Math.min(prev[j], Math.min(cur[j - 1], prev[j - 1]));   // delete, insert, replace
+            }
+            prev = cur;
+        }
+        return prev[m];
+    }
+
+    // The same table, kept in full to print the operations (including the characters that stay).
+    static List<String> editScript(String s, String t) {
+        int n = s.length(), m = t.length();
+        int[][] dp = new int[n + 1][m + 1];
+        for (int i = 0; i <= n; i++) for (int j = 0; j <= m; j++) dp[i][j] = i == 0 ? j : j == 0 ? i : 0;
+        for (int i = 1; i <= n; i++) {
+            for (int j = 1; j <= m; j++) {
+                dp[i][j] = s.charAt(i - 1) == t.charAt(j - 1) ? dp[i - 1][j - 1] : 1 + Math.min(dp[i - 1][j], Math.min(dp[i][j - 1], dp[i - 1][j - 1]));
+            }
+        }
+        List<String> ops = new ArrayList<>();
+        int i = n, j = m;
+        while (i > 0 || j > 0) {
+            if (i > 0 && j > 0 && s.charAt(i - 1) == t.charAt(j - 1)) { ops.add("keep " + s.charAt(i - 1)); i--; j--; }
+            else if (i > 0 && j > 0 && dp[i][j] == dp[i - 1][j - 1] + 1) { ops.add("replace " + s.charAt(i - 1) + " with " + t.charAt(j - 1)); i--; j--; }
+            else if (i > 0 && dp[i][j] == dp[i - 1][j] + 1) { ops.add("delete " + s.charAt(i - 1)); i--; }
+            else { ops.add("insert " + t.charAt(j - 1)); j--; }
+        }
+        Collections.reverse(ops);
+        return ops;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "fmt"
+
+func editDistance(s, t string) int {
+	n, m := len(s), len(t)
+	prev := make([]int, m+1)
+	for j := range prev {
+		prev[j] = j // turning "" into t[0..j) costs j insertions
+	}
+	for i := 1; i <= n; i++ {
+		cur := make([]int, m+1)
+		cur[0] = i // turning s[0..i) into "" costs i deletions
+		for j := 1; j <= m; j++ {
+			if s[i-1] == t[j-1] {
+				cur[j] = prev[j-1] // match: no cost
+			} else {
+				cur[j] = 1 + min(prev[j], cur[j-1], prev[j-1]) // delete, insert, replace
+			}
+		}
+		prev = cur
+	}
+	return prev[m]
+}
+
+// editScript keeps the same table in full to print the operations (including the characters that stay).
+func editScript(s, t string) []string {
+	n, m := len(s), len(t)
+	dp := make([][]int, n+1)
+	for i := range dp {
+		dp[i] = make([]int, m+1)
+		for j := range dp[i] {
+			if i == 0 {
+				dp[i][j] = j
+			} else if j == 0 {
+				dp[i][j] = i
+			}
+		}
+	}
+	for i := 1; i <= n; i++ {
+		for j := 1; j <= m; j++ {
+			if s[i-1] == t[j-1] {
+				dp[i][j] = dp[i-1][j-1]
+			} else {
+				dp[i][j] = 1 + min(dp[i-1][j], dp[i][j-1], dp[i-1][j-1])
+			}
+		}
+	}
+	var ops []string
+	i, j := n, m
+	for i > 0 || j > 0 {
+		switch {
+		case i > 0 && j > 0 && s[i-1] == t[j-1]:
+			ops = append(ops, fmt.Sprintf("keep %c", s[i-1]))
+			i--
+			j--
+		case i > 0 && j > 0 && dp[i][j] == dp[i-1][j-1]+1:
+			ops = append(ops, fmt.Sprintf("replace %c with %c", s[i-1], t[j-1]))
+			i--
+			j--
+		case i > 0 && dp[i][j] == dp[i-1][j]+1:
+			ops = append(ops, fmt.Sprintf("delete %c", s[i-1]))
+			i--
+		default:
+			ops = append(ops, fmt.Sprintf("insert %c", t[j-1]))
+			j--
+		}
+	}
+	slices.Reverse(ops)
+	return ops
+}
+```
+:::
+
+:::rust
+```rust
+fn edit_distance(s: &str, t: &str) -> usize {
+    let (s, t) = (s.as_bytes(), t.as_bytes());
+    let (n, m) = (s.len(), t.len());
+    let mut prev: Vec<usize> = (0..=m).collect();         // turning "" into t[0..j) costs j insertions
+    for i in 1..=n {
+        let mut cur = vec![0; m + 1];
+        cur[0] = i;                                       // turning s[0..i) into "" costs i deletions
+        for j in 1..=m {
+            cur[j] = if s[i - 1] == t[j - 1] {
+                prev[j - 1]                               // match: no cost
+            } else {
+                1 + prev[j].min(cur[j - 1]).min(prev[j - 1])   // delete, insert, replace
+            };
+        }
+        prev = cur;
+    }
+    prev[m]
+}
+
+// The same table, kept in full to print the operations (including the characters that stay).
+fn edit_script(s: &str, t: &str) -> Vec<String> {
+    let (s, t) = (s.as_bytes(), t.as_bytes());
+    let (n, m) = (s.len(), t.len());
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in 0..=n { dp[i][0] = i; }
+    for j in 0..=m { dp[0][j] = j; }
+    for i in 1..=n {
+        for j in 1..=m {
+            dp[i][j] = if s[i - 1] == t[j - 1] { dp[i - 1][j - 1] } else { 1 + dp[i - 1][j].min(dp[i][j - 1]).min(dp[i - 1][j - 1]) };
+        }
+    }
+    let mut ops = vec![];
+    let (mut i, mut j) = (n, m);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && s[i - 1] == t[j - 1] { ops.push(format!("keep {}", s[i - 1] as char)); i -= 1; j -= 1; }
+        else if i > 0 && j > 0 && dp[i][j] == dp[i - 1][j - 1] + 1 { ops.push(format!("replace {} with {}", s[i - 1] as char, t[j - 1] as char)); i -= 1; j -= 1; }
+        else if i > 0 && dp[i][j] == dp[i - 1][j] + 1 { ops.push(format!("delete {}", s[i - 1] as char)); i -= 1; }
+        else { ops.push(format!("insert {}", t[j - 1] as char)); j -= 1; }
+    }
+    ops.reverse();
+    ops
+}
+```
+:::
 
 Each of the three mismatch options is a different edit: `prev[j]` is `dp[i-1][j]` (delete `s[i-1]`), `cur[j-1]` is `dp[i][j-1]` (insert `t[j-1]` after the prefix) and `prev[j-1]` is `dp[i-1][j-1]` (replace). Spell-checkers, diff tools and DNA alignment are built on this recurrence. If replacing costs 2 (insert plus delete only), edit distance becomes `n + m - 2 * LCS`, which shows how the two problems are related.
 
@@ -12881,6 +13738,7 @@ minutes: 26
 
 ### The O(n squared) table
 
+:::nodejs
 ```ts
 function lisQuadratic(a: number[]): number {
   const dp = new Array<number>(a.length).fill(1);       // every element alone is a subsequence of length 1
@@ -12892,11 +13750,65 @@ function lisQuadratic(a: number[]): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class LisQuadratic {
+    static int lisQuadratic(int[] a) {
+        int[] dp = new int[a.length];
+        java.util.Arrays.fill(dp, 1);                          // every element alone is a subsequence of length 1
+        int best = 0;
+        for (int i = 0; i < a.length; i++) {
+            for (int j = 0; j < i; j++) if (a[j] < a[i]) dp[i] = Math.max(dp[i], dp[j] + 1);   // strictly smaller: it can come right before
+            best = Math.max(best, dp[i]);                      // the LIS ends somewhere, so take the maximum over all ends
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func lisQuadratic(a []int) int {
+	dp := make([]int, len(a))
+	best := 0
+	for i := range a {
+		dp[i] = 1 // every element alone is a subsequence of length 1
+		for j := 0; j < i; j++ {
+			if a[j] < a[i] { // strictly smaller: it can come right before
+				dp[i] = max(dp[i], dp[j]+1)
+			}
+		}
+		best = max(best, dp[i]) // the LIS ends somewhere, so take the maximum over all ends
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn lis_quadratic(a: &[i32]) -> usize {
+    let mut dp = vec![1usize; a.len()];                   // every element alone is a subsequence of length 1
+    let mut best = 0;
+    for i in 0..a.len() {
+        for j in 0..i {
+            if a[j] < a[i] { dp[i] = dp[i].max(dp[j] + 1); }   // strictly smaller: it can come right before
+        }
+        best = best.max(dp[i]);                           // the LIS ends somewhere, so take the maximum over all ends
+    }
+    best
+}
+```
+:::
 
 The answer is not `dp[n - 1]`: the best subsequence does not have to end at the last element. This table also gives the number of LIS (keep a parallel `count[i]`) and the reconstruction path with a `prev[i]` array, because it keeps one value per end index.
 
 ### The O(n log n) tails array
 
+:::nodejs
 ```ts
 function lisLength(a: number[]): number {
   const tails: number[] = [];                          // tails[k] = smallest last value of an increasing subsequence of length k + 1
@@ -12911,6 +13823,61 @@ function lisLength(a: number[]): number {
   return tails.length;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+final class Lis {
+    static int lisLength(int[] a) {
+        List<Integer> tails = new ArrayList<>();               // tails.get(k) = smallest last value of an increasing subsequence of length k + 1
+        for (int x : a) {
+            int lo = 0, hi = tails.size();
+            while (lo < hi) {                                  // first position with tails[pos] >= x (lower bound)
+                int mid = lo + ((hi - lo) >> 1);
+                if (tails.get(mid) < x) lo = mid + 1; else hi = mid;
+            }
+            if (lo == tails.size()) tails.add(x); else tails.set(lo, x);   // replace the first tail that is not smaller, or append at the end
+        }
+        return tails.size();
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+func lisLength(a []int) int {
+	var tails []int // tails[k] = smallest last value of an increasing subsequence of length k + 1
+	for _, x := range a {
+		lo := sort.SearchInts(tails, x) // first position with tails[pos] >= x (lower bound)
+		if lo == len(tails) {
+			tails = append(tails, x) // append at the end...
+		} else {
+			tails[lo] = x // ...or replace the first tail that is not smaller
+		}
+	}
+	return len(tails)
+}
+```
+:::
+
+:::rust
+```rust
+fn lis_length(a: &[i32]) -> usize {
+    let mut tails: Vec<i32> = vec![];                     // tails[k] = smallest last value of an increasing subsequence of length k + 1
+    for &x in a {
+        let lo = tails.partition_point(|&t| t < x);       // first position with tails[pos] >= x (lower bound)
+        if lo == tails.len() { tails.push(x); } else { tails[lo] = x; }   // replace the first tail that is not smaller, or append at the end
+    }
+    tails.len()
+}
+```
+:::
 
 Why it works: `tails` is strictly increasing (a subsequence of length `k + 2` has a prefix of length `k + 1` whose last value is smaller). For a new `x`, the first tail `>= x` can be lowered to `x` (a length-`pos + 1` subsequence now ends in something no larger), and if every tail is smaller than `x`, `x` extends the longest subsequence. Lowering a tail never hurts because a smaller end is at least as easy to extend. The values in `tails` are real ends of real subsequences, but taken together they do not form one subsequence, so printing `tails` is wrong.
 
@@ -12918,6 +13885,7 @@ For a non-decreasing subsequence (equal values allowed), search for the first po
 
 ### Reconstructing one LIS
 
+:::nodejs
 ```ts
 function lisSequence(a: number[]): number[] {
   const tailIdx: number[] = [];                        // index in a of the current tail for each length
@@ -12936,11 +13904,94 @@ function lisSequence(a: number[]): number[] {
   return out.reverse();
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Collections;
+
+final class LisPath {
+    static List<Integer> lisSequence(int[] a) {
+        List<Integer> tailIdx = new ArrayList<>();             // index in a of the current tail for each length
+        int[] prev = new int[a.length];
+        java.util.Arrays.fill(prev, -1);                       // predecessor index of each element in its best subsequence
+        for (int i = 0; i < a.length; i++) {
+            int lo = 0, hi = tailIdx.size();
+            while (lo < hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                if (a[tailIdx.get(mid)] < a[i]) lo = mid + 1; else hi = mid;
+            }
+            if (lo > 0) prev[i] = tailIdx.get(lo - 1);         // it extends the subsequence that ends at the previous slot
+            if (lo == tailIdx.size()) tailIdx.add(i); else tailIdx.set(lo, i);
+        }
+        List<Integer> out = new ArrayList<>();
+        for (int i = tailIdx.isEmpty() ? -1 : tailIdx.get(tailIdx.size() - 1); i != -1; i = prev[i]) out.add(a[i]);
+        Collections.reverse(out);
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func lisSequence(a []int) []int {
+	var tailIdx []int // index in a of the current tail for each length
+	prev := make([]int, len(a))
+	for i := range prev {
+		prev[i] = -1 // predecessor index of each element in its best subsequence
+	}
+	for i, x := range a {
+		lo := sort.Search(len(tailIdx), func(k int) bool { return a[tailIdx[k]] >= x })
+		if lo > 0 { // it extends the subsequence that ends at the previous slot
+			prev[i] = tailIdx[lo-1]
+		}
+		if lo == len(tailIdx) {
+			tailIdx = append(tailIdx, i)
+		} else {
+			tailIdx[lo] = i
+		}
+	}
+	out := []int{}
+	start := -1
+	if len(tailIdx) > 0 {
+		start = tailIdx[len(tailIdx)-1]
+	}
+	for i := start; i != -1; i = prev[i] {
+		out = append(out, a[i])
+	}
+	slices.Reverse(out)
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn lis_sequence(a: &[i32]) -> Vec<i32> {
+    let mut tail_idx: Vec<usize> = vec![];                // index in a of the current tail for each length
+    let mut prev: Vec<Option<usize>> = vec![None; a.len()];   // predecessor index of each element in its best subsequence
+    for (i, &x) in a.iter().enumerate() {
+        let lo = tail_idx.partition_point(|&k| a[k] < x);
+        if lo > 0 { prev[i] = Some(tail_idx[lo - 1]); }   // it extends the subsequence that ends at the previous slot
+        if lo == tail_idx.len() { tail_idx.push(i); } else { tail_idx[lo] = i; }
+    }
+    let mut out = vec![];
+    let mut cur = tail_idx.last().copied();
+    while let Some(i) = cur { out.push(a[i]); cur = prev[i]; }
+    out.reverse();
+    out
+}
+```
+:::
 
 Each element records the index that was in the slot just below its own when it was placed; following the predecessors back from the last slot's index yields a valid increasing subsequence of maximum length.
 
 ### Russian doll envelopes
 
+:::nodejs
 ```ts
 // An envelope fits in another only if both width and height are strictly smaller. Maximum nesting depth?
 function maxEnvelopes(envelopes: [number, number][]): number {
@@ -12948,6 +13999,55 @@ function maxEnvelopes(envelopes: [number, number][]): number {
   return lisLength(sorted.map(([, h]) => h));
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class Envelopes {
+    // An envelope fits in another only if both width and height are strictly smaller. Maximum nesting depth?
+    static int maxEnvelopes(int[][] envelopes) {
+        int[][] sorted = envelopes.clone();
+        Arrays.sort(sorted, (p, q) -> p[0] != q[0] ? Integer.compare(p[0], q[0]) : Integer.compare(q[1], p[1]));   // width ascending, height DESCENDING on ties
+        return Lis.lisLength(Arrays.stream(sorted).mapToInt(e -> e[1]).toArray());
+    }
+}
+```
+:::
+
+:::go
+```go
+// maxEnvelopes: an envelope fits in another only if both width and height are strictly smaller.
+// It returns the maximum nesting depth.
+func maxEnvelopes(envelopes [][2]int) int {
+	sorted := slices.Clone(envelopes)
+	slices.SortFunc(sorted, func(p, q [2]int) int { // width ascending, height DESCENDING on ties
+		if p[0] != q[0] {
+			return p[0] - q[0]
+		}
+		return q[1] - p[1]
+	})
+	heights := make([]int, len(sorted))
+	for i, e := range sorted {
+		heights[i] = e[1]
+	}
+	return lisLength(heights)
+}
+```
+:::
+
+:::rust
+```rust
+// An envelope fits in another only if both width and height are strictly smaller. Maximum nesting depth?
+fn max_envelopes(envelopes: &[(i32, i32)]) -> usize {
+    let mut sorted = envelopes.to_vec();
+    sorted.sort_by(|p, q| p.0.cmp(&q.0).then(q.1.cmp(&p.1)));   // width ascending, height DESCENDING on ties
+    let heights: Vec<i32> = sorted.iter().map(|e| e.1).collect();
+    lis_length(&heights)
+}
+```
+:::
 
 Sorting by width reduces the problem to heights. The descending tie-break is the trick: envelopes of equal width cannot nest, and sorting their heights downward means an increasing run can use at most one of them. Sorting them upward would let `[5, 3]` and `[5, 4]` both appear in an increasing subsequence of heights and overcount.
 
@@ -13003,6 +14103,7 @@ minutes: 22
 
 ### Unique paths, with and without obstacles
 
+:::nodejs
 ```ts
 // grid[r][c] === 1 is an obstacle. Without obstacles pass all zeros (or use the closed form C(r + c, r)).
 function uniquePaths(grid: number[][]): number {
@@ -13018,11 +14119,75 @@ function uniquePaths(grid: number[][]): number {
   return dp[cols - 1];
 }
 ```
+:::
+
+:::java
+```java
+final class GridPaths {
+    // grid[r][c] == 1 is an obstacle. Without obstacles pass all zeros (or use the closed form C(r + c, r)).
+    static long uniquePaths(int[][] grid) {
+        int rows = grid.length, cols = grid[0].length;
+        long[] dp = new long[cols];                            // dp[c] = number of paths to the current row's column c
+        dp[0] = grid[0][0] == 1 ? 0 : 1;
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (grid[r][c] == 1) dp[c] = 0;                // blocked: no path goes through here
+                else if (c > 0) dp[c] += dp[c - 1];            // dp[c] still holds the cell above; dp[c - 1] is the cell to the left
+            }
+        }
+        return dp[cols - 1];
+    }
+}
+```
+:::
+
+:::go
+```go
+// uniquePaths counts the paths from the top-left to the bottom-right moving right or down.
+// grid[r][c] == 1 is an obstacle. Without obstacles pass all zeros (or use the closed form C(r + c, r)).
+func uniquePaths(grid [][]int) int {
+	rows, cols := len(grid), len(grid[0])
+	dp := make([]int, cols) // dp[c] = number of paths to the current row's column c
+	if grid[0][0] != 1 {
+		dp[0] = 1
+	}
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if grid[r][c] == 1 { // blocked: no path goes through here
+				dp[c] = 0
+			} else if c > 0 {
+				dp[c] += dp[c-1] // dp[c] still holds the cell above; dp[c - 1] is the cell to the left
+			}
+		}
+	}
+	return dp[cols-1]
+}
+```
+:::
+
+:::rust
+```rust
+// grid[r][c] == 1 is an obstacle. Without obstacles pass all zeros (or use the closed form C(r + c, r)).
+fn unique_paths(grid: &[Vec<u8>]) -> u64 {
+    let (rows, cols) = (grid.len(), grid[0].len());
+    let mut dp = vec![0u64; cols];                        // dp[c] = number of paths to the current row's column c
+    dp[0] = if grid[0][0] == 1 { 0 } else { 1 };
+    for r in 0..rows {
+        for c in 0..cols {
+            if grid[r][c] == 1 { dp[c] = 0; }             // blocked: no path goes through here
+            else if c > 0 { dp[c] += dp[c - 1]; }         // dp[c] still holds the cell above; dp[c - 1] is the cell to the left
+        }
+    }
+    dp[cols - 1]
+}
+```
+:::
 
 One array replaces the table: when the loop reaches `dp[c]`, it still holds the value from the previous row (the cell above), and `dp[c - 1]` has just been updated for this row (the cell to the left). Reading and writing the same array in this order is what makes the compression safe. Without obstacles the answer is the binomial coefficient `C(rows + cols - 2, rows - 1)`, which is faster but overflows quickly for big grids.
 
 ### Minimum path sum
 
+:::nodejs
 ```ts
 function minPathSum(grid: number[][]): number {
   const rows = grid.length, cols = grid[0].length;
@@ -13037,11 +14202,75 @@ function minPathSum(grid: number[][]): number {
   return dp[cols - 1];
 }
 ```
+:::
+
+:::java
+```java
+final class MinPath {
+    static int minPathSum(int[][] grid) {
+        int rows = grid.length, cols = grid[0].length;
+        int[] dp = new int[cols];
+        java.util.Arrays.fill(dp, Integer.MAX_VALUE);
+        dp[0] = 0;                                             // so the first cell becomes grid[0][0] below
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int best = c == 0 ? dp[c] : Math.min(dp[c], dp[c - 1]);   // min(from above, from the left)
+                dp[c] = best + grid[r][c];
+            }
+        }
+        return dp[cols - 1];
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math"
+
+func minPathSum(grid [][]int) int {
+	rows, cols := len(grid), len(grid[0])
+	dp := make([]int, cols)
+	for i := range dp {
+		dp[i] = math.MaxInt
+	}
+	dp[0] = 0 // so the first cell becomes grid[0][0] below
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			best := dp[c]
+			if c > 0 {
+				best = min(dp[c], dp[c-1]) // min(from above, from the left)
+			}
+			dp[c] = best + grid[r][c]
+		}
+	}
+	return dp[cols-1]
+}
+```
+:::
+
+:::rust
+```rust
+fn min_path_sum(grid: &[Vec<u32>]) -> u32 {
+    let (rows, cols) = (grid.len(), grid[0].len());
+    let mut dp = vec![u32::MAX; cols];
+    dp[0] = 0;                                            // so the first cell becomes grid[0][0] below
+    for r in 0..rows {
+        for c in 0..cols {
+            let best = if c == 0 { dp[c] } else { dp[c].min(dp[c - 1]) };   // min(from above, from the left)
+            dp[c] = best + grid[r][c];
+        }
+    }
+    dp[cols - 1]
+}
+```
+:::
 
 Setting everything except `dp[0]` to `Infinity` removes the special handling for the first row and column: in the first row, "from above" is infinite, so only "from the left" counts; in the first column there is no left neighbor. If the problem allows negative costs, the same recurrence still works for right-and-down moves, because there are no cycles.
 
 ### The dungeon game: fill backward
 
+:::nodejs
 ```ts
 // dungeon[r][c] is the health change in a cell (negative = damage). Minimum initial health to reach the bottom-right alive.
 function calculateMinimumHP(dungeon: number[][]): number {
@@ -13058,6 +14287,71 @@ function calculateMinimumHP(dungeon: number[][]): number {
   return dp[0];
 }
 ```
+:::
+
+:::java
+```java
+final class Dungeon {
+    // dungeon[r][c] is the health change in a cell (negative = damage). Minimum initial health to reach the bottom-right alive.
+    static int calculateMinimumHP(int[][] dungeon) {
+        int rows = dungeon.length, cols = dungeon[0].length;
+        int[] dp = new int[cols + 1];
+        java.util.Arrays.fill(dp, Integer.MAX_VALUE);
+        dp[cols - 1] = 1;                                      // beyond the last cell we need at least 1 health left
+        for (int r = rows - 1; r >= 0; r--) {
+            for (int c = cols - 1; c >= 0; c--) {
+                int need = Math.min(dp[c], dp[c + 1]) - dungeon[r][c];   // health needed on entering, given the best next step
+                dp[c] = Math.max(1, need);                     // health must always stay at least 1
+            }
+            dp[cols] = Integer.MAX_VALUE;                      // the sentinel column stays unreachable for the next row up
+        }
+        return dp[0];
+    }
+}
+```
+:::
+
+:::go
+```go
+// calculateMinimumHP: dungeon[r][c] is the health change in a cell (negative = damage).
+// It returns the minimum initial health to reach the bottom-right alive.
+func calculateMinimumHP(dungeon [][]int) int {
+	rows, cols := len(dungeon), len(dungeon[0])
+	dp := make([]int, cols+1)
+	for i := range dp {
+		dp[i] = math.MaxInt
+	}
+	dp[cols-1] = 1 // beyond the last cell we need at least 1 health left
+	for r := rows - 1; r >= 0; r-- {
+		for c := cols - 1; c >= 0; c-- {
+			need := min(dp[c], dp[c+1]) - dungeon[r][c] // health needed on entering, given the best next step
+			dp[c] = max(1, need)                        // health must always stay at least 1
+		}
+		dp[cols] = math.MaxInt // the sentinel column stays unreachable for the next row up
+	}
+	return dp[0]
+}
+```
+:::
+
+:::rust
+```rust
+// dungeon[r][c] is the health change in a cell (negative = damage). Minimum initial health to reach the bottom-right alive.
+fn calculate_minimum_hp(dungeon: &[Vec<i32>]) -> i32 {
+    let (rows, cols) = (dungeon.len(), dungeon[0].len());
+    let mut dp = vec![i32::MAX; cols + 1];
+    dp[cols - 1] = 1;                                     // beyond the last cell we need at least 1 health left
+    for r in (0..rows).rev() {
+        for c in (0..cols).rev() {
+            let need = dp[c].min(dp[c + 1]) - dungeon[r][c];   // health needed on entering, given the best next step
+            dp[c] = need.max(1);                          // health must always stay at least 1
+        }
+        dp[cols] = i32::MAX;                              // the sentinel column stays unreachable for the next row up
+    }
+    dp[0]
+}
+```
+:::
 
 Forward minimum sums fail here because two quantities matter at once: how much health you have accumulated and the lowest it ever dipped. A cheap start does not help if a big hit follows, and a rich path through a big hit might still be worse. Going backward, the single number "health needed from here on" captures everything the future requires, and the `max(1, ...)` clamp makes a healing cell unable to make the requirement non-positive. In general: when the constraint is about the minimum prefix of a path (never below zero), compute from the end.
 
