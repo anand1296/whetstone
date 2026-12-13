@@ -1182,3 +1182,434 @@ CREATE INDEX post_docs_doc ON post_docs USING gin (doc jsonb_path_ops);   -- ind
 - [Amazon DynamoDB: Best practices for designing and architecting](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/best-practices.html)
 
 From a shared System Design questions cheat sheet and a Backend handbook (the SQL versus NoSQL answers). I ran the SQL above on a real PostgreSQL 16 server: the relational join returned both comments, the `jsonb` query returned the title and 2 comments, the containment query `doc @> '{"tags": ["db"]}'` found the post and used the GIN index (checked in `EXPLAIN` once the table had enough rows to prefer it), and a post with an invalid shape was accepted by `jsonb` but rejected once a `CHECK (jsonb_typeof(doc->'comments') = 'array')` constraint was added. MongoDB, DynamoDB, Cassandra and Neo4j were not run; their behaviour is described from their documentation.
+
+## Two co-hosts update the nightly price at the same time from different devices and one update silently disappears: where is the concurrency gap and what are three fixes with trade-offs?
+<!--
+id: lost-update-cohost-price
+level: senior
+tags: backend, concurrency, lost update, optimistic locking, pessimistic locking, compare-and-set, etag, databases, race condition
+minutes: 28
+-->
+
+> [!PROMPT]
+> Two co-hosts update the nightly price of the same listing at the same time from different devices, and one update silently disappears. Where is the concurrency gap, and what are three fixes, with their trade-offs? Show how you would prove the bug and the fix.
+
+> [!HINT]
+> - Look at the sequence of operations each co-host's request performs. At what point does either of them see the other's change?
+> - Does a database transaction alone fix a read-modify-write that happens across two HTTP requests?
+> - For a price that is simply replaced, what does "correct" even mean when two people disagree?
+
+> [!TLDR]
+> The gap is the classic lost update: both clients read version 1 of the listing, each changes it locally, and each writes the whole record back, so the second write overwrites the first without ever knowing it existed. Nothing fails, so nobody notices. Three fixes, in order of how often they are the right answer: (1) optimistic concurrency control: store a version (or ETag) with the row and make the write conditional on it (`UPDATE ... WHERE id = ? AND version = ?`, or `If-Match` over HTTP); the loser gets a conflict, refetches and decides, or retries automatically if the change is a delta. (2) Pessimistic locking: take a row lock (`SELECT ... FOR UPDATE`) around the read-modify-write so writers queue; it fits short, contended server-side transactions but not human edit sessions, where a lock would be held while someone thinks. (3) Avoid overwriting at all: send only the fields that changed (a patch) or an operation ("set price for these nights", "increase by 5%"), apply it atomically on the server, and where two people set the same field, resolve it by an explicit rule (last write wins with an audit trail, or ask). A transaction alone does not help if the read and the write are in different requests, and plain `UPDATE ... SET price = ?` is atomic but still blind.
+
+### Where the gap is
+
+```text
+Co-host A (phone)                       Co-host B (laptop)
+GET listing  → {price: 100, v: 1}       GET listing  → {price: 100, v: 1}
+edit price to 120                       edit minimum nights to 3
+PUT whole listing {price: 120, nights: 2}
+                                        PUT whole listing {price: 100, nights: 3}   ← overwrites A's price
+```
+
+Nothing errored: both writes succeeded and the database is consistent in the narrow sense. The *application-level* invariant (every accepted change takes effect) is broken. This is why it is silent. It happens whenever the update path is:
+
+1. read the current state,
+2. change it in memory or in the client,
+3. write back the whole state,
+
+with no check that the state is still what you read. The window is as long as a human editing a form, which can be minutes, not milliseconds.
+
+Two related variants hide in the same shape: **two writers set the same field** (one price wins, the other vanishes), and **two writers change different fields** but both send the whole record (the second reverts the first writer's field, even though they did not conflict).
+
+### Fix 1: optimistic concurrency control (version check)
+
+Keep a `version` (or an `updated_at`, or a hash exposed as an `ETag`) on the row. A write must say which version it is based on, and succeeds only if that is still the current version:
+
+```sql
+UPDATE listings
+SET nightly_price = $2, min_nights = $3, version = version + 1
+WHERE id = $1 AND version = $4;     -- 0 rows updated = someone else changed it first: conflict
+```
+
+Over HTTP: return `ETag: "v7"` on `GET`, require `If-Match: "v7"` on `PUT` or `PATCH`, and answer `412 Precondition Failed` (or `409`) when it does not match; a missing header gets `428 Precondition Required`. The loser sees "this listing changed, review the update" and either re-applies or retries.
+
+**Trade-offs:** no locks held, high throughput and no deadlocks; works across requests and devices; costs a retry or a user prompt when conflicts happen, so it is best when conflicts are rare (they are, for co-hosts). A retry loop is only safe when the change is a function of the current state (a delta); for "set the price to 120" a silent retry would overwrite the other co-host's value, so the user must decide.
+
+### Fix 2: pessimistic locking (row lock)
+
+Take the lock before reading, hold it until commit:
+
+```sql
+BEGIN;
+SELECT nightly_price, min_nights FROM listings WHERE id = $1 FOR UPDATE;   -- others wait here
+UPDATE listings SET nightly_price = $2 WHERE id = $1;
+COMMIT;
+```
+
+**Trade-offs:** simple to reason about and right for short, server-side read-modify-write (counters, balances, inventory); writers queue instead of failing. But it does **not** solve the co-host case when the read and the write are separate HTTP requests: you cannot hold a database lock open across a human's edit. It also costs throughput under contention, risks deadlocks when several rows are locked in different orders, and ties up connections. Use it inside one request, with a short critical section and a consistent lock order.
+
+### Fix 3: do not overwrite; apply small atomic changes and define a conflict rule
+
+- **Send patches, not whole records.** `PATCH {nightlyPrice: 120}` from A and `PATCH {minNights: 3}` from B touch different fields, so applying both atomically on the server loses nothing. This removes the "different fields" variant entirely.
+- **Send operations.** "Increase the price by 5%" or "block these nights" commute (or can be ordered); apply them server-side with an atomic expression such as `SET price = price * 1.05`.
+- **For the same field, decide the rule explicitly:** last write wins with an audit log (acceptable for low-stakes values, but then it is a *decision*, not an accident), per-field versions so only genuinely conflicting fields conflict, or a prompt to the second writer showing the other value. Real-time collaborative tools use CRDTs or operational transformation, which is usually more than a pricing form needs.
+
+**Trade-offs:** best user experience and fewest conflicts; needs API design (fields, operations) and a deliberate conflict policy; per-field versions add bookkeeping.
+
+### Proving it with code
+
+A small store with a simulated round trip makes the interleaving visible. `saveBlind` is the bug, `saveIfVersion` is the conditional write, `update` is the optimistic retry loop for changes that depend on the current value, and `patch` applies only the fields that changed.
+
+:::nodejs
+```ts
+interface Listing {
+  id: number;
+  nightlyPrice: number;
+  minNights: number;
+  version: number;
+}
+
+const roundTrip = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+class ListingStore {
+  private readonly rows = new Map<number, Listing>();
+
+  constructor(initial: Listing) {
+    this.rows.set(initial.id, { ...initial });
+  }
+
+  async read(id: number): Promise<Listing> {
+    await roundTrip();
+    return { ...this.rows.get(id)! }; // a copy: the caller edits its own snapshot
+  }
+
+  /** The bug: writes the whole record back without checking that it is still the one we read. */
+  async saveBlind(listing: Listing): Promise<void> {
+    await roundTrip();
+    const current = this.rows.get(listing.id)!;
+    this.rows.set(listing.id, { ...listing, version: current.version + 1 });
+  }
+
+  /** Fix 1: the check and the write are one step (in SQL, UPDATE ... WHERE version = $expected). */
+  async saveIfVersion(listing: Listing, expectedVersion: number): Promise<boolean> {
+    await roundTrip();
+    const current = this.rows.get(listing.id)!;
+    if (current.version !== expectedVersion) return false; // conflict: somebody changed it since we read it
+    this.rows.set(listing.id, { ...listing, version: expectedVersion + 1 });
+    return true;
+  }
+
+  /** Optimistic retry loop for a change that is a function of the current state (a delta). */
+  async update(id: number, change: (current: Listing) => Listing, maxAttempts = 1000): Promise<Listing> {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const snapshot = await this.read(id);
+      const next = change(snapshot);
+      if (await this.saveIfVersion(next, snapshot.version)) return next;
+    }
+    throw new Error('too much contention');
+  }
+
+  /** Fix 3: apply only the fields that changed, atomically. Other fields are never touched. */
+  async patch(id: number, fields: Partial<Omit<Listing, 'id' | 'version'>>): Promise<void> {
+    await roundTrip();
+    const current = this.rows.get(id)!;
+    this.rows.set(id, { ...current, ...fields, version: current.version + 1 });
+  }
+
+  peek(id: number): Listing {
+    return { ...this.rows.get(id)! };
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.UnaryOperator;
+
+record Listing(int id, int nightlyPrice, int minNights, int version) {
+    Listing withPrice(int price) { return new Listing(id, price, minNights, version); }
+    Listing withMinNights(int nights) { return new Listing(id, nightlyPrice, nights, version); }
+}
+
+/** A change to some fields only; null means "leave this field alone". */
+record Patch(Integer nightlyPrice, Integer minNights) {}
+
+final class ListingStore {
+    private final ConcurrentHashMap<Integer, Listing> rows = new ConcurrentHashMap<>();
+
+    ListingStore(Listing initial) { rows.put(initial.id(), initial); }
+
+    private static void roundTrip() { try { Thread.sleep(1); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } } // stands in for a network call
+
+    Listing read(int id) {
+        roundTrip();
+        return rows.get(id); // records are immutable: the caller edits its own snapshot
+    }
+
+    /** The bug: writes the whole record back without checking that it is still the one we read. */
+    void saveBlind(Listing listing) {
+        roundTrip();
+        rows.compute(listing.id(), (id, current) -> new Listing(id, listing.nightlyPrice(), listing.minNights(), current.version() + 1));
+    }
+
+    /** Fix 1: the check and the write are one atomic step (in SQL, UPDATE ... WHERE version = ?). */
+    boolean saveIfVersion(Listing listing, int expectedVersion) {
+        roundTrip();
+        AtomicBoolean saved = new AtomicBoolean();
+        rows.compute(listing.id(), (id, current) -> {
+            if (current.version() != expectedVersion) return current; // conflict: somebody changed it since we read it
+            saved.set(true);
+            return new Listing(id, listing.nightlyPrice(), listing.minNights(), expectedVersion + 1);
+        });
+        return saved.get();
+    }
+
+    /** Optimistic retry loop for a change that is a function of the current state (a delta). */
+    Listing update(int id, UnaryOperator<Listing> change, int maxAttempts) {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            Listing snapshot = read(id);
+            Listing next = change.apply(snapshot);
+            if (saveIfVersion(next, snapshot.version())) return next;
+        }
+        throw new IllegalStateException("too much contention");
+    }
+
+    /** Fix 3: apply only the fields that changed, atomically. Other fields are never touched. */
+    void patch(int id, Patch fields) {
+        roundTrip();
+        rows.compute(id, (k, c) -> new Listing(k, fields.nightlyPrice() != null ? fields.nightlyPrice() : c.nightlyPrice(),
+            fields.minNights() != null ? fields.minNights() : c.minNights(), c.version() + 1));
+    }
+
+    Listing peek(int id) { return rows.get(id); }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+type Listing struct {
+	ID           int
+	NightlyPrice int
+	MinNights    int
+	Version      int
+}
+
+// Patch changes some fields only; a nil field is left alone.
+type Patch struct{ NightlyPrice, MinNights *int }
+
+type ListingStore struct {
+	mu   sync.Mutex
+	rows map[int]Listing
+}
+
+func NewListingStore(initial Listing) *ListingStore {
+	return &ListingStore{rows: map[int]Listing{initial.ID: initial}}
+}
+
+func roundTrip() { time.Sleep(time.Millisecond) } // stands in for a network call
+
+func (s *ListingStore) Read(id int) Listing {
+	roundTrip()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rows[id] // a struct value: the caller edits its own copy
+}
+
+// SaveBlind is the bug: it writes the whole record back without checking that it is still the one we read.
+func (s *ListingStore) SaveBlind(l Listing) {
+	roundTrip()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l.Version = s.rows[l.ID].Version + 1
+	s.rows[l.ID] = l
+}
+
+// SaveIfVersion is fix 1: the check and the write are one atomic step (in SQL, UPDATE ... WHERE version = $expected).
+func (s *ListingStore) SaveIfVersion(l Listing, expectedVersion int) bool {
+	roundTrip()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rows[l.ID].Version != expectedVersion {
+		return false // conflict: somebody changed it since we read it
+	}
+	l.Version = expectedVersion + 1
+	s.rows[l.ID] = l
+	return true
+}
+
+var ErrContention = errors.New("too much contention")
+
+// Update is an optimistic retry loop for a change that is a function of the current state (a delta).
+func (s *ListingStore) Update(id int, change func(Listing) Listing, maxAttempts int) (Listing, error) {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		snapshot := s.Read(id)
+		next := change(snapshot)
+		if s.SaveIfVersion(next, snapshot.Version) {
+			return next, nil
+		}
+	}
+	return Listing{}, ErrContention
+}
+
+// ApplyPatch is fix 3: it applies only the fields that changed, atomically. Other fields are never touched.
+func (s *ListingStore) ApplyPatch(id int, p Patch) {
+	roundTrip()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.rows[id]
+	if p.NightlyPrice != nil {
+		l.NightlyPrice = *p.NightlyPrice
+	}
+	if p.MinNights != nil {
+		l.MinNights = *p.MinNights
+	}
+	l.Version++
+	s.rows[id] = l
+}
+
+func (s *ListingStore) Peek(id int) Listing {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rows[id]
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Listing {
+    id: u32,
+    nightly_price: i64,
+    min_nights: i64,
+    version: u32,
+}
+
+/// A change to some fields only; None means "leave this field alone".
+#[derive(Default)]
+struct Patch {
+    nightly_price: Option<i64>,
+    min_nights: Option<i64>,
+}
+
+struct ListingStore {
+    rows: Mutex<HashMap<u32, Listing>>,
+}
+
+fn round_trip() {
+    thread::sleep(Duration::from_millis(1)); // stands in for a network call
+}
+
+impl ListingStore {
+    fn new(initial: Listing) -> Self {
+        Self { rows: Mutex::new(HashMap::from([(initial.id, initial)])) }
+    }
+
+    fn read(&self, id: u32) -> Listing {
+        round_trip();
+        self.rows.lock().unwrap()[&id] // Listing is Copy: the caller edits its own snapshot
+    }
+
+    /// The bug: writes the whole record back without checking that it is still the one we read.
+    fn save_blind(&self, mut listing: Listing) {
+        round_trip();
+        let mut rows = self.rows.lock().unwrap();
+        listing.version = rows[&listing.id].version + 1;
+        rows.insert(listing.id, listing);
+    }
+
+    /// Fix 1: the check and the write are one atomic step (in SQL, UPDATE ... WHERE version = $expected).
+    fn save_if_version(&self, mut listing: Listing, expected_version: u32) -> bool {
+        round_trip();
+        let mut rows = self.rows.lock().unwrap();
+        if rows[&listing.id].version != expected_version {
+            return false; // conflict: somebody changed it since we read it
+        }
+        listing.version = expected_version + 1;
+        rows.insert(listing.id, listing);
+        true
+    }
+
+    /// Optimistic retry loop for a change that is a function of the current state (a delta).
+    fn update(&self, id: u32, change: impl Fn(Listing) -> Listing, max_attempts: u32) -> Result<Listing, &'static str> {
+        for _ in 0..max_attempts {
+            let snapshot = self.read(id);
+            let next = change(snapshot);
+            if self.save_if_version(next, snapshot.version) {
+                return Ok(next);
+            }
+        }
+        Err("too much contention")
+    }
+
+    /// Fix 3: apply only the fields that changed, atomically. Other fields are never touched.
+    fn apply_patch(&self, id: u32, patch: Patch) {
+        round_trip();
+        let mut rows = self.rows.lock().unwrap();
+        let listing = rows.get_mut(&id).unwrap();
+        if let Some(price) = patch.nightly_price {
+            listing.nightly_price = price;
+        }
+        if let Some(nights) = patch.min_nights {
+            listing.min_nights = nights;
+        }
+        listing.version += 1;
+    }
+
+    fn peek(&self, id: u32) -> Listing {
+        self.rows.lock().unwrap()[&id]
+    }
+}
+```
+:::
+
+In the tests, two co-hosts edit different fields at the same time. With `saveBlind` one edit is lost; with `patch` both survive. With `update`, twenty concurrent "add 5 to the price" operations always end at the initial price plus 100, while the same twenty with read, then `saveBlind`, lose most of them.
+
+### Choosing between them
+
+| Situation | Best fit |
+|---|---|
+| Humans editing forms in separate requests | Optimistic version check (ETag) plus patches |
+| Short server-side read-modify-write of a hot row (counters, stock) | Atomic SQL expression, or row lock, or optimistic with retry |
+| Same field edited by two people | Conflict rule: ask, or last write wins with audit |
+| Many fields, rarely in conflict | Patches or per-field versions |
+| Cross-service updates | Version checks with idempotent retries, not distributed locks |
+
+### Edge cases
+
+- **Increment vs set:** "add 5" can be retried safely; "set to 120" cannot be retried blindly.
+- **Time-based tokens:** `updated_at` timestamps can collide at low resolution; prefer an integer version or a content hash.
+- **Caches and read replicas:** a client that reads a stale replica sends a stale version and gets a conflict. That is correct behaviour; read the version from the primary (or the response of the last write) when about to edit.
+- **Audit:** log who changed what and from which version; it turns "a price vanished" into a five-minute investigation.
+- **Same-user, two tabs:** the same bug; version checks catch it too.
+
+### Follow-ups
+
+- **"Is `UPDATE listings SET price = 120 WHERE id = 1` safe?"** It is atomic, but it is a blind write: it cannot notice that someone else changed the price from what you saw. Atomicity is not the same as having seen the latest state.
+- **"Would SERIALIZABLE isolation fix it?"** Only if the read and the write are in one transaction. Across two requests there is no transaction spanning them; you need an application-level check.
+- **"What about Redis or a document store?"** Same ideas: `WATCH/MULTI`, Lua scripts or compare-and-set on a version field; document stores expose revision ids or `_rev` for the same purpose.
+- **"How would you detect that this is happening in production?"** Count conditional-write failures (they are your conflict rate), and audit-log diffs where one write reverts a field it did not intend to change.
+
+### References
+
+- PostgreSQL documentation: explicit locking (`SELECT ... FOR UPDATE`) and transaction isolation levels.
+- RFC 9110: conditional requests (`ETag`, `If-Match`, `412 Precondition Failed`) and RFC 6585 (`428 Precondition Required`).
+- Martin Kleppmann, *Designing Data-Intensive Applications*, chapter on transactions: lost updates, write skew, compare-and-set.
+
+This is one of a set of Airbnb system design and backend questions a reader shared. The SQL is written for PostgreSQL but I did not run it here, so treat it as a sketch to check against your version. The store code was run in all four languages: the blind overwrite lost updates every time, the version-checked retry loop never did, and the patch kept both co-hosts' edits.
