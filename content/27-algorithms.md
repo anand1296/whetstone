@@ -30,6 +30,7 @@ minutes: 30
 
 ### Step 1: brute force
 
+:::nodejs
 ```ts
 function bruteForce(a: number[], i = 0, j = a.length - 1): number {
   if (i > j) return 0;
@@ -39,11 +40,59 @@ function bruteForce(a: number[], i = 0, j = a.length - 1): number {
   return Math.max(takeLeft, takeRight);
 }
 ```
+:::
+
+:::java
+```java
+final class BruteForce {
+    static long bruteForce(int[] a) { return bruteForce(a, 0, a.length - 1); }
+
+    static long bruteForce(int[] a, int i, int j) {
+        if (i > j) return 0;
+        long total = 0;
+        for (int k = i; k <= j; k++) total += a[k];
+        long takeLeft = a[i] + (total - a[i] - bruteForce(a, i + 1, j));    // opponent gets the best of the rest
+        long takeRight = a[j] + (total - a[j] - bruteForce(a, i, j - 1));
+        return Math.max(takeLeft, takeRight);
+    }
+}
+```
+:::
+
+:::go
+```go
+func bruteForce(a []int, i, j int) int {
+	if i > j {
+		return 0
+	}
+	total := 0
+	for _, x := range a[i : j+1] {
+		total += x
+	}
+	takeLeft := a[i] + (total - a[i] - bruteForce(a, i+1, j)) // opponent gets the best of the rest
+	takeRight := a[j] + (total - a[j] - bruteForce(a, i, j-1))
+	return max(takeLeft, takeRight)
+}
+```
+:::
+
+:::rust
+```rust
+fn brute_force(a: &[i64], i: usize, j: isize) -> i64 {
+    if (i as isize) > j { return 0; }
+    let total: i64 = a[i..=j as usize].iter().sum();
+    let take_left = a[i] + (total - a[i] - brute_force(a, i + 1, j));          // opponent gets the best of the rest
+    let take_right = a[j as usize] + (total - a[j as usize] - brute_force(a, i, j - 1));
+    take_left.max(take_right)
+}
+```
+:::
 
 Each call makes two more, so the time is O(2^n). The same `(i, j)` subarrays are solved again and again, which is the signal for dynamic programming.
 
 ### Step 2: memoize
 
+:::nodejs
 ```ts
 function memo(a: number[]): number {
   const n = a.length;
@@ -67,6 +116,93 @@ function memo(a: number[]): number {
   return best(0, n - 1);
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashMap;
+import java.util.Map;
+
+final class Memo {
+    static long memo(int[] a) {
+        int n = a.length;
+        Map<Integer, Long> cache = new HashMap<>();
+        long[] prefix = new long[n + 1];
+        for (int k = 0; k < n; k++) prefix[k + 1] = prefix[k] + a[k];
+        return best(a, prefix, cache, 0, n - 1, n);
+    }
+
+    private static long sum(long[] prefix, int i, int j) { return prefix[j + 1] - prefix[i]; }     // O(1) range sum
+
+    private static long best(int[] a, long[] prefix, Map<Integer, Long> cache, int i, int j, int n) {
+        if (i > j) return 0;
+        int key = i * n + j;
+        Long hit = cache.get(key);
+        if (hit != null) return hit;
+        long result = Math.max(
+            a[i] + sum(prefix, i + 1, j) - best(a, prefix, cache, i + 1, j, n),
+            a[j] + sum(prefix, i, j - 1) - best(a, prefix, cache, i, j - 1, n));
+        cache.put(key, result);
+        return result;
+    }
+}
+```
+:::
+
+:::go
+```go
+func memo(a []int) int {
+	n := len(a)
+	cache := map[int]int{}
+	prefix := make([]int, n+1)
+	for i, x := range a {
+		prefix[i+1] = prefix[i] + x
+	}
+	sum := func(i, j int) int { return prefix[j+1] - prefix[i] } // O(1) range sum
+
+	var best func(i, j int) int
+	best = func(i, j int) int {
+		if i > j {
+			return 0
+		}
+		key := i*n + j
+		if hit, ok := cache[key]; ok {
+			return hit
+		}
+		result := max(
+			a[i]+sum(i+1, j)-best(i+1, j),
+			a[j]+sum(i, j-1)-best(i, j-1),
+		)
+		cache[key] = result
+		return result
+	}
+	return best(0, n-1)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+fn memo(a: &[i64]) -> i64 {
+    let n = a.len();
+    let mut prefix = vec![0i64];
+    for x in a { prefix.push(prefix.last().unwrap() + x); }
+    let sum = |i: usize, j: isize| prefix[(j + 1) as usize] - prefix[i];       // O(1) range sum
+
+    fn best(a: &[i64], sum: &dyn Fn(usize, isize) -> i64, cache: &mut HashMap<(usize, isize), i64>, i: usize, j: isize) -> i64 {
+        if (i as isize) > j { return 0; }
+        if let Some(&hit) = cache.get(&(i, j)) { return hit; }
+        let result = (a[i] + sum(i + 1, j) - best(a, sum, cache, i + 1, j))
+            .max(a[j as usize] + sum(i, j - 1) - best(a, sum, cache, i, j - 1));
+        cache.insert((i, j), result);
+        result
+    }
+    best(a, &sum, &mut HashMap::new(), 0, n as isize - 1)
+}
+```
+:::
 
 O(n squared) time and space. A prefix-sum array makes each range sum O(1).
 
@@ -74,6 +210,7 @@ O(n squared) time and space. A prefix-sum array makes each range sum O(1).
 
 Let `d(i, j)` be the best *difference* (mine minus the opponent's) the player to move can force on `a[i..j]`. Taking the left end gives `a[i]` and then the opponent faces `d(i+1, j)`, so my difference is `a[i] - d(i+1, j)`.
 
+:::nodejs
 ```ts
 function optimalStrategy(a: number[]): { first: number; diff: number } {
   const n = a.length;
@@ -95,6 +232,95 @@ function optimalStrategy(a: number[]): { first: number; diff: number } {
 optimalStrategy([8, 15, 3, 7]);          // { first: 22, diff: 11 }
 optimalStrategy([20, 30, 2, 2, 2, 10]);  // { first: 42, diff: 18 }
 ```
+:::
+
+:::java
+```java
+record Outcome(long first, long diff) {}
+
+final class OptimalStrategy {
+    static Outcome optimalStrategy(int[] a) {
+        int n = a.length;
+        if (n == 0) return new Outcome(0, 0);
+        long[] dp = new long[n];                              // intervals of length 1: d(i, i) = a[i]
+        for (int i = 0; i < n; i++) dp[i] = a[i];
+        for (int len = 2; len <= n; len++) {
+            long[] next = new long[n - len + 1];
+            for (int i = 0; i + len - 1 < n; i++) {
+                int j = i + len - 1;
+                next[i] = Math.max(a[i] - dp[i + 1], a[j] - dp[i]);   // dp[i+1] is d(i+1, j), dp[i] is d(i, j-1)
+            }
+            dp = next;                                        // only the previous length is needed: O(n) space
+        }
+        long diff = dp[0];
+        long total = 0;
+        for (int x : a) total += x;
+        return new Outcome((total + diff) / 2, diff);         // first + second = total, first - second = diff
+    }
+}
+
+// OptimalStrategy.optimalStrategy(new int[]{8, 15, 3, 7});           // Outcome[first=22, diff=11]
+// OptimalStrategy.optimalStrategy(new int[]{20, 30, 2, 2, 2, 10});   // Outcome[first=42, diff=18]
+```
+:::
+
+:::go
+```go
+type Outcome struct{ First, Diff int }
+
+func optimalStrategy(a []int) Outcome {
+	n := len(a)
+	if n == 0 {
+		return Outcome{}
+	}
+	dp := append([]int(nil), a...) // intervals of length 1: d(i, i) = a[i]
+	for length := 2; length <= n; length++ {
+		next := make([]int, n-length+1)
+		for i := 0; i+length-1 < n; i++ {
+			j := i + length - 1
+			next[i] = max(a[i]-dp[i+1], a[j]-dp[i]) // dp[i+1] is d(i+1, j), dp[i] is d(i, j-1)
+		}
+		dp = next // only the previous length is needed: O(n) space
+	}
+	diff := dp[0]
+	total := 0
+	for _, x := range a {
+		total += x
+	}
+	return Outcome{(total + diff) / 2, diff} // first + second = total, first - second = diff
+}
+
+// optimalStrategy([]int{8, 15, 3, 7})          // {First: 22, Diff: 11}
+// optimalStrategy([]int{20, 30, 2, 2, 2, 10})  // {First: 42, Diff: 18}
+```
+:::
+
+:::rust
+```rust
+#[derive(Debug, PartialEq)]
+struct Outcome { first: i64, diff: i64 }
+
+fn optimal_strategy(a: &[i64]) -> Outcome {
+    let n = a.len();
+    if n == 0 { return Outcome { first: 0, diff: 0 }; }
+    let mut dp = a.to_vec();                                  // intervals of length 1: d(i, i) = a[i]
+    for len in 2..=n {
+        let mut next = vec![0; n - len + 1];
+        for i in 0..=n - len {
+            let j = i + len - 1;
+            next[i] = (a[i] - dp[i + 1]).max(a[j] - dp[i]);   // dp[i+1] is d(i+1, j), dp[i] is d(i, j-1)
+        }
+        dp = next;                                            // only the previous length is needed: O(n) space
+    }
+    let diff = dp[0];
+    let total: i64 = a.iter().sum();
+    Outcome { first: (total + diff) / 2, diff }               // first + second = total, first - second = diff
+}
+
+// optimal_strategy(&[8, 15, 3, 7])           // Outcome { first: 22, diff: 11 }
+// optimal_strategy(&[20, 30, 2, 2, 2, 10])   // Outcome { first: 42, diff: 18 }
+```
+:::
 
 Time O(n squared), space O(n) with the rolling array. If the sum can be odd, `(total + diff) / 2` is still an integer because `total` and `diff` have the same parity.
 
@@ -109,6 +335,7 @@ Time O(n squared), space O(n) with the rolling array. If the sum can be odd, `(t
 
 Keep the full table (`d[i][j]`) and replay: at each turn compare `a[i] - d[i+1][j]` with `a[j] - d[i][j-1]` and take the larger side.
 
+:::nodejs
 ```ts
 let i = 0, j = n - 1, turn = 0;
 while (i <= j) {
@@ -118,6 +345,70 @@ while (i <= j) {
   turn ^= 1;
 }
 ```
+:::
+
+:::java
+```java
+final class Replay {
+    // d[i][j] = best score difference the player to move can force on a[i..j]
+    static long[] scores(int[] a, long[][] d) {
+        int n = a.length;
+        long[] scores = new long[2];
+        int i = 0, j = n - 1, turn = 0;
+        while (i <= j) {
+            long left = i == j ? a[i] : a[i] - d[i + 1][j];
+            long right = i == j ? a[j] : a[j] - d[i][j - 1];
+            if (left >= right) { scores[turn] += a[i]; i++; } else { scores[turn] += a[j]; j--; }
+            turn ^= 1;
+        }
+        return scores;
+    }
+}
+```
+:::
+
+:::go
+```go
+// d[i][j] = best score difference the player to move can force on a[i..j]
+func replay(a []int, d [][]int) [2]int {
+	var scores [2]int
+	i, j, turn := 0, len(a)-1, 0
+	for i <= j {
+		left, right := a[i], a[j]
+		if i != j {
+			left, right = a[i]-d[i+1][j], a[j]-d[i][j-1]
+		}
+		if left >= right {
+			scores[turn] += a[i]
+			i++
+		} else {
+			scores[turn] += a[j]
+			j--
+		}
+		turn ^= 1
+	}
+	return scores
+}
+```
+:::
+
+:::rust
+```rust
+// d[i][j] = best score difference the player to move can force on a[i..=j]
+fn replay(a: &[i64], d: &[Vec<i64>]) -> [i64; 2] {
+    let mut scores = [0i64; 2];
+    let (mut i, mut j, mut turn) = (0usize, a.len() as isize - 1, 0usize);
+    while (i as isize) <= j {
+        let ju = j as usize;
+        let left = if i == ju { a[i] } else { a[i] - d[i + 1][ju] };
+        let right = if i == ju { a[ju] } else { a[ju] - d[i][ju - 1] };
+        if left >= right { scores[turn] += a[i]; i += 1; } else { scores[turn] += a[ju]; j -= 1; }
+        turn ^= 1;
+    }
+    scores
+}
+```
+:::
 
 For `[8, 15, 3, 7]` this plays: first takes 7, second takes 8 (or 3), and so on, ending with 22 and 11.
 
@@ -157,6 +448,7 @@ minutes: 35
 
 ### Step 1: reduce to net balances
 
+:::nodejs
 ```ts
 function balances(expenses: { payer: number; shares: Map<number, number> }[], n: number): number[] {
   const bal = new Array<number>(n).fill(0);
@@ -169,11 +461,74 @@ function balances(expenses: { payer: number; shares: Map<number, number> }[], n:
   return bal;                      // positive: is owed money; negative: owes money; the sum is 0
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Map;
+import java.util.List;
+
+record Expense(int payer, Map<Integer, Long> shares) {}
+
+final class Balances {
+    static long[] balances(List<Expense> expenses, int n) {
+        long[] bal = new long[n];
+        for (Expense e : expenses) {
+            for (Map.Entry<Integer, Long> s : e.shares().entrySet()) {
+                bal[e.payer()] += s.getValue();      // the payer fronted every share
+                bal[s.getKey()] -= s.getValue();     // each person owes their own share
+            }
+        }
+        return bal;                                   // positive: is owed money; negative: owes money; the sum is 0
+    }
+}
+```
+:::
+
+:::go
+```go
+type Expense struct {
+	Payer  int
+	Shares map[int]int64
+}
+
+func balances(expenses []Expense, n int) []int64 {
+	bal := make([]int64, n)
+	for _, e := range expenses {
+		for user, share := range e.Shares {
+			bal[e.Payer] += share // the payer fronted every share
+			bal[user] -= share    // each person owes their own share
+		}
+	}
+	return bal // positive: is owed money; negative: owes money; the sum is 0
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+struct Expense { payer: usize, shares: HashMap<usize, i64> }
+
+fn balances(expenses: &[Expense], n: usize) -> Vec<i64> {
+    let mut bal = vec![0i64; n];
+    for e in expenses {
+        for (&user, &share) in &e.shares {
+            bal[e.payer] += share;      // the payer fronted every share
+            bal[user] -= share;         // each person owes their own share
+        }
+    }
+    bal                                  // positive: is owed money; negative: owes money; the sum is 0
+}
+```
+:::
 
 Use integers (the smallest currency unit), never floats. Balances of zero drop out of the problem.
 
 ### Step 2: the greedy answer (at most n - 1 payments)
 
+:::nodejs
 ```ts
 type Tx = { from: number; to: number; amount: number };
 
@@ -193,6 +548,112 @@ function greedySettle(bal: number[]): Tx[] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Comparator;
+
+record Tx(int from, int to, long amount) {}
+
+final class Greedy {
+    private static final class P { final int i; long b; P(int i, long b) { this.i = i; this.b = b; } }
+
+    static List<Tx> greedySettle(long[] bal) {
+        List<P> creditors = new ArrayList<>(), debtors = new ArrayList<>();
+        for (int i = 0; i < bal.length; i++) {
+            if (bal[i] > 0) creditors.add(new P(i, bal[i]));
+            if (bal[i] < 0) debtors.add(new P(i, -bal[i]));
+        }
+        creditors.sort(Comparator.comparingLong((P p) -> p.b).reversed());
+        debtors.sort(Comparator.comparingLong((P p) -> p.b).reversed());
+        List<Tx> out = new ArrayList<>();
+        int c = 0, d = 0;
+        while (c < creditors.size() && d < debtors.size()) {
+            long amount = Math.min(creditors.get(c).b, debtors.get(d).b);
+            out.add(new Tx(debtors.get(d).i, creditors.get(c).i, amount));
+            creditors.get(c).b -= amount;
+            debtors.get(d).b -= amount;
+            if (creditors.get(c).b == 0) c++;     // each payment finishes at least one person,
+            if (debtors.get(d).b == 0) d++;       // and the last one finishes two: at most n - 1 payments
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "sort"
+
+type Tx struct {
+	From, To int
+	Amount   int64
+}
+
+type person struct {
+	i int
+	b int64
+}
+
+func greedySettle(bal []int64) []Tx {
+	var creditors, debtors []person
+	for i, b := range bal {
+		if b > 0 {
+			creditors = append(creditors, person{i, b})
+		}
+		if b < 0 {
+			debtors = append(debtors, person{i, -b})
+		}
+	}
+	byBalance := func(p []person) { sort.SliceStable(p, func(x, y int) bool { return p[x].b > p[y].b }) }
+	byBalance(creditors)
+	byBalance(debtors)
+	var out []Tx
+	c, d := 0, 0
+	for c < len(creditors) && d < len(debtors) {
+		amount := min(creditors[c].b, debtors[d].b)
+		out = append(out, Tx{debtors[d].i, creditors[c].i, amount})
+		creditors[c].b -= amount
+		debtors[d].b -= amount
+		if creditors[c].b == 0 { // each payment finishes at least one person,
+			c++
+		}
+		if debtors[d].b == 0 { // and the last one finishes two: at most n - 1 payments
+			d++
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+#[derive(Debug, Clone)]
+struct Tx { from: usize, to: usize, amount: i64 }
+
+fn greedy_settle(bal: &[i64]) -> Vec<Tx> {
+    let mut creditors: Vec<(usize, i64)> = bal.iter().enumerate().filter(|(_, &b)| b > 0).map(|(i, &b)| (i, b)).collect();
+    let mut debtors: Vec<(usize, i64)> = bal.iter().enumerate().filter(|(_, &b)| b < 0).map(|(i, &b)| (i, -b)).collect();
+    creditors.sort_by(|x, y| y.1.cmp(&x.1));
+    debtors.sort_by(|x, y| y.1.cmp(&x.1));
+    let mut out = vec![];
+    let (mut c, mut d) = (0, 0);
+    while c < creditors.len() && d < debtors.len() {
+        let amount = creditors[c].1.min(debtors[d].1);
+        out.push(Tx { from: debtors[d].0, to: creditors[c].0, amount });
+        creditors[c].1 -= amount;
+        debtors[d].1 -= amount;
+        if creditors[c].1 == 0 { c += 1; }     // each payment finishes at least one person,
+        if debtors[d].1 == 0 { d += 1; }       // and the last one finishes two: at most n - 1 payments
+    }
+    out
+}
+```
+:::
 
 Every payment clears at least one person, and the final one clears two, so with `n` people who have non-zero balances you make at most `n - 1` payments. It is simple and fast (O(n log n)), and it often finds the best answer, but not always.
 
@@ -206,6 +667,7 @@ The rule that explains it: a set of `k` people with a zero total can settle amon
 
 Settle the first unsettled person against someone of the opposite sign, pass their whole balance on to that person, and recurse. Try each choice and keep the best.
 
+:::nodejs
 ```ts
 function settleMin(balance: number[]): Tx[] {
   const people = balance.map((b, i) => ({ i, b })).filter((p) => p.b !== 0);
@@ -238,6 +700,146 @@ function settleMin(balance: number[]): Tx[] {
   return best ?? [];
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashSet;
+import java.util.Set;
+
+final class Exact {
+    private final int[] who;
+    private final long[] b;
+    private List<Tx> best = null;
+    private final List<Tx> path = new ArrayList<>();
+
+    private Exact(long[] balance) {
+        List<Integer> people = new ArrayList<>();
+        for (int i = 0; i < balance.length; i++) if (balance[i] != 0) people.add(i);
+        who = people.stream().mapToInt(Integer::intValue).toArray();
+        b = people.stream().mapToLong(i -> balance[i]).toArray();
+    }
+
+    static List<Tx> settleMin(long[] balance) {
+        Exact e = new Exact(balance);
+        e.go(0);
+        return e.best == null ? List.of() : e.best;
+    }
+
+    private void go(int s) {
+        while (s < b.length && b[s] == 0) s++;
+        if (best != null && path.size() >= best.size()) return;            // prune: cannot beat the best found so far
+        if (s == b.length) { best = new ArrayList<>(path); return; }
+        Set<Long> tried = new HashSet<>();
+        for (int k = s + 1; k < b.length; k++) {
+            if (b[k] * b[s] >= 0 || !tried.add(b[k])) continue;            // opposite signs only; skip duplicate balances
+            long amount = Math.abs(b[s]);                                  // s settles its whole balance with k
+            int debtor = b[s] < 0 ? s : k, creditor = b[s] < 0 ? k : s;
+            path.add(new Tx(who[debtor], who[creditor], amount));
+            long saveS = b[s], saveK = b[k];
+            b[k] += b[s];
+            b[s] = 0;
+            go(s + 1);
+            b[s] = saveS; b[k] = saveK;
+            path.remove(path.size() - 1);
+        }
+    }
+}
+```
+:::
+
+:::go
+```go
+func settleMin(balance []int64) []Tx {
+	var who []int
+	var b []int64
+	for i, x := range balance {
+		if x != 0 {
+			who, b = append(who, i), append(b, x)
+		}
+	}
+	var best []Tx
+	found := false
+	var path []Tx
+
+	var run func(s int)
+	run = func(s int) {
+		for s < len(b) && b[s] == 0 {
+			s++
+		}
+		if found && len(path) >= len(best) { // prune: cannot beat the best found so far
+			return
+		}
+		if s == len(b) {
+			best, found = append([]Tx(nil), path...), true
+			return
+		}
+		tried := map[int64]bool{}
+		for k := s + 1; k < len(b); k++ {
+			if b[k]*b[s] >= 0 || tried[b[k]] { // opposite signs only; skip duplicate balances
+				continue
+			}
+			tried[b[k]] = true
+			amount := b[s] // s settles its whole balance with k
+			if amount < 0 {
+				amount = -amount
+			}
+			debtor, creditor := k, s
+			if b[s] < 0 {
+				debtor, creditor = s, k
+			}
+			path = append(path, Tx{who[debtor], who[creditor], amount})
+			saveS, saveK := b[s], b[k]
+			b[k] += b[s]
+			b[s] = 0
+			run(s + 1)
+			b[s], b[k] = saveS, saveK
+			path = path[:len(path)-1]
+		}
+	}
+	run(0)
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashSet;
+
+struct Exact { who: Vec<usize>, b: Vec<i64>, best: Option<Vec<Tx>>, path: Vec<Tx> }
+
+impl Exact {
+    fn go(&mut self, mut s: usize) {
+        while s < self.b.len() && self.b[s] == 0 { s += 1; }
+        if self.best.as_ref().is_some_and(|best| self.path.len() >= best.len()) { return; }   // prune: cannot beat the best found so far
+        if s == self.b.len() { self.best = Some(self.path.clone()); return; }
+        let mut tried = HashSet::new();
+        for k in s + 1..self.b.len() {
+            if self.b[k] * self.b[s] >= 0 || !tried.insert(self.b[k]) { continue; }          // opposite signs only; skip duplicate balances
+            let amount = self.b[s].abs();                                                   // s settles its whole balance with k
+            let (debtor, creditor) = if self.b[s] < 0 { (s, k) } else { (k, s) };
+            self.path.push(Tx { from: self.who[debtor], to: self.who[creditor], amount });
+            let (save_s, save_k) = (self.b[s], self.b[k]);
+            self.b[k] += self.b[s];
+            self.b[s] = 0;
+            self.go(s + 1);
+            self.b[s] = save_s;
+            self.b[k] = save_k;
+            self.path.pop();
+        }
+    }
+}
+
+fn settle_min(balance: &[i64]) -> Vec<Tx> {
+    let who: Vec<usize> = (0..balance.len()).filter(|&i| balance[i] != 0).collect();
+    let b = who.iter().map(|&i| balance[i]).collect();
+    let mut e = Exact { who, b, best: None, path: vec![] };
+    e.go(0);
+    e.best.unwrap_or_default()
+}
+```
+:::
 
 The payment amount is the whole balance of the person being settled, so an intermediate person may receive more than they are owed and pass the rest on in a later payment; the **count** is the minimum and the balances all end at zero (I applied the payments and checked). If you want each payment capped at what the debtor owes, post-process, or use the greedy form inside each zero-sum group once you have found the groups.
 
@@ -247,6 +849,7 @@ I ran this against a bitmask DP on 300 random groups of 2 to 9 people: the count
 
 For `n` non-zero balances, let `sum[mask]` be the total of the people in `mask`, and `dp[mask]` the maximum number of disjoint zero-sum groups inside `mask`. Adding one more person either completes a zero-sum group or not.
 
+:::nodejs
 ```ts
 function minTransactions(bal: number[]): number {
   const v = bal.filter((b) => b !== 0);
@@ -267,6 +870,95 @@ function minTransactions(bal: number[]): number {
   return n - dp[full];
 }
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class Bitmask {
+    static int minTransactions(long[] bal) {
+        long[] v = Arrays.stream(bal).filter(b -> b != 0).toArray();
+        int n = v.length;
+        if (n == 0) return 0;
+        int full = (1 << n) - 1;
+        long[] sum = new long[1 << n];
+        for (int m = 1; m <= full; m++) {
+            int low = m & -m;                                              // lowest set bit
+            sum[m] = sum[m ^ low] + v[Integer.numberOfTrailingZeros(low)]; // add that person's balance
+        }
+        int[] dp = new int[1 << n];
+        for (int m = 1; m <= full; m++) {
+            int best = 0;
+            for (int i = 0; i < n; i++) if ((m & (1 << i)) != 0) best = Math.max(best, dp[m ^ (1 << i)]);
+            dp[m] = best + (sum[m] == 0 ? 1 : 0);                          // if the whole mask sums to zero, it closes a group
+        }
+        return n - dp[full];
+    }
+}
+```
+:::
+
+:::go
+```go
+import "math/bits"
+
+func minTransactions(bal []int64) int {
+	var v []int64
+	for _, b := range bal {
+		if b != 0 {
+			v = append(v, b)
+		}
+	}
+	n := len(v)
+	if n == 0 {
+		return 0
+	}
+	full := (1 << n) - 1
+	sum := make([]int64, 1<<n)
+	for m := 1; m <= full; m++ {
+		low := m & -m                                    // lowest set bit
+		sum[m] = sum[m^low] + v[bits.TrailingZeros(uint(low))] // add that person's balance
+	}
+	dp := make([]int, 1<<n)
+	for m := 1; m <= full; m++ {
+		best := 0
+		for i := 0; i < n; i++ {
+			if m&(1<<i) != 0 {
+				best = max(best, dp[m^(1<<i)])
+			}
+		}
+		dp[m] = best
+		if sum[m] == 0 { // if the whole mask sums to zero, it closes a group
+			dp[m]++
+		}
+	}
+	return n - dp[full]
+}
+```
+:::
+
+:::rust
+```rust
+fn min_transactions(bal: &[i64]) -> usize {
+    let v: Vec<i64> = bal.iter().copied().filter(|&b| b != 0).collect();
+    let n = v.len();
+    if n == 0 { return 0; }
+    let full = (1usize << n) - 1;
+    let mut sum = vec![0i64; 1 << n];
+    for m in 1..=full {
+        let low = m & m.wrapping_neg();                        // lowest set bit
+        sum[m] = sum[m ^ low] + v[low.trailing_zeros() as usize];   // add that person's balance
+    }
+    let mut dp = vec![0usize; 1 << n];
+    for m in 1..=full {
+        let best = (0..n).filter(|i| m & (1 << i) != 0).map(|i| dp[m ^ (1 << i)]).max().unwrap_or(0);
+        dp[m] = best + usize::from(sum[m] == 0);               // if the whole mask sums to zero, it closes a group
+    }
+    n - dp[full]
+}
+```
+:::
 
 Time O(2^n * n), memory O(2^n), practical up to roughly 20 people. It returns the **count**; to get actual payments, find the groups (follow the DP choices) and settle each group greedily with `k - 1` payments.
 
@@ -310,6 +1002,7 @@ minutes: 15
 
 ### The two-pass solution
 
+:::nodejs
 ```ts
 function firstUniqueChar(s: string): string | null {
   const counts = new Map<string, number>();
@@ -324,6 +1017,73 @@ firstUniqueChar('aabb');      // null
 firstUniqueChar('');          // null
 firstUniqueChar('aAbB');      // 'a' (case sensitive)
 ```
+:::
+
+:::java
+```java
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+final class FirstUnique {
+    // iterates code points, so an emoji is one character, not two UTF-16 halves
+    static String firstUniqueChar(String s) {
+        Map<Integer, Integer> counts = new LinkedHashMap<>();
+        s.codePoints().forEach(cp -> counts.merge(cp, 1, Integer::sum));                   // pass 1: count
+        return s.codePoints().filter(cp -> counts.get(cp) == 1).findFirst()                // pass 2: first with count 1
+            .stream().mapToObj(Character::toString).findFirst().orElse(null);
+    }
+}
+
+// FirstUnique.firstUniqueChar("aabbcddee"); // "c"
+// FirstUnique.firstUniqueChar("swiss");     // "w"
+// FirstUnique.firstUniqueChar("aabb");      // null
+// FirstUnique.firstUniqueChar("");          // null
+// FirstUnique.firstUniqueChar("aAbB");      // "a" (case sensitive)
+```
+:::
+
+:::go
+```go
+// ranges over runes, so an emoji is one character, not four UTF-8 bytes
+func firstUniqueChar(s string) (string, bool) {
+	counts := map[rune]int{}
+	for _, ch := range s {
+		counts[ch]++ // pass 1: count
+	}
+	for _, ch := range s {
+		if counts[ch] == 1 { // pass 2: first with count 1
+			return string(ch), true
+		}
+	}
+	return "", false
+}
+
+// firstUniqueChar("aabbcddee") // "c", true
+// firstUniqueChar("swiss")     // "w", true
+// firstUniqueChar("aabb")      // "", false
+// firstUniqueChar("")          // "", false
+// firstUniqueChar("aAbB")      // "a", true (case sensitive)
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+
+// iterates chars (Unicode scalar values), so an emoji is one character, not four UTF-8 bytes
+fn first_unique_char(s: &str) -> Option<char> {
+    let mut counts: HashMap<char, usize> = HashMap::new();
+    for ch in s.chars() { *counts.entry(ch).or_default() += 1; }       // pass 1: count
+    s.chars().find(|ch| counts[ch] == 1)                                // pass 2: first with count 1
+}
+
+// first_unique_char("aabbcddee") // Some('c')
+// first_unique_char("swiss")     // Some('w')
+// first_unique_char("aabb")      // None
+// first_unique_char("")          // None
+// first_unique_char("aAbB")      // Some('a')  (case sensitive)
+```
+:::
 
 The second pass walks the original string, not the map, so "first" means first in the input. (A `Map` also preserves insertion order, so you could scan the map instead; scanning the string is the clearer statement of the requirement.)
 
@@ -331,6 +1091,7 @@ The second pass walks the original string, not the map, so "first" means first i
 
 `for...of` iterates code points. Indexing with `s[i]` iterates UTF-16 code units, and `'😀'.length` is 2:
 
+:::nodejs
 ```ts
 firstUniqueChar('😀😀🙂');   // '🙂'
 
@@ -342,11 +1103,62 @@ function naive(s: string) {
   return null;
 }
 ```
+:::
+
+:::java
+```java
+// FirstUnique.firstUniqueChar("😀😀🙂");   // "🙂"
+
+// the char-based version counts each emoji's two UTF-16 halves separately and returns a lone surrogate
+final class Naive {
+    static String naive(String s) {
+        Map<Character, Integer> c = new java.util.HashMap<>();
+        for (int i = 0; i < s.length(); i++) c.merge(s.charAt(i), 1, Integer::sum);
+        for (int i = 0; i < s.length(); i++) if (c.get(s.charAt(i)) == 1) return String.valueOf(s.charAt(i));
+        return null;
+    }
+}
+```
+:::
+
+:::go
+```go
+// firstUniqueChar("😀😀🙂")   // "🙂", true
+
+// the byte-indexed version counts each emoji's four UTF-8 bytes separately and returns half a character
+func naive(s string) (byte, bool) {
+	c := map[byte]int{}
+	for i := 0; i < len(s); i++ {
+		c[s[i]]++
+	}
+	for i := 0; i < len(s); i++ {
+		if c[s[i]] == 1 {
+			return s[i], true
+		}
+	}
+	return 0, false
+}
+```
+:::
+
+:::rust
+```rust
+// first_unique_char("😀😀🙂")   // Some('🙂')
+
+// the byte-indexed version counts each emoji's four UTF-8 bytes separately and returns half a character
+fn naive(s: &str) -> Option<u8> {
+    let mut c: HashMap<u8, usize> = HashMap::new();
+    for b in s.bytes() { *c.entry(b).or_default() += 1; }
+    s.bytes().find(|b| c[b] == 1)
+}
+```
+:::
 
 I ran both: the `for...of` version returned `🙂`, and the index version did not. If "character" must mean what a user sees (an emoji with a skin-tone modifier, or a letter with a combining accent), use `Intl.Segmenter` for grapheme clusters, and say so as a follow-up, not before it is asked.
 
 ### One pass over the data, returning the index
 
+:::nodejs
 ```ts
 function firstUniqueIndex(s: string): number {
   const seen = new Map<string, number>();               // char -> its index, or -1 once repeated
@@ -356,11 +1168,64 @@ function firstUniqueIndex(s: string): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class FirstUniqueIndex {
+    static int firstUniqueIndex(String s) {
+        Map<Integer, Integer> seen = new LinkedHashMap<>();         // char -> its index, or -1 once repeated
+        int[] cps = s.codePoints().toArray();
+        for (int i = 0; i < cps.length; i++) seen.put(cps[i], seen.containsKey(cps[i]) ? -1 : i);
+        int best = -1;
+        for (int idx : seen.values()) if (idx != -1 && (best == -1 || idx < best)) best = idx;
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func firstUniqueIndex(s string) int {
+	seen := map[rune]int{} // char -> its index, or -1 once repeated
+	i := 0
+	for _, ch := range s {
+		if _, dup := seen[ch]; dup {
+			seen[ch] = -1
+		} else {
+			seen[ch] = i
+		}
+		i++
+	}
+	best := -1
+	for _, idx := range seen {
+		if idx != -1 && (best == -1 || idx < best) {
+			best = idx
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn first_unique_index(s: &str) -> Option<usize> {
+    let mut seen: HashMap<char, Option<usize>> = HashMap::new();       // char -> its index, or None once repeated
+    for (i, ch) in s.chars().enumerate() {
+        seen.entry(ch).and_modify(|v| *v = None).or_insert(Some(i));
+    }
+    seen.values().flatten().copied().min()
+}
+```
+:::
 
 This still makes two passes in effect (over the string, then over the distinct characters), so it is the same O(n) with a smaller second pass, which matters only for a very long string with few distinct characters.
 
 ### A stream: first unique so far
 
+:::nodejs
 ```ts
 function* firstUniqueStream(chars: Iterable<string>) {
   const counts = new Map<string, number>();
@@ -376,6 +1241,78 @@ function* firstUniqueStream(chars: Iterable<string>) {
 
 [...firstUniqueStream('aabc')]; // ['a', null, 'b', 'b']
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+
+final class FirstUniqueStream {
+    private final Map<Integer, Integer> counts = new HashMap<>();
+    private final List<Integer> order = new ArrayList<>();         // candidates in arrival order
+    private int head = 0;
+
+    String accept(int ch) {
+        counts.merge(ch, 1, Integer::sum);
+        if (counts.get(ch) == 1) order.add(ch);
+        while (head < order.size() && counts.get(order.get(head)) > 1) head++;   // drop repeated candidates from the front
+        return head < order.size() ? Character.toString(order.get(head)) : null;
+    }
+}
+
+// feed "aabc" one character at a time: "a", null, "b", "b"
+```
+:::
+
+:::go
+```go
+type FirstUniqueStream struct {
+	counts map[rune]int
+	order  []rune // candidates in arrival order
+	head   int
+}
+
+func NewFirstUniqueStream() *FirstUniqueStream { return &FirstUniqueStream{counts: map[rune]int{}} }
+
+func (s *FirstUniqueStream) Accept(ch rune) (rune, bool) {
+	s.counts[ch]++
+	if s.counts[ch] == 1 {
+		s.order = append(s.order, ch)
+	}
+	for s.head < len(s.order) && s.counts[s.order[s.head]] > 1 { // drop repeated candidates from the front
+		s.head++
+	}
+	if s.head < len(s.order) {
+		return s.order[s.head], true
+	}
+	return 0, false
+}
+
+// feed "aabc" one character at a time: 'a', none, 'b', 'b'
+```
+:::
+
+:::rust
+```rust
+struct FirstUniqueStream { counts: HashMap<char, usize>, order: Vec<char>, head: usize }   // order: candidates in arrival order
+
+impl FirstUniqueStream {
+    fn new() -> Self { Self { counts: HashMap::new(), order: vec![], head: 0 } }
+
+    fn accept(&mut self, ch: char) -> Option<char> {
+        let n = self.counts.entry(ch).or_default();
+        *n += 1;
+        if *n == 1 { self.order.push(ch); }
+        while self.head < self.order.len() && self.counts[&self.order[self.head]] > 1 { self.head += 1; }   // drop repeated candidates from the front
+        self.order.get(self.head).copied()
+    }
+}
+
+// feed "aabc" one character at a time: Some('a'), None, Some('b'), Some('b')
+```
+:::
 
 Each character is pushed once and skipped at most once, so the whole stream costs O(n) total, O(1) amortized per character.
 
@@ -422,6 +1359,7 @@ minutes: 15
 
 ### One pass
 
+:::nodejs
 ```ts
 function secondLargest(a: number[]): number | null {
   let first = -Infinity;
@@ -445,19 +1383,147 @@ secondLargest([]);              // null
 secondLargest([-5, -1, -3]);    // -3 (works with negatives because we start from -Infinity)
 secondLargest([3, 5, 5, 5, 4]); // 4
 ```
+:::
+
+:::java
+```java
+final class SecondLargest {
+    static Long secondLargest(int[] a) {
+        long first = Long.MIN_VALUE;
+        long second = Long.MIN_VALUE;
+        for (int x : a) {
+            if (x > first) {            // new maximum: the old maximum moves down
+                second = first;
+                first = x;
+            } else if (x < first && x > second) {   // between the two: strictly less than the max, so duplicates of the max are ignored
+                second = x;
+            }
+        }
+        return second == Long.MIN_VALUE ? null : second;
+    }
+}
+
+// SecondLargest.secondLargest(new int[]{5, 3, 9, 7});    // 7
+// SecondLargest.secondLargest(new int[]{9, 9, 7});       // 7  (duplicates of the maximum do not count)
+// SecondLargest.secondLargest(new int[]{4, 4, 4});       // null (only one distinct value)
+// SecondLargest.secondLargest(new int[]{1});             // null
+// SecondLargest.secondLargest(new int[]{});              // null
+// SecondLargest.secondLargest(new int[]{-5, -1, -3});    // -3 (works with negatives because the sentinel is below every int)
+// SecondLargest.secondLargest(new int[]{3, 5, 5, 5, 4}); // 4
+```
+:::
+
+:::go
+```go
+func secondLargest(a []int) (int, bool) {
+	var first, second int
+	hasFirst, hasSecond := false, false
+	for _, x := range a {
+		switch {
+		case !hasFirst || x > first: // new maximum: the old maximum moves down
+			if hasFirst {
+				second, hasSecond = first, true
+			}
+			first, hasFirst = x, true
+		case x < first && (!hasSecond || x > second): // between the two: strictly less than the max, so duplicates of the max are ignored
+			second, hasSecond = x, true
+		}
+	}
+	return second, hasSecond
+}
+
+// secondLargest([]int{5, 3, 9, 7})    // 7, true
+// secondLargest([]int{9, 9, 7})       // 7, true (duplicates of the maximum do not count)
+// secondLargest([]int{4, 4, 4})       // 0, false (only one distinct value)
+// secondLargest([]int{1})             // 0, false
+// secondLargest(nil)                  // 0, false
+// secondLargest([]int{-5, -1, -3})    // -3, true (negatives are fine: no sentinel value is needed)
+// secondLargest([]int{3, 5, 5, 5, 4}) // 4, true
+```
+:::
+
+:::rust
+```rust
+fn second_largest(a: &[i64]) -> Option<i64> {
+    let (mut first, mut second): (Option<i64>, Option<i64>) = (None, None);
+    for &x in a {
+        if first.is_none_or(|f| x > f) {          // new maximum: the old maximum moves down
+            second = first.or(second);
+            first = Some(x);
+        } else if Some(x) < first && second.is_none_or(|s| x > s) {   // between the two: strictly less than the max, so duplicates of the max are ignored
+            second = Some(x);
+        }
+    }
+    second
+}
+
+// second_largest(&[5, 3, 9, 7])      // Some(7)
+// second_largest(&[9, 9, 7])         // Some(7)  (duplicates of the maximum do not count)
+// second_largest(&[4, 4, 4])         // None (only one distinct value)
+// second_largest(&[1])               // None
+// second_largest(&[])                // None
+// second_largest(&[-5, -1, -3])      // Some(-3) (negatives are fine: no sentinel value is needed)
+// second_largest(&[3, 5, 5, 5, 4])   // Some(4)
+```
+:::
 
 The `x < first` check is what makes the answer distinct. If instead the interviewer wants the second element in sorted order (`[9, 9, 7]` gives 9), change the second condition to `x <= first && x > second` after the new-maximum branch; ask which rule they mean before coding.
 
 ### Other ways, and why they are weaker
 
+:::nodejs
 ```ts
 const bySort = (a: number[]) => [...new Set(a)].sort((x, y) => y - x)[1] ?? null;
 ```
+:::
+
+:::java
+```java
+import java.util.Arrays;
+
+final class BySort {
+    static Long bySort(int[] a) {
+        return Arrays.stream(a).boxed().distinct().sorted(java.util.Comparator.reverseOrder()).skip(1).findFirst().map(Integer::longValue).orElse(null);
+    }
+}
+```
+:::
+
+:::go
+```go
+import (
+	"cmp"
+	"slices"
+)
+
+func bySort(a []int) (int, bool) {
+	s := slices.Clone(a)
+	slices.SortFunc(s, func(x, y int) int { return cmp.Compare(y, x) })
+	s = slices.Compact(s) // distinct values, largest first
+	if len(s) < 2 {
+		return 0, false
+	}
+	return s[1], true
+}
+```
+:::
+
+:::rust
+```rust
+fn by_sort(a: &[i64]) -> Option<i64> {
+    let mut s = a.to_vec();
+    s.sort_unstable_by(|x, y| y.cmp(x));
+    s.dedup();                                    // distinct values, largest first
+    s.get(1).copied()
+}
+```
+:::
 
 Correct and short, but O(n log n) and it allocates. Two passes (find the max, then the max of everything smaller) is also O(n) and fine; the single pass is the one to show because it also works on a stream.
 
 ### Generalizing to the k-th largest distinct value
 
+:::nodejs
 ```ts
 class MinHeap {
   private h: number[] = [];
@@ -494,6 +1560,91 @@ function kthLargestDistinct(a: number[], k: number): number | null {
   return heap.size === k ? heap.peek() : null;            // the heap's smallest of the top k is the k-th largest
 }
 ```
+:::
+
+:::java
+```java
+import java.util.HashSet;
+import java.util.PriorityQueue;
+import java.util.Set;
+
+final class KthLargest {
+    static Integer kthLargestDistinct(int[] a, int k) {
+        PriorityQueue<Integer> heap = new PriorityQueue<>();             // built-in min-heap
+        Set<Integer> inHeap = new HashSet<>();
+        for (int x : a) {
+            if (inHeap.contains(x)) continue;                            // keep values distinct
+            if (heap.size() < k) { heap.add(x); inHeap.add(x); }
+            else if (x > heap.peek()) { inHeap.remove(heap.poll()); heap.add(x); inHeap.add(x); }
+        }
+        return heap.size() == k ? heap.peek() : null;                    // the heap's smallest of the top k is the k-th largest
+    }
+}
+```
+:::
+
+:::go
+```go
+import "container/heap"
+
+type minHeap []int
+
+func (h minHeap) Len() int           { return len(h) }
+func (h minHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h minHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *minHeap) Push(x any)        { *h = append(*h, x.(int)) }
+func (h *minHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+func kthLargestDistinct(a []int, k int) (int, bool) {
+	h := &minHeap{}
+	inHeap := map[int]bool{}
+	for _, x := range a {
+		if inHeap[x] { // keep values distinct
+			continue
+		}
+		if h.Len() < k {
+			heap.Push(h, x)
+			inHeap[x] = true
+		} else if x > (*h)[0] {
+			delete(inHeap, heap.Pop(h).(int))
+			heap.Push(h, x)
+			inHeap[x] = true
+		}
+	}
+	if h.Len() == k { // the heap's smallest of the top k is the k-th largest
+		return (*h)[0], true
+	}
+	return 0, false
+}
+```
+:::
+
+:::rust
+```rust
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
+
+fn kth_largest_distinct(a: &[i64], k: usize) -> Option<i64> {
+    let mut heap: BinaryHeap<Reverse<i64>> = BinaryHeap::new();      // a min-heap of the best k so far
+    let mut in_heap = HashSet::new();
+    for &x in a {
+        if in_heap.contains(&x) { continue; }                         // keep values distinct
+        if heap.len() < k { heap.push(Reverse(x)); in_heap.insert(x); }
+        else if x > heap.peek().unwrap().0 {
+            in_heap.remove(&heap.pop().unwrap().0);
+            heap.push(Reverse(x));
+            in_heap.insert(x);
+        }
+    }
+    if heap.len() == k { heap.peek().map(|r| r.0) } else { None }      // the heap's smallest of the top k is the k-th largest
+}
+```
+:::
 
 O(n log k) time and O(k) space. For a one-off query on an in-memory array, quickselect gives O(n) on average.
 
@@ -546,6 +1697,7 @@ minutes: 18
 
 Use it when the data is sorted (or you can sort it) and the answer depends on a pair. The argument is always the same: one move discards many candidates at once.
 
+:::nodejs
 ```ts
 function twoSumSorted(a: number[], target: number): [number, number] | null {
   let l = 0;
@@ -559,11 +1711,66 @@ function twoSumSorted(a: number[], target: number): [number, number] | null {
   return null;
 }
 ```
+:::
+
+:::java
+```java
+final class TwoSum {
+    static int[] twoSumSorted(int[] a, int target) {
+        int l = 0, r = a.length - 1;
+        while (l < r) {
+            int sum = a[l] + a[r];
+            if (sum == target) return new int[]{l, r};
+            if (sum < target) l++;     // a[l] is too small even with the biggest partner left, so drop it
+            else r--;                  // a[r] is too big even with the smallest partner left, so drop it
+        }
+        return null;
+    }
+}
+```
+:::
+
+:::go
+```go
+func twoSumSorted(a []int, target int) (int, int, bool) {
+	l, r := 0, len(a)-1
+	for l < r {
+		sum := a[l] + a[r]
+		if sum == target {
+			return l, r, true
+		}
+		if sum < target {
+			l++ // a[l] is too small even with the biggest partner left, so drop it
+		} else {
+			r-- // a[r] is too big even with the smallest partner left, so drop it
+		}
+	}
+	return 0, 0, false
+}
+```
+:::
+
+:::rust
+```rust
+fn two_sum_sorted(a: &[i32], target: i32) -> Option<(usize, usize)> {
+    if a.is_empty() { return None; }
+    let (mut l, mut r) = (0, a.len() - 1);
+    while l < r {
+        let sum = a[l] + a[r];
+        if sum == target { return Some((l, r)); }
+        if sum < target { l += 1; }      // a[l] is too small even with the biggest partner left, so drop it
+        else { r -= 1; }                 // a[r] is too big even with the smallest partner left, so drop it
+    }
+    None
+}
+```
+:::
 
 That is O(n) time and O(1) space. A hash map solves unsorted Two Sum in O(n) too, but costs O(n) space; two pointers wins when the input is already sorted or when you are allowed to sort in place.
 
 3Sum fixes one element and runs the pair search on the rest. The detail that matters is skipping duplicates so each triplet appears once:
 
+:::nodejs
 ```ts
 function threeSum(nums: number[]): number[][] {
   const a = [...nums].sort((x, y) => x - y);
@@ -589,11 +1796,115 @@ function threeSum(nums: number[]): number[][] {
   return out;
 }
 ```
+:::
+
+:::java
+```java
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+final class ThreeSum {
+    static List<List<Integer>> threeSum(int[] nums) {
+        int[] a = nums.clone();
+        Arrays.sort(a);
+        List<List<Integer>> out = new ArrayList<>();
+        for (int i = 0; i < a.length - 2; i++) {
+            if (a[i] > 0) break;                            // all remaining values are positive
+            if (i > 0 && a[i] == a[i - 1]) continue;        // same first value as before
+            int l = i + 1, r = a.length - 1;
+            while (l < r) {
+                int sum = a[i] + a[l] + a[r];
+                if (sum < 0) l++;
+                else if (sum > 0) r--;
+                else {
+                    out.add(List.of(a[i], a[l], a[r]));
+                    l++;
+                    r--;
+                    while (l < r && a[l] == a[l - 1]) l++;  // skip repeated second values
+                    while (l < r && a[r] == a[r + 1]) r--;  // skip repeated third values
+                }
+            }
+        }
+        return out;
+    }
+}
+```
+:::
+
+:::go
+```go
+import "slices"
+
+func threeSum(nums []int) [][]int {
+	a := slices.Clone(nums)
+	slices.Sort(a)
+	var out [][]int
+	for i := 0; i < len(a)-2; i++ {
+		if a[i] > 0 { // all remaining values are positive
+			break
+		}
+		if i > 0 && a[i] == a[i-1] { // same first value as before
+			continue
+		}
+		l, r := i+1, len(a)-1
+		for l < r {
+			sum := a[i] + a[l] + a[r]
+			if sum < 0 {
+				l++
+			} else if sum > 0 {
+				r--
+			} else {
+				out = append(out, []int{a[i], a[l], a[r]})
+				l++
+				r--
+				for l < r && a[l] == a[l-1] { // skip repeated second values
+					l++
+				}
+				for l < r && a[r] == a[r+1] { // skip repeated third values
+					r--
+				}
+			}
+		}
+	}
+	return out
+}
+```
+:::
+
+:::rust
+```rust
+fn three_sum(nums: &[i32]) -> Vec<[i32; 3]> {
+    let mut a = nums.to_vec();
+    a.sort_unstable();
+    let mut out = vec![];
+    for i in 0..a.len().saturating_sub(2) {
+        if a[i] > 0 { break; }                              // all remaining values are positive
+        if i > 0 && a[i] == a[i - 1] { continue; }          // same first value as before
+        let (mut l, mut r) = (i + 1, a.len() - 1);
+        while l < r {
+            let sum = a[i] + a[l] + a[r];
+            if sum < 0 { l += 1; }
+            else if sum > 0 { r -= 1; }
+            else {
+                out.push([a[i], a[l], a[r]]);
+                l += 1;
+                r -= 1;
+                while l < r && a[l] == a[l - 1] { l += 1; }   // skip repeated second values
+                while l < r && a[r] == a[r + 1] { r -= 1; }   // skip repeated third values
+            }
+        }
+    }
+    out
+}
+```
+:::
 
 It is O(n squared), which is optimal for this problem, plus O(n log n) for the sort.
 
 Container with most water is the same idea without a sum: the area is `min(h[l], h[r]) * (r - l)`. Moving the taller wall can only shrink the width and cannot raise the height limit (the shorter wall still caps it), so the only move that might help is moving the shorter one.
 
+:::nodejs
 ```ts
 function maxArea(h: number[]): number {
   let l = 0;
@@ -607,11 +1918,60 @@ function maxArea(h: number[]): number {
   return best;
 }
 ```
+:::
+
+:::java
+```java
+final class Container {
+    static int maxArea(int[] h) {
+        int l = 0, r = h.length - 1, best = 0;
+        while (l < r) {
+            best = Math.max(best, Math.min(h[l], h[r]) * (r - l));
+            if (h[l] < h[r]) l++;
+            else r--;
+        }
+        return best;
+    }
+}
+```
+:::
+
+:::go
+```go
+func maxArea(h []int) int {
+	l, r, best := 0, len(h)-1, 0
+	for l < r {
+		best = max(best, min(h[l], h[r])*(r-l))
+		if h[l] < h[r] {
+			l++
+		} else {
+			r--
+		}
+	}
+	return best
+}
+```
+:::
+
+:::rust
+```rust
+fn max_area(h: &[i32]) -> i32 {
+    if h.is_empty() { return 0; }
+    let (mut l, mut r, mut best) = (0, h.len() - 1, 0);
+    while l < r {
+        best = best.max(h[l].min(h[r]) * (r - l) as i32);
+        if h[l] < h[r] { l += 1; } else { r -= 1; }
+    }
+    best
+}
+```
+:::
 
 ### Shape two: reader and writer
 
 Both pointers move left to right. `r` visits every element; `w` is the length of the "kept" prefix, so it is always where the next kept value goes. Everything before `w` is final; everything between `w` and `r` is garbage you may overwrite.
 
+:::nodejs
 ```ts
 // Keep at most `k` copies of each value in a sorted array; returns the new length.
 function removeDuplicates(a: number[], k = 1): number {
@@ -628,6 +1988,76 @@ function moveZeroes(a: number[]): void {
   a.fill(0, w);
 }
 ```
+:::
+
+:::java
+```java
+final class InPlace {
+    // Keep at most `k` copies of each value in a sorted array; returns the new length.
+    static int removeDuplicates(int[] a, int k) {
+        int w = 0;
+        for (int r = 0; r < a.length; r++) {
+            if (w < k || a[r] != a[w - k]) a[w++] = a[r];
+        }
+        return w;
+    }
+
+    static int removeDuplicates(int[] a) { return removeDuplicates(a, 1); }
+
+    static void moveZeroes(int[] a) {
+        int w = 0;
+        for (int r = 0; r < a.length; r++) if (a[r] != 0) a[w++] = a[r];
+        java.util.Arrays.fill(a, w, a.length, 0);
+    }
+}
+```
+:::
+
+:::go
+```go
+// removeDuplicates keeps at most k copies of each value in a sorted slice; returns the new length.
+func removeDuplicates(a []int, k int) int {
+	w := 0
+	for r := 0; r < len(a); r++ {
+		if w < k || a[r] != a[w-k] {
+			a[w] = a[r]
+			w++
+		}
+	}
+	return w
+}
+
+func moveZeroes(a []int) {
+	w := 0
+	for r := range a {
+		if a[r] != 0 {
+			a[w] = a[r]
+			w++
+		}
+	}
+	clear(a[w:])
+}
+```
+:::
+
+:::rust
+```rust
+// Keep at most `k` copies of each value in a sorted slice; returns the new length.
+fn remove_duplicates(a: &mut [i32], k: usize) -> usize {
+    let mut w = 0;
+    for r in 0..a.len() {
+        if w < k || a[r] != a[w - k] { a[w] = a[r]; w += 1; }
+    }
+    w
+}
+
+fn move_zeroes(a: &mut [i32]) {
+    let mut w = 0;
+    for r in 0..a.len() { if a[r] != 0 { a[w] = a[r]; w += 1; } }
+    a[w..].fill(0);
+}
+```
+:::
 
 The `a[w - k]` comparison is the trick that generalizes "remove duplicates" (`k = 1`) to "allow each value twice" (`k = 2`): a value may be written unless the `k` slots before the write position already hold it. This works only because the input is sorted, so equal values sit together.
 
@@ -679,6 +2109,7 @@ minutes: 20
 
 ### Reversing in place
 
+:::nodejs
 ```ts
 class ListNode {
   constructor(public val: number, public next: ListNode | null = null) {}
@@ -696,11 +2127,74 @@ function reverseList(head: ListNode | null): ListNode | null {
   return prev;
 }
 ```
+:::
+
+:::java
+```java
+final class ListNode {
+    int val;
+    ListNode next;
+    ListNode(int val, ListNode next) { this.val = val; this.next = next; }
+    ListNode(int val) { this(val, null); }
+}
+
+final class Reverse {
+    static ListNode reverseList(ListNode head) {
+        ListNode prev = null, curr = head;
+        while (curr != null) {
+            ListNode next = curr.next;   // save it first: the next line destroys the link
+            curr.next = prev;
+            prev = curr;
+            curr = next;
+        }
+        return prev;
+    }
+}
+```
+:::
+
+:::go
+```go
+type ListNode struct {
+	Val  int
+	Next *ListNode
+}
+
+func reverseList(head *ListNode) *ListNode {
+	var prev *ListNode
+	curr := head
+	for curr != nil {
+		next := curr.Next // save it first: the next line destroys the link
+		curr.Next = prev
+		prev = curr
+		curr = next
+	}
+	return prev
+}
+```
+:::
+
+:::rust
+```rust
+struct ListNode { val: i32, next: Option<Box<ListNode>> }
+
+fn reverse_list(mut head: Option<Box<ListNode>>) -> Option<Box<ListNode>> {
+    let mut prev = None;
+    while let Some(mut node) = head {
+        head = node.next.take();     // save it first: the next line destroys the link
+        node.next = prev;
+        prev = Some(node);
+    }
+    prev
+}
+```
+:::
 
 Trace `1 -> 2 -> 3`: after one step `1 -> null` is the reversed part and `curr` is 2; after two, `2 -> 1`; after three, `3 -> 2 -> 1` and `prev` is 3. The recursive version is shorter to write but uses O(n) stack, which overflows on long lists; interviewers usually want the iterative one.
 
 ### Reversing in groups of k
 
+:::nodejs
 ```ts
 function reverseKGroup(head: ListNode | null, k: number): ListNode | null {
   const dummy = new ListNode(0, head);
@@ -725,6 +2219,94 @@ function reverseKGroup(head: ListNode | null, k: number): ListNode | null {
   return dummy.next;
 }
 ```
+:::
+
+:::java
+```java
+final class KGroup {
+    static ListNode reverseKGroup(ListNode head, int k) {
+        ListNode dummy = new ListNode(0, head);
+        ListNode groupPrev = dummy;                       // the node just before the current group
+        while (true) {
+            ListNode kth = groupPrev;
+            for (int i = 0; i < k && kth != null; i++) kth = kth.next;
+            if (kth == null) break;                       // fewer than k nodes left: keep them as they are
+            ListNode groupNext = kth.next;                // first node after the group
+            ListNode prev = groupNext;                    // start prev at groupNext so the old head links onward
+            ListNode curr = groupPrev.next;
+            ListNode groupHead = curr;
+            while (curr != groupNext) {
+                ListNode next = curr.next;
+                curr.next = prev;
+                prev = curr;
+                curr = next;
+            }
+            groupPrev.next = prev;                        // the old kth node is now the group's head
+            groupPrev = groupHead;                        // the old head is now the group's tail
+        }
+        return dummy.next;
+    }
+}
+```
+:::
+
+:::go
+```go
+func reverseKGroup(head *ListNode, k int) *ListNode {
+	dummy := &ListNode{Next: head}
+	groupPrev := dummy // the node just before the current group
+	for {
+		kth := groupPrev
+		for i := 0; i < k && kth != nil; i++ {
+			kth = kth.Next
+		}
+		if kth == nil { // fewer than k nodes left: keep them as they are
+			break
+		}
+		groupNext := kth.Next // first node after the group
+		prev := groupNext     // start prev at groupNext so the old head links onward
+		curr := groupPrev.Next
+		groupHead := curr
+		for curr != groupNext {
+			next := curr.Next
+			curr.Next = prev
+			prev = curr
+			curr = next
+		}
+		groupPrev.Next = prev // the old kth node is now the group's head
+		groupPrev = groupHead // the old head is now the group's tail
+	}
+	return dummy.Next
+}
+```
+:::
+
+:::rust
+```rust
+fn reverse_k_group(head: Option<Box<ListNode>>, k: usize) -> Option<Box<ListNode>> {
+    let mut dummy = Box::new(ListNode { val: 0, next: head });
+    let mut group_prev = &mut dummy;                      // the node just before the current group
+    loop {
+        let mut probe = group_prev.next.as_ref();
+        let mut n = 0;
+        while n < k { match probe { Some(node) => { probe = node.next.as_ref(); n += 1; } None => break } }
+        if n < k { break; }                               // fewer than k nodes left: keep them as they are
+        let mut prev = None;
+        let mut curr = group_prev.next.take();            // detach the group and the rest, then reverse k nodes
+        for _ in 0..k {
+            let mut node = curr.unwrap();
+            curr = node.next.take();
+            node.next = prev;
+            prev = Some(node);
+        }
+        group_prev.next = prev;                           // the old kth node is now the group's head
+        for _ in 0..k { group_prev = group_prev.next.as_mut().unwrap(); }   // walk to the group's tail (the old head)
+        group_prev.next = curr;                           // and link it onward
+    }
+    dummy.next
+}
+```
+:::
 
 Starting `prev` at `groupNext` is the neat part: after the inner loop, the group's old head already points to the rest of the list, so you only fix one link (`groupPrev.next`). Time is O(n), space O(1). The off-by-one traps are the check that k nodes exist (do it before touching any link) and forgetting to move `groupPrev` to the group's old head.
 
@@ -732,6 +2314,7 @@ Starting `prev` at `groupNext` is the neat part: after the inner loop, the group
 
 Without a sentinel, every operation that can change the head needs an `if (head is the target)` branch. With one, the head is just another node that has a predecessor.
 
+:::nodejs
 ```ts
 function removeNthFromEnd(head: ListNode | null, n: number): ListNode | null {
   const dummy = new ListNode(0, head);
@@ -761,6 +2344,114 @@ function mergeTwoLists(a: ListNode | null, b: ListNode | null): ListNode | null 
   return dummy.next;
 }
 ```
+:::
+
+:::java
+```java
+final class Lists {
+    static ListNode removeNthFromEnd(ListNode head, int n) {
+        ListNode dummy = new ListNode(0, head);
+        ListNode fast = dummy, slow = dummy;
+        for (int i = 0; i < n; i++) {
+            if (fast.next == null) return head;           // n is larger than the length: nothing to remove
+            fast = fast.next;
+        }
+        while (fast.next != null) {                       // stop when fast is on the last node
+            fast = fast.next;
+            slow = slow.next;
+        }
+        slow.next = slow.next.next;                       // slow sits just before the node to delete
+        return dummy.next;
+    }
+
+    static ListNode mergeTwoLists(ListNode a, ListNode b) {
+        ListNode dummy = new ListNode(0);
+        ListNode tail = dummy;
+        while (a != null && b != null) {
+            if (a.val <= b.val) { tail.next = a; a = a.next; }   // <= keeps the merge stable
+            else { tail.next = b; b = b.next; }
+            tail = tail.next;
+        }
+        tail.next = a != null ? a : b;                    // append whatever is left in one step
+        return dummy.next;
+    }
+}
+```
+:::
+
+:::go
+```go
+func removeNthFromEnd(head *ListNode, n int) *ListNode {
+	dummy := &ListNode{Next: head}
+	fast, slow := dummy, dummy
+	for i := 0; i < n; i++ {
+		if fast.Next == nil { // n is larger than the length: nothing to remove
+			return head
+		}
+		fast = fast.Next
+	}
+	for fast.Next != nil { // stop when fast is on the last node
+		fast = fast.Next
+		slow = slow.Next
+	}
+	slow.Next = slow.Next.Next // slow sits just before the node to delete
+	return dummy.Next
+}
+
+func mergeTwoLists(a, b *ListNode) *ListNode {
+	dummy := &ListNode{}
+	tail := dummy
+	for a != nil && b != nil {
+		if a.Val <= b.Val { // <= keeps the merge stable
+			tail.Next, a = a, a.Next
+		} else {
+			tail.Next, b = b, b.Next
+		}
+		tail = tail.Next
+	}
+	if a != nil { // append whatever is left in one step
+		tail.Next = a
+	} else {
+		tail.Next = b
+	}
+	return dummy.Next
+}
+```
+:::
+
+:::rust
+```rust
+fn remove_nth_from_end(head: Option<Box<ListNode>>, n: usize) -> Option<Box<ListNode>> {
+    let mut dummy = Box::new(ListNode { val: 0, next: head });
+    // fast runs n nodes ahead; Rust's borrow rules forbid a second &mut cursor running behind it,
+    // so count how far fast still has to go and walk the slow cursor exactly that far afterwards
+    let mut fast = dummy.next.as_ref();
+    let mut ahead = 0;
+    while ahead < n { match fast { Some(node) => { fast = node.next.as_ref(); ahead += 1; } None => return dummy.next } }   // n is larger than the length
+    let mut gap = 0;
+    while let Some(node) = fast { fast = node.next.as_ref(); gap += 1; }
+    let mut slow = &mut dummy;
+    for _ in 0..gap { slow = slow.next.as_mut().unwrap(); }
+    let removed = slow.next.take().unwrap();              // slow sits just before the node to delete
+    slow.next = removed.next;
+    dummy.next
+}
+
+fn merge_two_lists(mut a: Option<Box<ListNode>>, mut b: Option<Box<ListNode>>) -> Option<Box<ListNode>> {
+    let mut dummy = Box::new(ListNode { val: 0, next: None });
+    let mut tail = &mut dummy;
+    while let (Some(x), Some(y)) = (&a, &b) {
+        let src = if x.val <= y.val { &mut a } else { &mut b };      // <= keeps the merge stable
+        let mut node = src.take().unwrap();
+        *src = node.next.take();
+        tail.next = Some(node);
+        tail = tail.next.as_mut().unwrap();
+    }
+    tail.next = a.or(b);                                  // append whatever is left in one step
+    dummy.next
+}
+```
+:::
 
 For removal, `fast` moves n steps ahead of `slow`, so the gap stays n and `slow` stops one node before the target. Starting both at the dummy is what lets `n === length` (delete the head) work with no special case. Merge uses the dummy so the first comparison does not need to decide what the head is.
 
@@ -805,6 +2496,7 @@ minutes: 22
 
 ### Cycle detection
 
+:::nodejs
 ```ts
 class ListNode {
   constructor(public val: number, public next: ListNode | null = null) {}
@@ -821,11 +2513,77 @@ function hasCycle(head: ListNode | null): boolean {
   return false;
 }
 ```
+:::
+
+:::java
+```java
+final class ListNode {
+    int val;
+    ListNode next;
+    ListNode(int val, ListNode next) { this.val = val; this.next = next; }
+    ListNode(int val) { this(val, null); }
+}
+
+final class Cycle {
+    static boolean hasCycle(ListNode head) {
+        ListNode slow = head, fast = head;
+        while (fast != null && fast.next != null) {       // check fast and fast.next, or fast.next.next throws
+            slow = slow.next;
+            fast = fast.next.next;
+            if (slow == fast) return true;
+        }
+        return false;
+    }
+}
+```
+:::
+
+:::go
+```go
+type ListNode struct {
+	Val  int
+	Next *ListNode
+}
+
+func hasCycle(head *ListNode) bool {
+	slow, fast := head, head
+	for fast != nil && fast.Next != nil { // check fast and fast.Next, or fast.Next.Next panics
+		slow = slow.Next
+		fast = fast.Next.Next
+		if slow == fast {
+			return true
+		}
+	}
+	return false
+}
+```
+:::
+
+:::rust
+```rust
+// Rust can't build a cyclic list from owned Box nodes, so the nodes live in a Vec and `next` holds indices.
+struct List { val: Vec<i32>, next: Vec<Option<usize>> }
+
+impl List {
+    fn has_cycle(&self, head: Option<usize>) -> bool {
+        let (mut slow, mut fast) = (head, head);
+        while let Some(f) = fast {
+            let Some(f1) = self.next[f] else { break };       // check fast and fast.next, or the second hop reads past the end
+            slow = slow.and_then(|s| self.next[s]);
+            fast = self.next[f1];
+            if slow == fast { return true; }
+        }
+        false
+    }
+}
+```
+:::
 
 Inside the cycle, each step moves `fast` one node closer to `slow` (it gains one position per round), so the gap shrinks by one each step and reaches zero; it can never jump over `slow`, because the gap goes down by exactly one.
 
 ### Where the cycle starts
 
+:::nodejs
 ```ts
 function cycleStart(head: ListNode | null): ListNode | null {
   let slow = head;
@@ -842,11 +2600,74 @@ function cycleStart(head: ListNode | null): ListNode | null {
   return null;
 }
 ```
+:::
+
+:::java
+```java
+final class CycleStart {
+    static ListNode cycleStart(ListNode head) {
+        ListNode slow = head, fast = head;
+        while (fast != null && fast.next != null) {
+            slow = slow.next;
+            fast = fast.next.next;
+            if (slow == fast) {
+                ListNode p = head;                         // second walker from the head, same speed as slow
+                while (p != slow) { p = p.next; slow = slow.next; }
+                return p;
+            }
+        }
+        return null;
+    }
+}
+```
+:::
+
+:::go
+```go
+func cycleStart(head *ListNode) *ListNode {
+	slow, fast := head, head
+	for fast != nil && fast.Next != nil {
+		slow = slow.Next
+		fast = fast.Next.Next
+		if slow == fast {
+			p := head // second walker from the head, same speed as slow
+			for p != slow {
+				p, slow = p.Next, slow.Next
+			}
+			return p
+		}
+	}
+	return nil
+}
+```
+:::
+
+:::rust
+```rust
+impl List {
+    fn cycle_start(&self, head: Option<usize>) -> Option<usize> {
+        let (mut slow, mut fast) = (head, head);
+        while let Some(f) = fast {
+            let Some(f1) = self.next[f] else { break };
+            slow = slow.and_then(|s| self.next[s]);
+            fast = self.next[f1];
+            if slow == fast {
+                let mut p = head;                              // second walker from the head, same speed as slow
+                while p != slow { p = p.and_then(|x| self.next[x]); slow = slow.and_then(|x| self.next[x]); }
+                return p;
+            }
+        }
+        None
+    }
+}
+```
+:::
 
 The proof: let `a` be the distance from the head to the cycle start, `b` the distance from the start to the meeting point, and `c` the cycle length. When they meet, `slow` has walked `a + b` and `fast` has walked `a + b + m * c` for some number of extra laps `m`. Since `fast` walked twice as far, `2(a + b) = a + b + m * c`, so `a + b = m * c` and `a = m * c - b`. Walking `a` steps from the meeting point goes `m` laps minus `b`, which lands on the cycle start, and walking `a` steps from the head lands there too.
 
 ### Middle node and palindrome
 
+:::nodejs
 ```ts
 function middle(head: ListNode | null): ListNode | null {
   let slow = head;
@@ -876,11 +2697,119 @@ function isPalindromeList(head: ListNode | null): boolean {
   return ok;
 }
 ```
+:::
+
+:::java
+```java
+final class Palindrome {
+    static ListNode middle(ListNode head) {
+        ListNode slow = head, fast = head;
+        while (fast != null && fast.next != null) { slow = slow.next; fast = fast.next.next; }
+        return slow;                                       // for an even length this is the second of the two middle nodes
+    }
+
+    static ListNode reverse(ListNode head) {
+        ListNode prev = null;
+        while (head != null) { ListNode next = head.next; head.next = prev; prev = head; head = next; }
+        return prev;
+    }
+
+    static boolean isPalindromeList(ListNode head) {
+        ListNode mid = middle(head);
+        ListNode second = reverse(mid);                    // O(1) extra space: reverse the back half in place
+        ListNode a = head, b = second;
+        boolean ok = true;
+        while (b != null) {                                // the back half starts at the middle, so it is the same length or one longer
+            if (a.val != b.val) { ok = false; break; }
+            a = a.next;
+            b = b.next;
+        }
+        reverse(second);                                   // put the list back the way we found it
+        return ok;
+    }
+}
+```
+:::
+
+:::go
+```go
+func middle(head *ListNode) *ListNode {
+	slow, fast := head, head
+	for fast != nil && fast.Next != nil {
+		slow, fast = slow.Next, fast.Next.Next
+	}
+	return slow // for an even length this is the second of the two middle nodes
+}
+
+func reverse(head *ListNode) *ListNode {
+	var prev *ListNode
+	for head != nil {
+		next := head.Next
+		head.Next = prev
+		prev, head = head, next
+	}
+	return prev
+}
+
+func isPalindromeList(head *ListNode) bool {
+	mid := middle(head)
+	second := reverse(mid) // O(1) extra space: reverse the back half in place
+	a, b := head, second
+	ok := true
+	for b != nil { // the back half starts at the middle, so it is the same length or one longer
+		if a.Val != b.Val {
+			ok = false
+			break
+		}
+		a, b = a.Next, b.Next
+	}
+	reverse(second) // put the list back the way we found it
+	return ok
+}
+```
+:::
+
+:::rust
+```rust
+impl List {
+    fn middle(&self, head: Option<usize>) -> Option<usize> {
+        let (mut slow, mut fast) = (head, head);
+        while let Some(f) = fast {
+            let Some(f1) = self.next[f] else { break };
+            slow = slow.and_then(|s| self.next[s]);
+            fast = self.next[f1];
+        }
+        slow                                                   // for an even length this is the second of the two middle nodes
+    }
+
+    fn reverse(&mut self, mut head: Option<usize>) -> Option<usize> {
+        let mut prev = None;
+        while let Some(h) = head { let next = self.next[h]; self.next[h] = prev; prev = Some(h); head = next; }
+        prev
+    }
+
+    fn is_palindrome_list(&mut self, head: Option<usize>) -> bool {
+        let mid = self.middle(head);
+        let second = self.reverse(mid);                        // O(1) extra space: reverse the back half in place
+        let (mut a, mut b) = (head, second);
+        let mut ok = true;
+        while let Some(bi) = b {                               // the back half starts at the middle, so it is the same length or one longer
+            if self.val[a.unwrap()] != self.val[bi] { ok = false; break; }
+            a = a.and_then(|x| self.next[x]);
+            b = self.next[bi];
+        }
+        self.reverse(second);                                  // put the list back the way we found it
+        ok
+    }
+}
+```
+:::
 
 For the first of the two middles on even lengths (needed for merge sort on lists), start `fast` at `head.next`. In the palindrome check the node before `mid` still points at `mid` after the reversal, so walking `a` forward visits the first half and, for an odd length, finally the middle node itself, which is compared with itself and is harmless. The second `reverse` puts the links back so the caller's list is not damaged.
 
 ### The same idea outside lists
 
+:::nodejs
 ```ts
 // A sequence defined by f(x) either reaches 1 or loops. Floyd works on any such f.
 const digitSquareSum = (n: number): number => {
@@ -908,6 +2837,102 @@ function findDuplicate(nums: number[]): number {
   return slow;
 }
 ```
+:::
+
+:::java
+```java
+final class Implicit {
+    // A sequence defined by f(x) either reaches 1 or loops. Floyd works on any such f.
+    static int digitSquareSum(int n) {
+        int s = 0;
+        for (; n > 0; n /= 10) s += (n % 10) * (n % 10);
+        return s;
+    }
+
+    static boolean isHappy(int n) {
+        int slow = n, fast = digitSquareSum(n);
+        while (fast != 1 && slow != fast) {
+            slow = digitSquareSum(slow);
+            fast = digitSquareSum(digitSquareSum(fast));
+        }
+        return fast == 1;
+    }
+
+    // Array of n + 1 values in 1..n has a repeated value; treat i -> nums[i] as a "next" pointer.
+    static int findDuplicate(int[] nums) {
+        int slow = nums[0], fast = nums[nums[0]];
+        while (slow != fast) { slow = nums[slow]; fast = nums[nums[fast]]; }
+        slow = 0;
+        while (slow != fast) { slow = nums[slow]; fast = nums[fast]; }
+        return slow;
+    }
+}
+```
+:::
+
+:::go
+```go
+// A sequence defined by f(x) either reaches 1 or loops. Floyd works on any such f.
+func digitSquareSum(n int) int {
+	s := 0
+	for ; n > 0; n /= 10 {
+		s += (n % 10) * (n % 10)
+	}
+	return s
+}
+
+func isHappy(n int) bool {
+	slow, fast := n, digitSquareSum(n)
+	for fast != 1 && slow != fast {
+		slow = digitSquareSum(slow)
+		fast = digitSquareSum(digitSquareSum(fast))
+	}
+	return fast == 1
+}
+
+// Array of n + 1 values in 1..n has a repeated value; treat i -> nums[i] as a "next" pointer.
+func findDuplicate(nums []int) int {
+	slow, fast := nums[0], nums[nums[0]]
+	for slow != fast {
+		slow, fast = nums[slow], nums[nums[fast]]
+	}
+	slow = 0
+	for slow != fast {
+		slow, fast = nums[slow], nums[fast]
+	}
+	return slow
+}
+```
+:::
+
+:::rust
+```rust
+// A sequence defined by f(x) either reaches 1 or loops. Floyd works on any such f.
+fn digit_square_sum(mut n: u32) -> u32 {
+    let mut s = 0;
+    while n > 0 { s += (n % 10).pow(2); n /= 10; }
+    s
+}
+
+fn is_happy(n: u32) -> bool {
+    let (mut slow, mut fast) = (n, digit_square_sum(n));
+    while fast != 1 && slow != fast {
+        slow = digit_square_sum(slow);
+        fast = digit_square_sum(digit_square_sum(fast));
+    }
+    fast == 1
+}
+
+// Array of n + 1 values in 1..n has a repeated value; treat i -> nums[i] as a "next" pointer.
+fn find_duplicate(nums: &[usize]) -> usize {
+    let (mut slow, mut fast) = (nums[0], nums[nums[0]]);
+    while slow != fast { slow = nums[slow]; fast = nums[nums[fast]]; }
+    slow = 0;
+    while slow != fast { slow = nums[slow]; fast = nums[fast]; }
+    slow
+}
+```
+:::
 
 `findDuplicate` is the cycle-start problem in disguise: two indices point at the same value, so that value is where the chain enters a loop. It needs O(1) space and does not modify the array, which is why it is asked.
 
