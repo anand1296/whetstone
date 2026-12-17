@@ -161,9 +161,9 @@ test('edit a plan, delete it, and start again when none are left', async ({ page
 
   // A new plan over the same topics picks the finished question up again.
   await page.getByRole('button', { name: /Start with everything/ }).click();
-  await expect(page.locator('.loop-ring')).toContainText('1/412');
+  await expect(page.locator('.loop-ring')).toContainText('1/415');
   await page.reload();
-  await expect(page.locator('.loop-ring')).toContainText('1/412');
+  await expect(page.locator('.loop-ring')).toContainText('1/415');
 });
 
 test('people who used the app before plans keep their topic filter as their first plan', async ({ page }) => {
@@ -197,7 +197,7 @@ test('people with progress but no filter get an Everything plan, not a question'
     { key: PROGRESS_KEY },
   );
   await page.goto('/');
-  await expect(card(page, 'Everything')).toContainText('1/412 done');
+  await expect(card(page, 'Everything')).toContainText('1/415 done');
 });
 
 test('review follows the plan you are working in, with the rest one click away', async ({ page }) => {
