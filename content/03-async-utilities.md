@@ -2600,3 +2600,184 @@ function aimd({ min = 1, max = 20, start = 4 } = {}) {
 - [Additive increase / multiplicative decrease](https://en.wikipedia.org/wiki/Additive_increase/multiplicative_decrease)
 
 Appears in an interview write-up shared online (second-hand; source unverified). The pool and the limit arithmetic were run on Node 22 with hand-controlled tasks and a random limit-change stress test.
+
+## How does RTK Query stop ten components from sending ten identical requests? Cache keys, subscriptions, keepUnusedDataFor, and how TanStack Query differs
+<!--
+id: query-cache-dedupe-subscriptions
+level: senior
+tags: react, rtk query, tanstack query, deduplication, caching, cache key, subscriptions, keepUnusedDataFor, gcTime, server state
+minutes: 22
+-->
+
+> [!PROMPT]
+> Ten components on one page all show the same post and all call the same query hook. Only one network request is sent. Explain how a data library such as RTK Query makes that happen: how the cache key is built, what "subscribing" means, what happens when the last component unmounts, and how long the data stays cached. Then say how TanStack Query's defaults differ, what is never deduplicated, and write a small version of the mechanism yourself.
+
+> [!HINT]
+> - What would you use as the key in a map of requests, so that `getPost(1)` and `getPost(2)` do not collide but two calls to `getPost(1)` do?
+> - If the first component starts the request and unmounts before it finishes, should the request be cancelled? What if nine others are still waiting?
+> - When the last component leaves, should the data be deleted immediately? What does a user who goes back one second later expect?
+> - Should two clicks on "Like" be merged into one request?
+
+> [!TLDR]
+> A data library keeps one cache entry per cache key. RTK Query builds the key from the endpoint name and its arguments (for example `getPost(1)`, with object keys sorted so argument order does not matter). The first component to ask starts the request and the cache entry holds the in-flight request; the other nine find the entry and subscribe to it, so they wait for the same result. Each component that uses the data is a subscriber, and the library counts them. When the last subscriber unmounts, the data is not deleted at once: it stays for `keepUnusedDataFor` seconds (60 by default), so coming back within that time costs no request, and the countdown restarts every time someone leaves. After that it is removed, and the next use fetches again. TanStack Query does the same deduplication with a query key, but its defaults differ: unused data is kept for `gcTime` (5 minutes) and data is considered stale immediately (`staleTime: 0`), so a new component showing cached data also refetches in the background. Mutations are never deduplicated: two clicks are two requests.
+
+### The mechanism in four parts
+
+1. **A cache key.** A string built from what makes the request unique: the endpoint and its arguments. RTK Query's default is the endpoint name plus the serialized arguments, for example `getPost(1)`. Arguments that are objects are serialized with their keys sorted, so `{ id: 1, lang: 'en' }` and `{ lang: 'en', id: 1 }` give the same key. Different arguments give different keys, so `getPost(1)` and `getPost(2)` are separate entries. If your arguments hold values that cannot be serialized (functions, class instances), the default key does not work and you need a custom `serializeQueryArgs`.
+2. **A shared in-flight request.** The cache entry is created when the first request starts, and it holds the pending request. A second caller with the same key finds the entry and does not start a new request.
+3. **Subscribers.** Every component that calls the hook with this key is a subscriber. The library counts them. This is how it knows when nobody is interested any more.
+4. **A timer for unused data.** When the count reaches zero, a timer starts. If someone subscribes before it fires, the timer is cancelled. If it fires, the entry is removed.
+
+That is the whole idea. It is the frontend version of request coalescing, the same pattern as single-flight on a server (see [what is a cache stampede](#cache-stampede-request-coalescing)).
+
+### Using it with RTK Query
+
+```tsx
+import { configureStore } from '@reduxjs/toolkit';
+import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';
+
+export const api = createApi({
+  reducerPath: 'api',
+  baseQuery: fetchBaseQuery({ baseUrl: 'https://api.example.com' }),
+  keepUnusedDataFor: 60, // seconds; this is the default, written out so you can see it
+  endpoints: (build) => ({
+    getPost: build.query<{ id: number; title: string }, number>({
+      query: (id) => `/posts/${id}`,
+    }),
+    likePost: build.mutation<void, number>({
+      query: (id) => ({ url: `/posts/${id}/like`, method: 'POST' }),
+    }),
+  }),
+});
+
+export const { useGetPostQuery, useLikePostMutation } = api;
+
+export const makeStore = () =>
+  configureStore({
+    reducer: { [api.reducerPath]: api.reducer },
+    middleware: (getDefault) => getDefault().concat(api.middleware),
+  });
+
+// Ten components, one request: all ten call the hook with the same argument.
+export function PostTitle({ id }: { id: number }) {
+  const { data, isLoading } = useGetPostQuery(id);
+  return <span>{isLoading ? '…' : data?.title}</span>;
+}
+```
+
+Rendering `<PostTitle id={1} />` ten times calls `useGetPostQuery(1)` ten times. The first call starts `GET /posts/1`. The other nine are subscribers of the same entry `getPost(1)`. All ten show a loading state, then all ten show the title, and the network sees one request. The hook returns the shared cache entry, so every component sees the same data.
+
+### The same mechanism, written by hand
+
+```ts
+// The same idea in about 50 lines: a cache key, a shared in-flight request, a subscriber count and a timer.
+type Entry<T> = {
+  promise: Promise<T>;
+  data?: T;
+  subscribers: number;
+  evictTimer?: ReturnType<typeof setTimeout>;
+};
+
+// A stable key: the endpoint name plus the arguments with their object keys sorted.
+export function cacheKey(endpoint: string, args: unknown): string {
+  const sorted = (v: unknown): unknown =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, sorted(x)]))
+      : v;
+  return `${endpoint}(${JSON.stringify(sorted(args))})`;
+}
+
+export class QueryCache {
+  private entries = new Map<string, Entry<unknown>>();
+  constructor(private keepUnusedDataForMs = 60_000) {}
+
+  has(key: string) { return this.entries.has(key); }
+
+  // Returns the data promise and an unsubscribe function.
+  subscribe<T>(key: string, fetcher: () => Promise<T>): { result: Promise<T>; unsubscribe: () => void } {
+    let entry = this.entries.get(key) as Entry<T> | undefined;
+    if (!entry) {
+      // First subscriber: start the request. Everyone after this finds the entry and just waits.
+      const created: Entry<T> = { subscribers: 0, promise: undefined as unknown as Promise<T> };
+      created.promise = fetcher().then(
+        (data) => { created.data = data; return data; },
+        (error) => { if (this.entries.get(key) === created) this.entries.delete(key); throw error; }, // never cache a failure
+      );
+      this.entries.set(key, created as Entry<unknown>);
+      entry = created;
+    }
+    clearTimeout(entry.evictTimer); // somebody is interested again: cancel the countdown
+    entry.subscribers++;
+
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      const current = entry!;
+      if (--current.subscribers === 0) {
+        // The last one left: keep the data for a while in case someone comes back, then drop it.
+        current.evictTimer = setTimeout(() => { if (this.entries.get(key) === current) this.entries.delete(key); }, this.keepUnusedDataForMs);
+      }
+    };
+    return { result: entry.promise, unsubscribe };
+  }
+}
+```
+
+What to notice:
+
+- `subscribe` returns both the shared promise and an `unsubscribe` function, which is what a hook would call in an effect cleanup.
+- The entry is created before the request finishes, so a second subscriber in the same tick finds it.
+- Unsubscribing twice must not break the count, so `unsubscribe` is idempotent.
+- When the count reaches zero the entry is not deleted; it is scheduled for deletion. A new subscriber cancels that.
+- A **failed** request is removed from the cache, so the next subscriber retries instead of getting the old error forever. Everyone already waiting receives the same error.
+
+### How it was tested
+
+The first four checks ran against the real RTK Query (version 2.x) in a simulated browser, with `fetch` replaced by a counter. The last two ran the hand-written cache and the real TanStack Query core (v5).
+
+| Check | Result |
+| --- | --- |
+| Ten components render `useGetPostQuery(1)` | One `GET /posts/1`; all ten show the loading state, then all ten show `Post 1` |
+| `getPost(1)` and `getPost(2)` | Two requests, two entries, named `getPost(1)` and `getPost(2)` |
+| Last subscriber leaves, 59 s pass, a component mounts again | No new request; the data was still there |
+| It leaves again, 59 s pass, then 2 s more | Removed 61 s after the last unsubscribe; the countdown had restarted from zero; the next use made a second request |
+| Two `likePost` mutations | Two `POST` requests: mutations are not shared |
+| Hand-written cache: 10 subscribers | One call; argument order does not change the key; evicted after 60 s; a failure is shared and not kept |
+| TanStack Query: 10 observers | One call. A new observer on loaded data refetches (`staleTime` 0) unless `staleTime` is set. The query is removed 5 minutes after the last observer leaves |
+
+### TanStack Query is the same idea with different defaults
+
+| | RTK Query | TanStack Query |
+| --- | --- | --- |
+| Cache key | Endpoint name plus arguments | `queryKey` array you write, for example `['post', 1]` |
+| Unused data kept for | `keepUnusedDataFor`: 60 seconds | `gcTime`: 5 minutes |
+| Considered fresh | Cached data is reused until you refetch or invalidate (no stale time by default) | `staleTime`: 0, so data is stale at once and a new mount refetches in the background |
+| Concurrent identical requests | Shared | Shared |
+| Mutations | Not shared | Not shared |
+
+The difference that surprises people: with TanStack Query's defaults, mounting a component on already-loaded data shows the data immediately **and** sends a background refetch, because the data is stale. Set `staleTime` to say how long data counts as fresh. The test confirms this: a new observer caused a second call, and with `staleTime: 60_000` it did not.
+
+### What deduplication does not do
+
+- **It is per page load.** Two browser tabs, or two users, each send their own request. Server and CDN layers handle that (see the [CDN](#cdn-how-it-works) and [stampede](#cache-stampede-request-coalescing) answers).
+- **It is not a freshness guarantee.** A cached value can be out of date. Use invalidation tags (RTK Query) or `invalidateQueries` (TanStack) after a mutation, and polling or refetch on focus where it matters.
+- **It does not merge different arguments.** Ten calls with ten different ids are ten requests. If the page needs many items, batch them in one request or use a list endpoint.
+- **It does not share writes.** Merging two clicks would drop the second, intentional write.
+- **A key mistake causes wrong data.** If the key leaves out something that changes the response (the logged-in user, the language), users can see each other's cached data. Include it in the arguments, and clear the cache on logout.
+
+### Follow-ups
+
+- **"What if the first component unmounts while the request is still running?"** The other nine are still subscribers, so the request continues. If it was the only one, libraries differ: some keep the request running and cache the result, some abort it. Either is fine as long as an unmounted component never writes state.
+- **"How does this work with React 18 strict mode, which mounts twice?"** The extra subscribe and unsubscribe happens within a tick; the count goes 1, 0, 1, and the timer is cancelled at once, so nothing is lost and no second request is sent.
+- **"How would you avoid the request waterfall?"** Start requests before components render (prefetch on route entry or hover) and put them in the same cache, so the hook finds the entry already there.
+- **"How do you write a test for this in your own code?"** Replace `fetch`, render the component several times, release the response, and assert on the number of calls, as above. Use fake timers for the unused-data window.
+- **"Is this the same as memoization?"** Memoization caches results for the same arguments inside one function. This also shares work in progress between callers, counts users of the entry, and expires it on a timer.
+
+### References
+
+- RTK Query documentation: "Cache Behavior" (subscriptions, `keepUnusedDataFor`, `serializeQueryArgs`).
+- TanStack Query documentation: "Important Defaults" (`staleTime`, `gcTime`) and "Query Keys".
+- The hand-written version of this idea with a TTL and stale-while-revalidate: [request deduplication plus a cache](#async-cache-dedupe-swr).
+
+Appears in a short social media post about cache stampedes and request coalescing (second-hand; source unverified), which describes RTK Query building a key from the endpoint and its arguments, nine components subscribing to the first one's request, and the 60-second `keepUnusedDataFor` default. The tests above confirm those behaviours in the versions installed at the time (RTK 2.16, TanStack Query core 5.108) and nothing else; defaults can change between versions, and the reference pages are not machine-verified. The code, the comparison and the hand-written cache are mine. The tests ran in Node with a simulated browser and a fake `fetch`.

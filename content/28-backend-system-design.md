@@ -9854,3 +9854,1168 @@ The model keeps one small record per review so that edits and removals can subtr
 - RFC 5861: `stale-while-revalidate` and `stale-if-error`.
 
 This is one of a set of Airbnb system design and backend questions a reader shared. The causes in the table are the usual suspects, not a diagnosis of any real system. The read model was run in all four languages against random review histories with duplicated and shuffled events: counts and sums always matched a recount from the latest version of every review.
+
+## What is a cache stampede? How request coalescing (single-flight) stops it, and where it lives: in your app, at the CDN edge and on your server
+<!--
+id: cache-stampede-request-coalescing
+level: senior
+tags: backend, caching, cache stampede, thundering herd, request coalescing, single-flight, deduplication, cdn, system design
+minutes: 26
+-->
+
+> [!PROMPT]
+> What is a cache stampede? Explain how it starts, why it can make itself worse, and how request coalescing (also called single-flight, request collapsing or deduplication) fixes it. Show where the same idea appears in a frontend data library, in a CDN and in your own server, write a working implementation, and say what each layer cannot protect you from.
+
+> [!HINT]
+> - A very popular key expires. What does the cache return to the next 1,000 requests, and where do they all go?
+> - Why does a slower database make the stampede last longer?
+> - If a thousand callers want the same value, how many of them actually need to do the work?
+> - What should the waiting callers receive if the one doing the work fails?
+
+> [!TLDR]
+> A cache stampede (also called a thundering herd or dogpile) happens when a popular key expires or is evicted and, until the value is rebuilt, every request that arrives finds the cache empty and goes to the database to rebuild the same value. The database slows down under the identical queries, so the rebuild takes longer, so more requests arrive during it, and the cache stays empty even longer: the stampede feeds itself. The fix is the same everywhere: let one request do the work and make the others wait for its result. That is request coalescing. You build it from a map of in-flight calls keyed by what is being loaded: the first caller starts the load and stores it in the map, later callers find it and wait, and the entry is removed when the load finishes, whether it succeeded or failed. Frontend libraries (RTK Query, TanStack Query) call it deduplication, CDNs (Fastly, Cloudflare) call it request collapsing, and Go's `singleflight` package is the best-known server version. Each layer only covers itself: one browser tab, one edge data center, one server process. Twenty instances can still send twenty rebuilds (the next question covers closing that gap).
+
+### What is a cache stampede?
+
+Take a home-page query that takes 200 ms and is read 1,000 times a second. The cache entry has a TTL of one minute.
+
+1. At the moment the entry expires, the next request finds the cache empty and starts the query.
+2. For the next 200 ms the entry is still missing, so about **200 more requests** also find it empty. Each starts the same query. The database now runs 200 identical queries instead of one.
+3. Because the database is busier, each query takes longer (say 2 seconds). Now 2,000 requests arrive during the rebuild, and every one of them queries the database too.
+4. The database is overloaded, queries time out, nothing gets written back to the cache, and the cache stays empty. The system does not recover by itself until the traffic drops.
+
+The numbers above are illustrative arithmetic, not a measurement, but the shape is real: the damage is proportional to the traffic on the key times the rebuild time, and a slow rebuild makes the next round worse.
+
+It is easy to confuse this with its neighbours:
+
+| Problem | What happens | Usual fix |
+| --- | --- | --- |
+| **Stampede** (thundering herd) | One hot key expires; many requests rebuild it at once | Request coalescing, a lease, serve stale |
+| **Avalanche** | Many keys expire at the same moment (same TTL, or the cache restarted) | TTL jitter, warm the cache, protect the database |
+| **Penetration** | Requests for keys that do not exist always miss and always reach the database | Cache "not found" briefly, a Bloom filter in front |
+
+### The fix: one request does the work, the rest wait
+
+Request coalescing means: for the same key, at most one load is in flight at a time. The first caller creates it, everyone who arrives while it is running waits for its result, and when it finishes everyone gets the same answer. The database sees one query however many callers there are.
+
+The same idea has different names depending on the layer, which is a common interview trap:
+
+- **In the app**: deduplication (RTK Query, TanStack Query, SWR).
+- **At the edge**: request collapsing or coalescing (CDNs).
+- **On the server**: single-flight (Go), coalescing, "one loader per missing key".
+
+### Implementation
+
+The code is a cache-aside reader with a TTL and an in-flight map. `coalesce = false` is the unprotected version so you can compare them. The clock and the database are passed in, so the behaviour can be tested without waiting.
+
+:::nodejs
+```ts
+// One in-flight load per key: the first caller does the work, the others wait for its result.
+export class Flights<T> {
+  readonly stats = { loads: 0, joined: 0 };
+  private inflight = new Map<string, Promise<T>>();
+
+  run(key: string, load: () => Promise<T>): Promise<T> {
+    const running = this.inflight.get(key);
+    if (running) {
+      this.stats.joined++;
+      return running; // join the call that is already in flight
+    }
+    this.stats.loads++;
+    const call = (async () => load())().finally(() => this.inflight.delete(key)); // success or failure: forget it
+    this.inflight.set(key, call);
+    return call;
+  }
+}
+
+// A cache-aside reader with a TTL. `coalesce = false` is the unprotected version, for comparison.
+export class Cache<T> {
+  private entries = new Map<string, { value: T; expiresAt: number }>();
+  private flights = new Flights<T>();
+
+  constructor(
+    private database: (key: string) => Promise<T>,
+    private now: () => number,
+    private ttlMs: number,
+    private coalesce = true,
+  ) {}
+
+  get stats() {
+    return this.flights.stats;
+  }
+
+  async get(key: string): Promise<T> {
+    const hit = this.entries.get(key);
+    if (hit && hit.expiresAt > this.now()) return hit.value;
+
+    const rebuild = async () => {
+      const value = await this.database(key); // the expensive part
+      this.entries.set(key, { value, expiresAt: this.now() + this.ttlMs });
+      return value;
+    };
+    return this.coalesce ? this.flights.run(key, rebuild) : rebuild();
+  }
+}
+```
+:::
+
+:::java
+```java
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+
+// One in-flight load per key: the first caller does the work, the others wait for its result.
+final class Flights<V> {
+    final AtomicInteger loads = new AtomicInteger();
+    final AtomicInteger joined = new AtomicInteger();
+    private final ConcurrentHashMap<String, CompletableFuture<V>> inflight = new ConcurrentHashMap<>();
+
+    V run(String key, Callable<V> load) throws Exception {
+        CompletableFuture<V> mine = new CompletableFuture<>();
+        CompletableFuture<V> running = inflight.putIfAbsent(key, mine);
+        if (running != null) {
+            joined.incrementAndGet();
+            return await(running); // join the call that is already in flight
+        }
+        loads.incrementAndGet();
+        try {
+            V value = load.call();
+            inflight.remove(key, mine); // forget it before waking the waiters
+            mine.complete(value);
+            return value;
+        } catch (Throwable e) {
+            inflight.remove(key, mine);
+            mine.completeExceptionally(e); // the waiters get the same failure; nothing is cached
+            throw e;
+        }
+    }
+
+    private static <V> V await(CompletableFuture<V> future) throws Exception {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception cause) throw cause;
+            throw e;
+        }
+    }
+}
+
+interface Database<V> {
+    V query(String key) throws Exception;
+}
+
+// A cache-aside reader with a TTL. coalesce = false is the unprotected version, for comparison.
+final class Cache<V> {
+    private record Entry<V>(V value, long expiresAt) {}
+
+    private final ConcurrentHashMap<String, Entry<V>> entries = new ConcurrentHashMap<>();
+    final Flights<V> flights = new Flights<>();
+    private final Database<V> database;
+    private final LongSupplier now;
+    private final long ttlMs;
+    private final boolean coalesce;
+
+    Cache(Database<V> database, LongSupplier now, long ttlMs, boolean coalesce) {
+        this.database = database;
+        this.now = now;
+        this.ttlMs = ttlMs;
+        this.coalesce = coalesce;
+    }
+
+    V get(String key) throws Exception {
+        Entry<V> hit = entries.get(key);
+        if (hit != null && hit.expiresAt() > now.getAsLong()) return hit.value();
+
+        Callable<V> rebuild = () -> {
+            V value = database.query(key); // the expensive part
+            entries.put(key, new Entry<>(value, now.getAsLong() + ttlMs));
+            return value;
+        };
+        return coalesce ? flights.run(key, rebuild) : rebuild.call();
+    }
+}
+```
+:::
+
+:::go
+```go
+package main
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// call is one load that is in flight: the first caller fills it in, the others wait on done.
+type call[V any] struct {
+	done  chan struct{}
+	value V
+	err   error
+}
+
+// Flights runs at most one load per key at a time.
+type Flights[V any] struct {
+	Loads, Joined atomic.Int32
+	mu            sync.Mutex
+	inflight      map[string]*call[V]
+}
+
+func NewFlights[V any]() *Flights[V] { return &Flights[V]{inflight: map[string]*call[V]{}} }
+
+func (f *Flights[V]) Run(key string, load func() (V, error)) (V, error) {
+	f.mu.Lock()
+	if c, ok := f.inflight[key]; ok {
+		f.mu.Unlock()
+		f.Joined.Add(1)
+		<-c.done // join the call that is already in flight
+		return c.value, c.err
+	}
+	c := &call[V]{done: make(chan struct{})}
+	f.inflight[key] = c
+	f.mu.Unlock()
+	f.Loads.Add(1)
+
+	defer func() { // runs even if load panics, so the waiters are never stuck
+		f.mu.Lock()
+		delete(f.inflight, key) // forget it: success or failure
+		f.mu.Unlock()
+		close(c.done)
+	}()
+	c.value, c.err = load()
+	return c.value, c.err
+}
+
+type entry[V any] struct {
+	value     V
+	expiresAt time.Time
+}
+
+// Cache is a cache-aside reader with a TTL. Coalesce = false is the unprotected version, for comparison.
+type Cache[V any] struct {
+	Flights  *Flights[V]
+	database func(key string) (V, error)
+	now      func() time.Time
+	ttl      time.Duration
+	coalesce bool
+
+	mu      sync.Mutex
+	entries map[string]entry[V]
+}
+
+func NewCache[V any](database func(string) (V, error), now func() time.Time, ttl time.Duration, coalesce bool) *Cache[V] {
+	return &Cache[V]{Flights: NewFlights[V](), database: database, now: now, ttl: ttl, coalesce: coalesce, entries: map[string]entry[V]{}}
+}
+
+func (c *Cache[V]) Get(key string) (V, error) {
+	c.mu.Lock()
+	hit, ok := c.entries[key]
+	c.mu.Unlock()
+	if ok && hit.expiresAt.After(c.now()) {
+		return hit.value, nil
+	}
+
+	rebuild := func() (V, error) {
+		value, err := c.database(key) // the expensive part
+		if err != nil {
+			return value, err
+		}
+		c.mu.Lock()
+		c.entries[key] = entry[V]{value, c.now().Add(c.ttl)}
+		c.mu.Unlock()
+		return value, nil
+	}
+	if c.coalesce {
+		return c.Flights.Run(key, rebuild)
+	}
+	return rebuild()
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+// One load that is in flight: the first caller fills in `result`, the others wait on `done`.
+struct Flight<V> {
+    result: Mutex<Option<Result<V, String>>>,
+    done: Condvar,
+}
+
+// Runs at most one load per key at a time.
+struct Flights<V> {
+    loads: AtomicUsize,
+    joined: AtomicUsize,
+    inflight: Mutex<HashMap<String, Arc<Flight<V>>>>,
+}
+
+impl<V: Clone> Flights<V> {
+    fn new() -> Self {
+        Flights { loads: AtomicUsize::new(0), joined: AtomicUsize::new(0), inflight: Mutex::new(HashMap::new()) }
+    }
+
+    fn run(&self, key: &str, load: impl FnOnce() -> Result<V, String>) -> Result<V, String> {
+        let (flight, leader) = {
+            let mut map = self.inflight.lock().unwrap();
+            match map.get(key) {
+                Some(running) => (Arc::clone(running), false), // join the call that is already in flight
+                None => {
+                    let flight = Arc::new(Flight { result: Mutex::new(None), done: Condvar::new() });
+                    map.insert(key.to_string(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+
+        if !leader {
+            self.joined.fetch_add(1, Ordering::SeqCst);
+            let mut result = flight.result.lock().unwrap();
+            while result.is_none() {
+                result = flight.done.wait(result).unwrap();
+            }
+            return result.clone().unwrap();
+        }
+
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        // A panic in the load becomes an error, so the waiters are never stuck.
+        let outcome = catch_unwind(AssertUnwindSafe(load)).unwrap_or_else(|_| Err("load panicked".to_string()));
+        self.inflight.lock().unwrap().remove(key); // forget it: success or failure
+        *flight.result.lock().unwrap() = Some(outcome.clone());
+        flight.done.notify_all();
+        outcome
+    }
+}
+
+// A cache-aside reader with a TTL. `coalesce = false` is the unprotected version, for comparison.
+struct Cache<V> {
+    entries: Mutex<HashMap<String, (V, u64)>>, // value and expiry time in ms
+    flights: Flights<V>,
+    database: Box<dyn Fn(&str) -> Result<V, String> + Send + Sync>,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    ttl_ms: u64,
+    coalesce: bool,
+}
+
+impl<V: Clone> Cache<V> {
+    fn new(
+        database: Box<dyn Fn(&str) -> Result<V, String> + Send + Sync>,
+        now: Box<dyn Fn() -> u64 + Send + Sync>,
+        ttl_ms: u64,
+        coalesce: bool,
+    ) -> Self {
+        Cache { entries: Mutex::new(HashMap::new()), flights: Flights::new(), database, now, ttl_ms, coalesce }
+    }
+
+    fn get(&self, key: &str) -> Result<V, String> {
+        if let Some((value, expires_at)) = self.entries.lock().unwrap().get(key) {
+            if *expires_at > (self.now)() {
+                return Ok(value.clone());
+            }
+        }
+        let rebuild = || {
+            let value = (self.database)(key)?; // the expensive part
+            let expires_at = (self.now)() + self.ttl_ms;
+            self.entries.lock().unwrap().insert(key.to_string(), (value.clone(), expires_at));
+            Ok(value)
+        };
+        if self.coalesce { self.flights.run(key, rebuild) } else { rebuild() }
+    }
+}
+```
+:::
+
+What to notice in the code:
+
+- **The map holds a call only while it is running.** The entry is removed when the load finishes, on success and on failure, so the map cannot grow and a failed load is never remembered.
+- **Failure is shared.** If the one load fails, every waiter gets that same error. That is correct (they all wanted the same thing) but it means one failure hits many callers at once, so callers need their own retry with backoff, not an instant retry (see the resilience answer, [timeouts, retries and circuit breakers](#resilience-timeouts-retries-circuit-breaker)).
+- **The key decides what is shared.** Anything that changes the answer (user, language, permissions) must be part of the key, or you will hand one person another person's data.
+- **The slow work never runs while holding a lock.** The lock (in Go, Java and Rust) only protects the map lookup. Holding it during the database call would serialize every key.
+- **`joined` is a useful metric.** It counts the requests that were saved from going to the database. A sudden jump means a hot key is being hammered.
+
+### How it was tested
+
+| Check | Result |
+| --- | --- |
+| 100 requests on a cold key, no protection | 100 database queries, 100 running at the same time |
+| The same 100 requests with coalescing | 1 query, 99 joined, the same value for all 100 |
+| 3 keys, 10 requests each | 3 queries (keys do not wait for each other) |
+| Entry expires, 50 requests arrive | 1 query for the rebuild; a request just before expiry costs nothing |
+| The load fails with 10 waiting | All 10 get the error, 1 query, nothing cached, the next request tries again and succeeds |
+
+The database is a fake whose queries wait at a gate, so the test can hold the first query open while the others arrive. Nothing here used a real database, so it shows the logic and not real timing.
+
+### Where you find it: three layers
+
+| Layer | Who does it | What is shared | What it cannot cover |
+| --- | --- | --- | --- |
+| **In your app** | RTK Query builds a cache key from the endpoint and its arguments; the first component starts the request and the other nine subscribe to the same entry | Requests inside one browser tab | Other tabs and other users: a million users are a million tabs |
+| **At the edge** | CDNs such as Cloudflare and Fastly collapse simultaneous requests for the same URL into one request to your origin and make the others wait | Requests reaching one edge data center | Other data centers, and anything not cacheable (see below) |
+| **On your server** | Requests for the same key inside one process share a single in-flight call (the code above) | One process | Other instances: 20 instances can still send 20 rebuilds |
+
+**1. In your app.** The details of how the frontend version works (the key, the subscriber count and how long unused data is kept) are in [how RTK Query deduplicates requests](#query-cache-dedupe-subscriptions). A hand-written version with expiry and stale data is in [request deduplication plus a cache](#async-cache-dedupe-swr).
+
+**2. At the edge.** For a cache miss the CDN lets the first request go to the origin and queues the rest. Cloudflare describes this as a cache lock: only the first request is forwarded, the others wait, and the response is then streamed to all of them. Fastly describes it as simultaneous cache misses within a single data center being collapsed into one request to the origin, which also happens by default for misses. Three details are worth knowing:
+
+- **It is per data center.** Each point of presence collapses its own requests, so many data centers can still send many requests. A shield (a tier between edges and origin) reduces that; see [how a CDN works](#cdn-how-it-works).
+- **Uncacheable responses break it.** If the origin's answer cannot be cached (for example it is `private` or sets a cookie), it cannot be used to answer the queued requests, so they are each sent to the origin after all. Fastly's answer is a hit-for-pass marker that tells later requests not to queue. Until the marker exists, you pay for the waiting and the extra requests.
+- **One slow origin response makes many callers wait or fail**, because they all succeed or fail with the one request that reached the origin. Set an origin timeout.
+
+**3. On your server.** This is the code above. It is the layer you control completely, and the only one that protects a database or a downstream service that is not behind a CDN.
+
+### Pitfalls
+
+- **No deadline on the shared load.** If the load hangs, every waiter hangs with it. Give the load its own timeout.
+- **One caller cancels the shared load.** If the first caller disconnects and the load is tied to its request, all the others fail. Run the shared load with a deadline of its own, or cancel it only when the last waiter has left. This code does not handle cancellation, and the tests do not cover it.
+- **Coalescing the wrong things.** Writes and anything with side effects must never share a call. Coalescing is for reads.
+- **Treating it as the whole solution.** It protects one process. Combine it with stale-while-revalidate, TTL jitter and a lease across instances, which are the subject of [the next question](#cache-stampede-many-instances), and with the other patterns in [caching strategies for backends](#backend-caching-strategies).
+
+### Follow-ups
+
+- **"How is this different from a mutex around the cache?"** A plain lock around "check and load" would work for one key but would make every key wait for every other key, and waiters would then each repeat the load one after another once they get the lock (unless they re-check). Single-flight is per key and gives all waiters the one result.
+- **"What if the load takes 10 seconds?"** Everyone waits 10 seconds. Prefer serving stale data while one request refreshes, and set a timeout.
+- **"Does the CDN make my server-side coalescing unnecessary?"** No. It only helps for cacheable URLs and only per data center. Your API behind authentication, and your database, still need their own protection.
+- **"How do you know it is working in production?"** Track how many requests joined an in-flight call, how many loads ran, and the database's query concurrency on hot keys.
+- **"What about the first request after a deploy?"** The cache is cold for every key at once. Warm the hot keys before taking traffic, or roll out gradually.
+
+### References
+
+- Go's `golang.org/x/sync/singleflight` package documentation.
+- Cloudflare documentation, "Default cache behavior" (cache lock): https://developers.cloudflare.com/cache/concepts/default-cache-behavior
+- Fastly documentation, "Request collapsing": https://www.fastly.com/documentation/guides/concepts/cache/request-collapsing/
+- Vattani, Chierichetti and Lowenstein, "Optimal Probabilistic Cache Stampede Prevention" (VLDB 2015).
+
+Appears in a short social media post about cache stampedes and request coalescing (second-hand; source unverified). The post's three layers (app, edge, server) are covered here; the arithmetic, the code and the tests are mine. The edge behaviour was checked against the Cloudflare and Fastly documentation linked above and may differ by plan or configuration. The code was run in all four languages against a fake database; no real database, cache server or CDN was used.
+
+## Request coalescing only covers one process: with 20 instances a hot key still triggers 20 rebuilds. How do you close the gap (lease, stale-while-revalidate, TTL jitter, early refresh)?
+<!--
+id: cache-stampede-many-instances
+level: lead
+tags: backend, caching, cache stampede, distributed lock, lease, stale-while-revalidate, ttl jitter, xfetch, redis, system design
+minutes: 28
+-->
+
+> [!PROMPT]
+> Your service runs 20 instances behind a load balancer and shares one Redis cache. Each instance already coalesces concurrent requests for the same key, so one instance sends one rebuild. Yet when a hot key expires the database still sees 20 identical rebuilds, and for an expensive query that is too many. How do you close the gap? Compare a distributed lock (a lease), serving stale data while one caller refreshes, TTL jitter and probabilistic early refresh. Say what each one costs, what happens when the lock holder crashes, and what you would pick.
+
+> [!HINT]
+> - Which part of "one request does the work" stops being true when there is more than one process?
+> - A lock is held by a server that then dies. How does anyone else ever get the lock?
+> - What do the callers that lose the race do: wait, or answer with the old value?
+> - Can you avoid a lock completely by refreshing a little before the entry expires?
+
+> [!TLDR]
+> In-process coalescing gives you at most one rebuild per instance, so n instances can still send n rebuilds. To get one rebuild for the whole fleet, put a lease in the shared store: `SET lease:key token NX PX 5000` succeeds for exactly one caller, which rebuilds and then releases the lease with a compare-and-delete (so it never deletes someone else's). The lease expires by itself, so a holder that crashes cannot block the key forever. The callers that lose either wait and poll until the value appears, or, better, serve the slightly stale value they already have while the winner refreshes (stale-while-revalidate). Two cheaper tools reduce the damage without any lock: add jitter to TTLs so keys do not all expire together, and refresh probabilistically just before expiry (XFetch) so one request usually rebuilds the value before it expires. The lease is an efficiency tool, not a correctness guarantee: a rebuild slower than the lease means two instances load, so the rebuild must be safe to run twice.
+
+### The gap
+
+In-process coalescing (the previous answer, [what is a cache stampede](#cache-stampede-request-coalescing)) is a map inside one process. With 20 instances, each one sees the empty key, each one starts its own single-flight, and the database receives 20 queries. That is a big improvement on 1,000, and for a cheap query it may be enough. For a heavy aggregate, a report or a call to a metered API, 20 (or 200 on a large fleet) identical rebuilds is exactly the load you were trying to avoid, and it happens on every expiry. In the test below the count is exactly 20 for 20 instances, however many requests each one receives.
+
+### Four tools
+
+| Tool | What it does | Stops | Cost |
+| --- | --- | --- | --- |
+| **Lease** (distributed lock with expiry) | One instance wins the right to rebuild; the others wait or serve stale | A stampede on one hot key | One extra shared-store round trip; waiting callers; the lease must expire |
+| **Stale-while-revalidate** | Keep the value past its fresh time; serve it while one caller refreshes | Latency spikes during the rebuild | Callers may see data a little out of date |
+| **TTL jitter** | Randomise each key's TTL, for example 60 s minus up to 20% | An avalanche: many keys expiring together | Nothing, except less predictable expiry times |
+| **Probabilistic early refresh** (XFetch) | Each request may refresh early, with a chance that grows as expiry nears | A stampede, without any lock | Needs the rebuild time and expiry stored; some early rebuilds |
+
+They combine well: jitter spreads expiry across keys, the lease makes one instance rebuild, and stale-while-revalidate means nobody waits for it.
+
+### The lease
+
+A lease is a lock that expires. In Redis it is one command: `SET lease:home <token> NX PX 5000`. `NX` means "only if it does not exist", so exactly one caller gets `OK`; `PX 5000` means it disappears after 5 seconds. The winner:
+
+1. Checks the cache again (someone may have filled it just before), then loads from the database and writes the result.
+2. Releases the lease with a **compare-and-delete**: delete the key only if it still holds *my* token. This needs a tiny Lua script (or a Redis function) because "check then delete" in two commands could delete a lease that has since passed to someone else.
+
+Why the expiry matters: if the holder crashes, is paused for a long time or loses its network, nobody releases the lease. Without an expiry the key would be stuck forever. With it, the lease ends by itself and another instance takes over (the test below simulates exactly this).
+
+**The lease is an optimisation, not mutual exclusion.** If the rebuild takes longer than the lease, the lease expires while the first instance is still working, and a second instance takes it: now two rebuilds run. This is fine for a cache (both write a correct value) and that is the point: make the rebuild safe to run twice. Do not use this kind of lease to protect something that must never run twice, such as charging a card. That needs a database constraint, an idempotency key or a fencing token. The distributed-locking debate (Redlock and its critics) is about correctness; here we only want efficiency, so one Redis with a short lease is enough.
+
+**What do the losers do?**
+
+- **Wait and poll** until the value shows up, with a small sleep between checks (add jitter so waiters do not poll in lockstep). The waiters are bounded: when the lease ends one of them takes over. Cap the total wait and fall back to loading yourself or returning an error.
+- **Serve stale.** If you still have the old value, return it immediately and let the winner refresh. This is nearly always better for latency.
+
+### Stale-while-revalidate
+
+Store each value with two times: a *fresh* time (how long it is correct enough to serve without question) and a longer *stale* time (how long the store keeps it). The code stores `freshUntil` inside the value and gives the key a TTL of fresh plus stale. A request then finds one of three states:
+
+| State | What the request does |
+| --- | --- |
+| Fresh | Return it |
+| Stale (past `freshUntil`, still stored) | Try the lease. The winner refreshes; everyone else returns the old value at once |
+| Missing | Nothing to serve: coalesce in-process, take the lease, load; everybody else waits |
+
+In the test, 200 requests spread over 20 instances arrive after the fresh time. One refreshes. **199 are answered immediately with the old value while the database is still busy**, and the next request after the refresh sees the new value. The HTTP version of the same idea is `Cache-Control: stale-while-revalidate` (RFC 5861).
+
+The cost is staleness: users may see data up to the stale window old. That is fine for a product page or a feed and wrong for an account balance, a permission or a price you are about to charge. In this code the winner refreshes inline, so that one request pays the full latency; in production run the refresh in the background so even that request is fast.
+
+### Jitter and early refresh
+
+**Jitter** solves a related problem. If you fill a thousand keys at the same moment with the same 60 s TTL, they all expire at the same moment (an avalanche). Giving each a TTL between 48 and 60 seconds spreads the expiries. The test checks that 1,000 jittered TTLs stay within the range and that no one-second bucket holds more than 15% of them.
+
+**Probabilistic early refresh** needs no lock. When a request reads a value, it decides whether to refresh it early. With `delta` the time a rebuild takes, `beta` a tuning factor (1 is the usual start) and `random` a number in (0, 1], refresh if
+
+```text
+now - delta * beta * ln(random) >= expiry
+```
+
+Because `ln(random)` is negative, the left side is a little in the future, by a random amount that is on average `delta * beta`. So with a 100 ms rebuild, a request one second before expiry almost never refreshes; one rebuild-time (100 ms) before expiry about 37% do; at expiry all do. In practice a single request refreshes shortly before the expiry, and the value never expires under traffic. The test measured this: under 0.1% at one second early, between 33% and 41% at one rebuild-time early, and 100% at expiry. A slower rebuild (larger `delta`) refreshes earlier, which is what you want. It only works for keys that are read often; a key nobody reads just expires, which is fine.
+
+### Choosing
+
+| Situation | Pick |
+| --- | --- |
+| Cheap rebuild, a few instances | In-process coalescing alone |
+| Expensive rebuild, large fleet | Lease plus stale-while-revalidate |
+| Many keys filled together (cache warm-up, restart) | TTL jitter, and warm gradually |
+| You want no lock and have a hot key | Early refresh, plus in-process coalescing |
+| Stale data is unacceptable | Lease with waiting, and an honest timeout |
+
+### Implementation
+
+The shared store is an interface (`get`, `set`, `setIfAbsent`, `deleteIfEquals`) that maps to Redis `GET`, `SET ... PX`, `SET ... NX PX` and a compare-and-delete script. The clock is passed in. In the tests the store is a fake with a virtual clock, so the lease can "expire" instantly.
+
+:::nodejs
+```ts
+// What we need from a shared store such as Redis.
+export interface Store {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ttlMs: number): Promise<void>;
+  setIfAbsent(key: string, value: string, ttlMs: number): Promise<boolean>; // SET key value NX PX ttl
+  deleteIfEquals(key: string, value: string): Promise<boolean>;             // compare-and-delete, a small Lua script
+}
+
+// One load per key inside this process (the single-flight from the previous answer, shortened).
+class Flights<T> {
+  joined = 0;
+  private inflight = new Map<string, Promise<T>>();
+  run(key: string, load: () => Promise<T>): Promise<T> {
+    const running = this.inflight.get(key);
+    if (running) { this.joined++; return running; }
+    const call = (async () => load())().finally(() => this.inflight.delete(key));
+    this.inflight.set(key, call);
+    return call;
+  }
+}
+
+interface Entry { value: string; freshUntil: number }
+export interface Options { freshMs: number; staleMs: number; leaseMs: number; pollMs: number; useLease: boolean }
+
+// One instance of the service. Many of these share one Store.
+export class SharedCache {
+  readonly stats = { loads: 0, leaseWaits: 0, servedStale: 0 };
+  readonly flights = new Flights<string>();
+  private seq = 0;
+
+  constructor(
+    private id: string,
+    private store: Store,
+    private database: (key: string) => Promise<string>,
+    private now: () => number,
+    private sleep: (ms: number) => Promise<void>,
+    private o: Options,
+  ) {}
+
+  async get(key: string): Promise<string> {
+    const entry = await this.read(key);
+    if (entry && entry.freshUntil > this.now()) return entry.value; // fresh
+
+    if (entry) {
+      // Stale but still stored: exactly one caller (whoever wins the lease) refreshes; everybody else serves the old value now.
+      const token = this.token();
+      if (!(await this.tryLease(key, token))) { this.stats.servedStale++; return entry.value; }
+      try { return await this.rebuild(key); } finally { await this.release(key, token); }
+    }
+    return this.flights.run(key, () => this.coldLoad(key)); // nothing stored: one load per instance, one per fleet with the lease
+  }
+
+  private async coldLoad(key: string): Promise<string> {
+    let waited = false;
+    for (;;) {
+      const entry = await this.read(key);
+      if (entry && entry.freshUntil > this.now()) return entry.value; // another instance filled it while we waited
+
+      const token = this.token();
+      if (await this.tryLease(key, token)) {
+        try {
+          const again = await this.read(key); // double-check after winning the lease
+          return again && again.freshUntil > this.now() ? again.value : await this.rebuild(key);
+        } finally { await this.release(key, token); }
+      }
+      if (!waited) { waited = true; this.stats.leaseWaits++; }
+      await this.sleep(this.o.pollMs); // somebody else is rebuilding: poll
+    }
+  }
+
+  private async rebuild(key: string): Promise<string> {
+    const value = await this.database(key); // the expensive part
+    this.stats.loads++;
+    const entry: Entry = { value, freshUntil: this.now() + this.o.freshMs };
+    await this.store.set(key, JSON.stringify(entry), this.o.freshMs + this.o.staleMs); // stored longer than it is fresh
+    return value;
+  }
+
+  private async read(key: string): Promise<Entry | null> {
+    const raw = await this.store.get(key);
+    return raw === null ? null : (JSON.parse(raw) as Entry);
+  }
+  private token() { return `${this.id}:${++this.seq}`; }
+  private async tryLease(key: string, token: string) {
+    return !this.o.useLease || (await this.store.setIfAbsent(`lease:${key}`, token, this.o.leaseMs)); // the lease expires if its holder dies
+  }
+  private async release(key: string, token: string) {
+    if (this.o.useLease) await this.store.deleteIfEquals(`lease:${key}`, token); // only our own lease, never somebody else's
+  }
+}
+
+// Spread expiry times: 60 s with 20% jitter expires somewhere between 48 s and 60 s.
+export function jitteredTtl(baseMs: number, fraction: number, random: () => number): number {
+  return Math.round(baseMs * (1 - fraction * random()));
+}
+
+// Probabilistic early refresh (XFetch): the closer to expiry, the likelier a request refreshes now.
+// `computeMs` is how long a rebuild takes; `random()` returns a number in (0, 1].
+export function shouldRefreshEarly(now: number, expiresAt: number, computeMs: number, beta: number, random: () => number): boolean {
+  return now - computeMs * beta * Math.log(random()) >= expiresAt;
+}
+```
+:::
+
+:::java
+```java
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+
+// What we need from a shared store such as Redis.
+interface Store {
+    String get(String key);
+    void set(String key, String value, long ttlMs);
+    boolean setIfAbsent(String key, String value, long ttlMs); // SET key value NX PX ttl
+    boolean deleteIfEquals(String key, String value);          // compare-and-delete, a small Lua script
+}
+
+interface Database {
+    String query(String key) throws Exception;
+}
+
+record Options(long freshMs, long staleMs, long leaseMs, long pollMs, boolean useLease) {}
+
+// One load per key inside this process (the single-flight from the previous answer, shortened).
+final class Flights {
+    final AtomicInteger joined = new AtomicInteger();
+    private final ConcurrentHashMap<String, CompletableFuture<String>> inflight = new ConcurrentHashMap<>();
+
+    String run(String key, Callable<String> load) throws Exception {
+        CompletableFuture<String> mine = new CompletableFuture<>();
+        CompletableFuture<String> running = inflight.putIfAbsent(key, mine);
+        if (running != null) {
+            joined.incrementAndGet();
+            try { return running.get(); } catch (ExecutionException e) { throw e.getCause() instanceof Exception c ? c : e; }
+        }
+        try {
+            String value = load.call();
+            inflight.remove(key, mine);
+            mine.complete(value);
+            return value;
+        } catch (Throwable e) {
+            inflight.remove(key, mine);
+            mine.completeExceptionally(e);
+            throw e;
+        }
+    }
+}
+
+// One instance of the service. Many of these share one Store.
+final class SharedCache {
+    private record Entry(String value, long freshUntil) {}
+
+    final AtomicInteger loads = new AtomicInteger(), leaseWaits = new AtomicInteger(), servedStale = new AtomicInteger();
+    final Flights flights = new Flights();
+    private final AtomicInteger seq = new AtomicInteger();
+    private final String id;
+    private final Store store;
+    private final Database database;
+    private final LongSupplier now;
+    private final Options o;
+
+    SharedCache(String id, Store store, Database database, LongSupplier now, Options o) {
+        this.id = id; this.store = store; this.database = database; this.now = now; this.o = o;
+    }
+
+    String get(String key) throws Exception {
+        Entry entry = read(key);
+        if (entry != null && entry.freshUntil() > now.getAsLong()) return entry.value(); // fresh
+
+        if (entry != null) {
+            // Stale but still stored: exactly one caller (whoever wins the lease) refreshes; everybody else serves the old value now.
+            String token = token();
+            if (!tryLease(key, token)) { servedStale.incrementAndGet(); return entry.value(); }
+            try { return rebuild(key); } finally { release(key, token); }
+        }
+        return flights.run(key, () -> coldLoad(key)); // nothing stored: one load per instance, one per fleet with the lease
+    }
+
+    private String coldLoad(String key) throws Exception {
+        boolean waited = false;
+        while (true) {
+            Entry entry = read(key);
+            if (entry != null && entry.freshUntil() > now.getAsLong()) return entry.value(); // another instance filled it while we waited
+
+            String token = token();
+            if (tryLease(key, token)) {
+                try {
+                    Entry again = read(key); // double-check after winning the lease
+                    return again != null && again.freshUntil() > now.getAsLong() ? again.value() : rebuild(key);
+                } finally { release(key, token); }
+            }
+            if (!waited) { waited = true; leaseWaits.incrementAndGet(); }
+            Thread.sleep(o.pollMs()); // somebody else is rebuilding: poll
+        }
+    }
+
+    private String rebuild(String key) throws Exception {
+        String value = database.query(key); // the expensive part
+        loads.incrementAndGet();
+        long freshUntil = now.getAsLong() + o.freshMs();
+        store.set(key, freshUntil + "|" + value, o.freshMs() + o.staleMs()); // stored longer than it is fresh
+        return value;
+    }
+
+    private Entry read(String key) {
+        String raw = store.get(key);
+        if (raw == null) return null;
+        int bar = raw.indexOf('|');
+        return new Entry(raw.substring(bar + 1), Long.parseLong(raw.substring(0, bar)));
+    }
+    private String token() { return id + ":" + seq.incrementAndGet(); }
+    private boolean tryLease(String key, String token) {
+        return !o.useLease() || store.setIfAbsent("lease:" + key, token, o.leaseMs()); // the lease expires if its holder dies
+    }
+    private void release(String key, String token) {
+        if (o.useLease()) store.deleteIfEquals("lease:" + key, token); // only our own lease, never somebody else's
+    }
+}
+
+final class Timing {
+    private Timing() {}
+
+    // Spread expiry times: 60 s with 20% jitter expires somewhere between 48 s and 60 s.
+    static long jitteredTtl(long baseMs, double fraction, java.util.function.DoubleSupplier random) {
+        return Math.round(baseMs * (1 - fraction * random.getAsDouble()));
+    }
+
+    // Probabilistic early refresh (XFetch): the closer to expiry, the likelier a request refreshes now.
+    // computeMs is how long a rebuild takes; random returns a number in (0, 1].
+    static boolean shouldRefreshEarly(long now, long expiresAt, double computeMs, double beta, java.util.function.DoubleSupplier random) {
+        return now - computeMs * beta * Math.log(random.getAsDouble()) >= expiresAt;
+    }
+}
+```
+:::
+
+:::go
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Store is what we need from a shared store such as Redis.
+type Store interface {
+	Get(key string) (string, bool)
+	Set(key, value string, ttl time.Duration)
+	SetIfAbsent(key, value string, ttl time.Duration) bool // SET key value NX PX ttl
+	DeleteIfEquals(key, value string) bool                 // compare-and-delete, a small Lua script
+}
+
+type Options struct {
+	Fresh, Stale, Lease, Poll time.Duration
+	UseLease                  bool
+}
+
+// Flights runs one load per key inside this process (the single-flight from the previous answer, shortened).
+type Flights struct {
+	Joined   atomic.Int32
+	mu       sync.Mutex
+	inflight map[string]*call
+}
+
+type call struct {
+	done  chan struct{}
+	value string
+	err   error
+}
+
+func (f *Flights) Run(key string, load func() (string, error)) (string, error) {
+	f.mu.Lock()
+	if f.inflight == nil {
+		f.inflight = map[string]*call{}
+	}
+	if c, ok := f.inflight[key]; ok {
+		f.mu.Unlock()
+		f.Joined.Add(1)
+		<-c.done
+		return c.value, c.err
+	}
+	c := &call{done: make(chan struct{})}
+	f.inflight[key] = c
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.inflight, key)
+		f.mu.Unlock()
+		close(c.done)
+	}()
+	c.value, c.err = load()
+	return c.value, c.err
+}
+
+type entry struct {
+	value      string
+	freshUntil time.Time
+}
+
+// SharedCache is one instance of the service. Many of these share one Store.
+type SharedCache struct {
+	Loads, LeaseWaits, ServedStale atomic.Int32
+	Flights                        Flights
+	seq                            atomic.Int32
+	id                             string
+	store                          Store
+	database                       func(key string) (string, error)
+	now                            func() time.Time
+	o                              Options
+}
+
+func NewSharedCache(id string, store Store, database func(string) (string, error), now func() time.Time, o Options) *SharedCache {
+	return &SharedCache{id: id, store: store, database: database, now: now, o: o}
+}
+
+func (c *SharedCache) Get(key string) (string, error) {
+	e, ok := c.read(key)
+	if ok && e.freshUntil.After(c.now()) {
+		return e.value, nil // fresh
+	}
+	if ok {
+		// Stale but still stored: exactly one caller (whoever wins the lease) refreshes; everybody else serves the old value now.
+		token := c.token()
+		if !c.tryLease(key, token) {
+			c.ServedStale.Add(1)
+			return e.value, nil
+		}
+		defer c.release(key, token)
+		return c.rebuild(key)
+	}
+	// Nothing stored: one load per instance, one per fleet with the lease.
+	return c.Flights.Run(key, func() (string, error) { return c.coldLoad(key) })
+}
+
+func (c *SharedCache) coldLoad(key string) (string, error) {
+	waited := false
+	for {
+		if e, ok := c.read(key); ok && e.freshUntil.After(c.now()) {
+			return e.value, nil // another instance filled it while we waited
+		}
+		token := c.token()
+		if c.tryLease(key, token) {
+			return c.loadUnderLease(key, token)
+		}
+		if !waited {
+			waited = true
+			c.LeaseWaits.Add(1)
+		}
+		time.Sleep(c.o.Poll) // somebody else is rebuilding: poll
+	}
+}
+
+func (c *SharedCache) loadUnderLease(key, token string) (string, error) {
+	defer c.release(key, token)
+	if e, ok := c.read(key); ok && e.freshUntil.After(c.now()) { // double-check after winning the lease
+		return e.value, nil
+	}
+	return c.rebuild(key)
+}
+
+func (c *SharedCache) rebuild(key string) (string, error) {
+	value, err := c.database(key) // the expensive part
+	if err != nil {
+		return "", err
+	}
+	c.Loads.Add(1)
+	freshUntil := c.now().Add(c.o.Fresh)
+	c.store.Set(key, fmt.Sprintf("%d|%s", freshUntil.UnixMilli(), value), c.o.Fresh+c.o.Stale) // stored longer than it is fresh
+	return value, nil
+}
+
+func (c *SharedCache) read(key string) (entry, bool) {
+	raw, ok := c.store.Get(key)
+	if !ok {
+		return entry{}, false
+	}
+	bar := strings.IndexByte(raw, '|')
+	ms, _ := strconv.ParseInt(raw[:bar], 10, 64)
+	return entry{raw[bar+1:], time.UnixMilli(ms)}, true
+}
+
+func (c *SharedCache) token() string { return fmt.Sprintf("%s:%d", c.id, c.seq.Add(1)) }
+
+func (c *SharedCache) tryLease(key, token string) bool {
+	return !c.o.UseLease || c.store.SetIfAbsent("lease:"+key, token, c.o.Lease) // the lease expires if its holder dies
+}
+
+func (c *SharedCache) release(key, token string) {
+	if c.o.UseLease {
+		c.store.DeleteIfEquals("lease:"+key, token) // only our own lease, never somebody else's
+	}
+}
+
+// JitteredTTL spreads expiry times: 60 s with 20% jitter expires somewhere between 48 s and 60 s.
+func JitteredTTL(base time.Duration, fraction float64, random func() float64) time.Duration {
+	return time.Duration(math.Round(float64(base) * (1 - fraction*random())))
+}
+
+// ShouldRefreshEarly is probabilistic early refresh (XFetch): the closer to expiry, the likelier a request refreshes now.
+// compute is how long a rebuild takes; random returns a number in (0, 1].
+func ShouldRefreshEarly(now, expiresAt time.Time, compute time.Duration, beta float64, random func() float64) bool {
+	early := time.Duration(-float64(compute) * beta * math.Log(random())) // how far ahead of expiry we may refresh
+	return !now.Add(early).Before(expiresAt)
+}
+```
+:::
+
+:::rust
+```rust
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+// What we need from a shared store such as Redis.
+trait Store: Send + Sync {
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, value: &str, ttl_ms: u64);
+    fn set_if_absent(&self, key: &str, value: &str, ttl_ms: u64) -> bool; // SET key value NX PX ttl
+    fn delete_if_equals(&self, key: &str, value: &str) -> bool;           // compare-and-delete, a small Lua script
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+    fresh_ms: u64,
+    stale_ms: u64,
+    lease_ms: u64,
+    poll_ms: u64,
+    use_lease: bool,
+}
+
+// One load per key inside this process (the single-flight from the previous answer, shortened).
+struct Flight {
+    result: Mutex<Option<Result<String, String>>>,
+    done: Condvar,
+}
+#[derive(Default)]
+struct Flights {
+    joined: AtomicUsize,
+    inflight: Mutex<HashMap<String, Arc<Flight>>>,
+}
+
+impl Flights {
+    fn run(&self, key: &str, load: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+        let (flight, leader) = {
+            let mut map = self.inflight.lock().unwrap();
+            match map.get(key) {
+                Some(running) => (Arc::clone(running), false),
+                None => {
+                    let flight = Arc::new(Flight { result: Mutex::new(None), done: Condvar::new() });
+                    map.insert(key.to_string(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if !leader {
+            self.joined.fetch_add(1, Ordering::SeqCst);
+            let mut result = flight.result.lock().unwrap();
+            while result.is_none() {
+                result = flight.done.wait(result).unwrap();
+            }
+            return result.clone().unwrap();
+        }
+        let outcome = load();
+        self.inflight.lock().unwrap().remove(key);
+        *flight.result.lock().unwrap() = Some(outcome.clone());
+        flight.done.notify_all();
+        outcome
+    }
+}
+
+struct Entry {
+    value: String,
+    fresh_until: u64,
+}
+
+// One instance of the service. Many of these share one Store.
+struct SharedCache {
+    id: String,
+    store: Arc<dyn Store>,
+    database: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    o: Options,
+    seq: AtomicUsize,
+    flights: Flights,
+    loads: AtomicUsize,
+    lease_waits: AtomicUsize,
+    served_stale: AtomicUsize,
+}
+
+impl SharedCache {
+    fn get(&self, key: &str) -> Result<String, String> {
+        let entry = self.read(key);
+        if let Some(e) = &entry {
+            if e.fresh_until > (self.now)() {
+                return Ok(e.value.clone()); // fresh
+            }
+        }
+        if let Some(e) = entry {
+            // Stale but still stored: exactly one caller (whoever wins the lease) refreshes; everybody else serves the old value now.
+            let token = self.token();
+            if !self.try_lease(key, &token) {
+                self.served_stale.fetch_add(1, Ordering::SeqCst);
+                return Ok(e.value);
+            }
+            let result = self.rebuild(key);
+            self.release(key, &token);
+            return result;
+        }
+        // Nothing stored: one load per instance, one per fleet with the lease.
+        self.flights.run(key, || self.cold_load(key))
+    }
+
+    fn cold_load(&self, key: &str) -> Result<String, String> {
+        let mut waited = false;
+        loop {
+            if let Some(e) = self.read(key) {
+                if e.fresh_until > (self.now)() {
+                    return Ok(e.value); // another instance filled it while we waited
+                }
+            }
+            let token = self.token();
+            if self.try_lease(key, &token) {
+                let result = match self.read(key) {
+                    Some(again) if again.fresh_until > (self.now)() => Ok(again.value), // double-check after winning the lease
+                    _ => self.rebuild(key),
+                };
+                self.release(key, &token);
+                return result;
+            }
+            if !waited {
+                waited = true;
+                self.lease_waits.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(self.o.poll_ms)); // somebody else is rebuilding: poll
+        }
+    }
+
+    fn rebuild(&self, key: &str) -> Result<String, String> {
+        let value = (self.database)(key)?; // the expensive part
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        let fresh_until = (self.now)() + self.o.fresh_ms;
+        self.store.set(key, &format!("{fresh_until}|{value}"), self.o.fresh_ms + self.o.stale_ms); // stored longer than it is fresh
+        Ok(value)
+    }
+
+    fn read(&self, key: &str) -> Option<Entry> {
+        let raw = self.store.get(key)?;
+        let (until, value) = raw.split_once('|')?;
+        Some(Entry { value: value.to_string(), fresh_until: until.parse().ok()? })
+    }
+    fn token(&self) -> String { format!("{}:{}", self.id, self.seq.fetch_add(1, Ordering::SeqCst) + 1) }
+    fn try_lease(&self, key: &str, token: &str) -> bool {
+        !self.o.use_lease || self.store.set_if_absent(&format!("lease:{key}"), token, self.o.lease_ms) // the lease expires if its holder dies
+    }
+    fn release(&self, key: &str, token: &str) {
+        if self.o.use_lease {
+            self.store.delete_if_equals(&format!("lease:{key}"), token); // only our own lease, never somebody else's
+        }
+    }
+}
+
+// Spread expiry times: 60 s with 20% jitter expires somewhere between 48 s and 60 s.
+fn jittered_ttl(base_ms: u64, fraction: f64, random: &mut impl FnMut() -> f64) -> u64 {
+    (base_ms as f64 * (1.0 - fraction * random())).round() as u64
+}
+
+// Probabilistic early refresh (XFetch): the closer to expiry, the likelier a request refreshes now.
+// compute_ms is how long a rebuild takes; random returns a number in (0, 1].
+fn should_refresh_early(now: u64, expires_at: u64, compute_ms: f64, beta: f64, random: &mut impl FnMut() -> f64) -> bool {
+    now as f64 - compute_ms * beta * random().ln() >= expires_at as f64
+}
+```
+:::
+
+What to notice in the code:
+
+- **Three paths in `get`:** fresh returns, stale tries the lease and serves the old value if it loses, missing goes through in-process coalescing and then the lease.
+- **The double check after winning the lease.** Between losing a race and winning the next one, someone else may have filled the key. Without the second read you would reload a value that is already there.
+- **`release` compares the token.** A holder whose lease expired must not delete the lease that now belongs to somebody else.
+- **The lease has its own TTL**, independent of how long the rebuild actually takes.
+- **`useLease = false` turns the lease off** so the tests can show the 20-rebuild case next to the 1-rebuild case.
+
+### How it was tested
+
+| Check | Result |
+| --- | --- |
+| 20 instances, 50 requests each, cold key, no lease | 20 database loads (one per instance) |
+| The same traffic with the lease | 1 load; the other 19 instances waited and read the stored value |
+| The lease holder dies without releasing | Another instance waits, takes the lease when it expires and loads. No deadlock |
+| A loader slower than the lease | A second instance takes over: 2 loads, never zero, and no lease left behind |
+| Stale window, 200 requests on 20 instances | 1 refresh, 199 immediate stale answers, then fresh with no extra load |
+| 1,000 jittered TTLs | All in 48 to 60 s, no one-second bucket above 15% |
+| 20,000 draws of the early-refresh rule | Under 0.1% at 1 s early, 33 to 41% at one rebuild-time early, 100% at expiry |
+
+The store and the database are fakes, and time is virtual. They show the logic is right; they do not measure real latency or the behaviour of a real Redis under a network partition.
+
+### Failure modes
+
+- **Redis is down.** The lease and the cache are both unavailable. Do not let the cache become a single point of failure: fall back to in-process coalescing and a circuit breaker so the database sees at most one query per instance, and alert.
+- **The lease is too short or too long.** Too short and two instances load (harmless, wasteful); too long and a crash blocks the key for that long. Set it a few times the usual rebuild time.
+- **A clock difference.** `freshUntil` is compared with the local clock. A few seconds of clock skew between instances is fine for a 60 s TTL; it is not fine if the fresh window is under a second.
+- **Waiters polling too often.** Hundreds of waiters polling every millisecond is its own load on Redis; back off with jitter, or serve stale.
+- **Thundering retries after a failed rebuild.** If the winner fails, the next instance tries immediately. Add a short negative-cache or backoff so a down database is not hit by every instance in turn.
+
+### Follow-ups
+
+- **"Why not just use Redlock?"** Redlock aims at mutual exclusion across several Redis nodes, and its correctness is disputed. For a cache a single Redis and a short lease are enough, because running twice is harmless. If something must truly run once, use a database constraint or fencing tokens.
+- **"What if two different keys are expensive together?"** Leases are per key, so unrelated keys rebuild in parallel. Put a cap on concurrent rebuilds per instance (a semaphore) if the database cannot take many at once.
+- **"How do you pick the stale window?"** From the product: how long can a user see old data without harm? Then check that the database can survive the refresh load if the refresh fails for the whole window.
+- **"Does a CDN solve this for me?"** Only for cacheable HTTP responses and per data center (see the previous answer). The same lease and stale ideas exist there as `stale-while-revalidate` and shielding.
+- **"How would you test it in production?"** Track database queries per key per expiry, the number of lease losers, how many stale answers were served and how old they were.
+
+### References
+
+- Redis documentation: the `SET` command (`NX`, `PX`) and the distributed locks pattern.
+- Martin Kleppmann, "How to do distributed locking" (fencing tokens and why a lock needs more than a timeout for correctness).
+- RFC 5861, HTTP Cache-Control extensions for stale content (`stale-while-revalidate`, `stale-if-error`).
+- Vattani, Chierichetti and Lowenstein, "Optimal Probabilistic Cache Stampede Prevention" (VLDB 2015), the source of the early-refresh rule.
+
+Appears in a short social media post that ends by saying 20 instances can still send 20 rebuilds and that a distributed lock is one way to close the gap (second-hand; source unverified). The lease, stale window, jitter and early-refresh code and the tests are mine. In the Node.js version the shared value is JSON; the Java, Go and Rust versions use a simple `freshUntil|value` string to avoid a JSON library. The code ran in all four languages against a fake shared store with a virtual clock and a fake database. No real Redis was used, and the reference links are not machine-verified.
